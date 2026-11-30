@@ -1,0 +1,160 @@
+package com.nexustools.jitdynamo.interpreter
+
+import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
+import com.nexustools.jitdynamo.ir.DynamoIrBuilder
+import com.nexustools.jitdynamo.ir.DynamoIrVerifier
+import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoType
+import com.nexustools.jitdynamo.spi.DynamoException
+import com.nexustools.jitdynamo.spi.DynamoExecutionTier
+import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
+import com.nexustools.jitdynamo.spi.DynamoValueCodec
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
+
+private class ModTestHooks : DynamoRuntimeHooks {
+    val globals = HashMap<String, Any?>()
+
+    override fun dynamicBinary(opcode: DynamoOpcode, left: Any?, right: Any?): Any? = null
+    override fun dynamicCompare(opcode: DynamoOpcode, left: Any?, right: Any?): Any? = false
+    override fun dynamicUnary(opcode: DynamoOpcode, value: Any?): Any? = null
+    override fun dynamicConcat(left: Any?, right: Any?): Any? = "$left$right"
+    override fun isTruthy(value: Any?): Boolean = DynamoValueCodec.toBoolean(value)
+    override fun typeOf(value: Any?): String = "any"
+    override fun instanceOf(value: Any?, target: Any?, typeName: String?): Boolean = false
+    override fun cast(value: Any?, targetType: DynamoType): Any? = DynamoValueCodec.coerceToType(value, targetType)
+    override fun getProperty(target: Any?, name: String): Any? = null
+    override fun setProperty(target: Any?, name: String, value: Any?) {}
+    override fun deleteProperty(target: Any?, name: String): Boolean = false
+    override fun getIndex(target: Any?, index: Any?): Any? = null
+    override fun setIndex(target: Any?, index: Any?, value: Any?) {}
+    override fun deleteIndex(target: Any?, index: Any?): Boolean = false
+    override fun getStatic(ownerAndMember: String): Any? = null
+    override fun setStatic(ownerAndMember: String, value: Any?) {}
+    override fun callDirect(functionName: String, args: Array<Any?>): Any? = null
+    override fun callMethod(receiver: Any?, methodName: String, args: Array<Any?>): Any? = null
+    override fun callDynamic(callee: Any?, receiver: Any?, args: Array<Any?>): Any? {
+        @Suppress("UNCHECKED_CAST")
+        return (callee as (Array<Any?>) -> Any?)(args)
+    }
+    override fun construct(callee: Any?, args: Array<Any?>): Any? = null
+    override fun newObject(className: String?): Any = Any()
+    override fun newArray(elements: Array<Any?>): Any = elements
+    override fun newInstance(className: String, args: Array<Any?>): Any = Any()
+    override fun createClosure(function: DynamoFunctionDecl, captures: Array<Any?>, executor: (Array<Any?>) -> Any?): Any = executor
+    override fun allocCell(initialValue: Any?): Any = arrayOf(initialValue)
+    override fun loadCell(cell: Any?): Any? = (cell as Array<*>)[0]
+    override fun storeCell(cell: Any?, value: Any?) {
+        @Suppress("UNCHECKED_CAST")
+        (cell as Array<Any?>)[0] = value
+    }
+    override fun loadEnv(name: String): Any? = globals[name]
+    override fun storeEnv(name: String, value: Any?) {
+        globals[name] = value
+    }
+    override fun defineEnv(name: String, value: Any?) {
+        globals[name] = value
+    }
+    override fun wrapException(throwable: Throwable): Any? = throwable
+    override fun toThrowable(value: Any?): Throwable = value as? Throwable ?: DynamoException(value)
+    override fun matchesExceptionType(exceptionValue: Any?, catchTypeFqn: String?): Boolean = true
+    override fun awaitValue(value: Any?): Any? = value
+}
+
+class DynamoGeneratorAndModuleTest {
+    private val verifier = DynamoIrVerifier()
+
+    @Test
+    fun generatorSupportsIteratorLookaheadExhaustionAndReturnVoid() {
+        val genFn = DynamoIrBuilder("seq_gen", returnType = DynamoType.Void, isGenerator = true).apply {
+            val rA = allocReg(DynamoType.I64)
+            val rB = allocReg(DynamoType.I64)
+            val rUnused = allocReg(DynamoType.Dynamic)
+            constI64(rA, 10L)
+            constI64(rB, 20L)
+            yieldValue(rUnused, rA)
+            yieldValue(rUnused, rB)
+            retVoid()
+        }.build()
+        verifier.verify(genFn)
+
+        val interpreter = DynamoInterpreter(ModTestHooks())
+        val gen1 = interpreter.execute(genFn) as DynamoGenerator
+        assertNull(gen1.finalValue)
+        assertTrue(gen1.hasNext())
+        assertTrue(gen1.hasNext()) // lookahead cached
+        assertEquals(10L, gen1.next())
+        // Mix hasNext() lookahead with step()
+        assertTrue(gen1.hasNext())
+        assertEquals(DynamoGeneratorStep(20L, done = false), gen1.step())
+        assertFalse(gen1.hasNext())
+        assertTrue(gen1.isDone)
+        assertEquals(Unit, gen1.finalValue)
+        assertEquals(DynamoGeneratorStep(Unit, done = true), gen1.step())
+        assertFailsWith<NoSuchElementException> { gen1.next() }
+    }
+
+    @Test
+    fun interpreterModuleHandlesTopLevelInitFunctionLookupAndNestedClosures() {
+        val hooks = ModTestHooks()
+        val interpreter = DynamoInterpreter(hooks)
+
+        val initFn = DynamoIrBuilder("top_init", returnType = DynamoType.Str).apply {
+            val rV = allocReg(DynamoType.Str)
+            constStr(rV, "initialized")
+            defineEnv("status", rV)
+            ret(rV)
+        }.build()
+
+        val inner = DynamoIrBuilder("leaf", returnType = DynamoType.I64).apply {
+            val rCap = allocReg(DynamoType.I64)
+            loadParam(rCap, 0) // loads capture when params is empty
+            ret(rCap)
+        }.build()
+
+        val mid = DynamoIrBuilder("mid", returnType = DynamoType.I64).apply {
+            val rCap = allocReg(DynamoType.I64)
+            val rFn = allocReg(DynamoType.Dynamic)
+            val rOut = allocReg(DynamoType.I64)
+            loadParam(rCap, 0)
+            makeClosure(rFn, "leaf", intArrayOf(rCap))
+            callDynamic(rOut, rFn)
+            ret(rOut)
+            addNestedFunction(inner)
+        }.build()
+
+        val module = DynamoModule(
+            name = "mod_a",
+            functions = listOf(mid),
+            topLevelInit = initFn
+        )
+        verifier.verifyModule(module)
+
+        val compiledMod = interpreter.compileModule(module)
+        assertEquals(DynamoExecutionTier.INTERPRETER, compiledMod.tier)
+        assertEquals("initialized", compiledMod.executeTopLevelInit())
+        assertEquals("initialized", hooks.globals["status"])
+        assertNotNull(compiledMod.getFunction("mid"))
+        assertEquals(3, compiledMod.functions.size)
+        assertNull(compiledMod.getFunction("missing"))
+        assertFailsWith<IllegalArgumentException> { compiledMod.invokeFunction("missing") }
+
+        // Execute with explicit captures directly on DynamoInterpreter
+        assertEquals(77L, interpreter.execute(mid, captures = arrayOf(77L)))
+        assertEquals(77L, interpreter.execute(mid, captures = arrayOf(77L)))
+
+        // compileFunction identity caching
+        assertSame(interpreter.compileFunction(mid), interpreter.compileFunction(mid))
+
+        // Module without topLevelInit returns Unit
+        val emptyInitMod = interpreter.compileModule(DynamoModule("no_init", functions = listOf(initFn)))
+        assertEquals(Unit, emptyInitMod.executeTopLevelInit())
+    }
+}

@@ -1,0 +1,580 @@
+package com.nexustools.jitdynamo.ir.opt
+
+import com.nexustools.jitdynamo.ir.DynamoBasicBlock
+import com.nexustools.jitdynamo.ir.DynamoClassDecl
+import com.nexustools.jitdynamo.ir.DynamoCmpPredicate
+import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
+import com.nexustools.jitdynamo.ir.DynamoInstruction
+import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoType
+
+private data class BoxOrigin(val srcReg: Int, val boxedType: DynamoType)
+
+/**
+ * Forward type inference and specialization pass:
+ * propagates static [DynamoType]s across operations/fields/calls, lowers numeric/boolean `DYN_*`
+ * ops to unboxed typed opcodes, cancels redundant `BOX`/`UNBOX`/`DYN_TO_BOOL`/`DYN_CAST` sequences,
+ * and eliminates statically proven `GUARD_TYPE` checks.
+ */
+class DynamoTypeSpecializerPass {
+    fun runModule(module: DynamoModule): DynamoModule {
+        val allClasses = module.collectAllClasses()
+        val classMap = LinkedHashMap<String, DynamoClassDecl>()
+        val methodOwnerMap = HashMap<String, String>()
+        for (cls in allClasses) {
+            classMap[cls.qualifiedName] = cls
+            if (cls.name !in classMap) classMap[cls.name] = cls
+            for (ctor in cls.constructors) methodOwnerMap[ctor.function.id] = cls.qualifiedName
+            for (m in cls.methods) methodOwnerMap[m.function.id] = cls.qualifiedName
+        }
+
+        val allFns = module.allFunctions()
+        val fnById = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
+        val fnByUniqueName = HashMap<String, DynamoFunctionDecl>()
+        val nameCounts = HashMap<String, Int>()
+        for (fn in allFns) {
+            fnById[fn.id] = fn
+            nameCounts[fn.name] = (nameCounts[fn.name] ?: 0) + 1
+        }
+        for (fn in allFns) {
+            if (nameCounts[fn.name] == 1) fnByUniqueName[fn.name] = fn
+        }
+        fun resolveCallee(sym: String): DynamoFunctionDecl? = fnById[sym] ?: fnByUniqueName[sym]
+
+        return module.rewriteAllFunctions { fn ->
+            run(fn, methodOwnerMap[fn.id], classMap, ::resolveCallee)
+        }
+    }
+
+    fun collectInferredTypes(module: DynamoModule): Map<String, Map<Int, DynamoType>> {
+        val allClasses = module.collectAllClasses()
+        val classMap = LinkedHashMap<String, DynamoClassDecl>()
+        val methodOwnerMap = HashMap<String, String>()
+        for (cls in allClasses) {
+            classMap[cls.qualifiedName] = cls
+            if (cls.name !in classMap) classMap[cls.name] = cls
+            for (ctor in cls.constructors) methodOwnerMap[ctor.function.id] = cls.qualifiedName
+            for (m in cls.methods) methodOwnerMap[m.function.id] = cls.qualifiedName
+        }
+        val allFns = module.allFunctions()
+        val fnById = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
+        val fnByUniqueName = HashMap<String, DynamoFunctionDecl>()
+        val nameCounts = HashMap<String, Int>()
+        for (fn in allFns) {
+            fnById[fn.id] = fn
+            nameCounts[fn.name] = (nameCounts[fn.name] ?: 0) + 1
+        }
+        for (fn in allFns) {
+            if (nameCounts[fn.name] == 1) fnByUniqueName[fn.name] = fn
+        }
+        fun resolveCallee(sym: String): DynamoFunctionDecl? = fnById[sym] ?: fnByUniqueName[sym]
+
+        val out = LinkedHashMap<String, Map<Int, DynamoType>>(allFns.size)
+        for (fn in allFns) {
+            val map = LinkedHashMap<Int, DynamoType>()
+            for (r in fn.registerTypes.indices) {
+                map[r] = fn.registerTypes[r]
+            }
+            val ownerFqn = methodOwnerMap[fn.id]
+            for (block in fn.blocks) {
+                for (instr in block.instructions) {
+                    if (instr.dst in 0 until fn.registerCount) {
+                        val inferred = inferOutputType(instr, fn, ownerFqn, classMap, ::resolveCallee) { r ->
+                            map[r] ?: fn.registerTypes.getOrElse(r) { DynamoType.Dynamic }
+                        }
+                        if (inferred != null && (map[instr.dst] == DynamoType.Dynamic || map[instr.dst] == inferred)) {
+                            map[instr.dst] = inferred
+                        }
+                    }
+                }
+            }
+            out[fn.id] = map
+        }
+        return out
+    }
+
+    fun run(
+        fn: DynamoFunctionDecl,
+        ownerClassFqn: String? = null,
+        classMap: Map<String, DynamoClassDecl> = emptyMap(),
+        resolveCallee: (String) -> DynamoFunctionDecl? = { null }
+    ): DynamoFunctionDecl {
+        if (fn.blocks.isEmpty()) return fn
+
+        val poolSession = DynamoConstantPoolSession(fn.constantPool)
+        val regTypes = fn.registerTypes.toMutableList()
+        val dom = DynamoCfgDomTree(fn)
+        val preds = dom.preds
+
+        // Count how many times each register is written so single-def Dynamic regs can be narrowed in place.
+        val defCounts = IntArray(fn.registerCount)
+        for (block in fn.blocks) {
+            for (instr in block.instructions) {
+                if (instr.dst in 0 until fn.registerCount) {
+                    defCounts[instr.dst]++
+                }
+            }
+        }
+        for (r in fn.tryRegions) {
+            if (r.catchReg in 0 until fn.registerCount) defCounts[r.catchReg]++
+        }
+
+        val tryHandlers = HashSet<Int>()
+        for (r in fn.tryRegions) {
+            if (r.catchBlock >= 0) tryHandlers.add(r.catchBlock)
+            if (r.finallyBlock >= 0) tryHandlers.add(r.finallyBlock)
+        }
+
+        val outTypeMaps = arrayOfNulls<Array<DynamoType>>(fn.blocks.size)
+        val outBlocks = arrayOfNulls<DynamoBasicBlock>(fn.blocks.size)
+        var changed = false
+
+        fun allocTemp(type: DynamoType): Int {
+            val id = regTypes.size
+            regTypes.add(type)
+            return id
+        }
+
+        for (bIdx in dom.rpo) {
+            val block = fn.blocks[bIdx]
+            val types = Array<DynamoType>(fn.registerCount) { r -> fn.registerTypes[r] }
+            val blockPreds = preds[bIdx]
+            if (bIdx != 0 && bIdx !in tryHandlers && blockPreds.isNotEmpty() && blockPreds.all { outTypeMaps[it] != null }) {
+                for (r in 0 until fn.registerCount) {
+                    var joined: DynamoType? = null
+                    for (p in blockPreds) {
+                        val pt = outTypeMaps[p]!![r]
+                        joined = if (joined == null) pt else joinTypes(joined, pt)
+                    }
+                    if (joined != null) types[r] = joined
+                }
+            }
+
+            val boxOrigins = HashMap<Int, BoxOrigin>()
+            val outInstrs = ArrayList<DynamoInstruction>(block.instructions.size)
+
+            fun knownTypeOf(reg: Int): DynamoType =
+                if (reg in types.indices) types[reg] else if (reg in regTypes.indices) regTypes[reg] else DynamoType.Dynamic
+
+            fun invalidateBoxOrigins(writtenReg: Int) {
+                if (writtenReg < 0) return
+                boxOrigins.remove(writtenReg)
+                val toRemove = ArrayList<Int>()
+                for ((k, v) in boxOrigins) {
+                    if (v.srcReg == writtenReg) toRemove.add(k)
+                }
+                for (k in toRemove) boxOrigins.remove(k)
+            }
+
+            fun writeSpecializedResult(
+                dst: Int,
+                specializedType: DynamoType,
+                line: Int,
+                emitOp: (targetReg: Int) -> DynamoInstruction
+            ) {
+                if (dst < 0) return
+                val canNarrowInPlace = dst in 0 until fn.registerCount &&
+                    defCounts[dst] == 1 &&
+                    (regTypes[dst] == DynamoType.Dynamic || regTypes[dst] == specializedType)
+                if (canNarrowInPlace) {
+                    regTypes[dst] = specializedType
+                    types[dst] = specializedType
+                    outInstrs.add(emitOp(dst))
+                } else {
+                    val tmp = allocTemp(specializedType)
+                    outInstrs.add(emitOp(tmp))
+                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = dst, srcA = tmp, line = line))
+                    if (dst in types.indices) types[dst] = specializedType
+                }
+                changed = true
+            }
+
+            for (instr in block.instructions) {
+                var handled = false
+                var inferredDstType: DynamoType? = null
+
+                when (instr.opcode) {
+                    DynamoOpcode.BOX -> {
+                        val srcT = knownTypeOf(instr.srcA)
+                        val boxedType = instr.typeArg ?: srcT
+                        if (instr.dst >= 0) {
+                            boxOrigins[instr.dst] = BoxOrigin(instr.srcA, boxedType)
+                            inferredDstType = boxedType
+                        }
+                    }
+                    DynamoOpcode.UNBOX -> {
+                        val targetType = instr.typeArg ?: if (instr.dst >= 0) regTypes[instr.dst] else DynamoType.Dynamic
+                        val origin = boxOrigins[instr.srcA]
+                        val srcKnown = knownTypeOf(instr.srcA)
+                        if (origin != null && origin.boxedType == targetType && instr.dst >= 0) {
+                            outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = origin.srcReg, line = instr.line))
+                            inferredDstType = targetType
+                            handled = true
+                            changed = true
+                        } else if (srcKnown == targetType && targetType != DynamoType.Dynamic && instr.dst >= 0) {
+                            outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                            inferredDstType = targetType
+                            handled = true
+                            changed = true
+                        } else {
+                            inferredDstType = targetType
+                        }
+                    }
+                    DynamoOpcode.DYN_TO_BOOL -> {
+                        val origin = boxOrigins[instr.srcA]
+                        val srcKnown = knownTypeOf(instr.srcA)
+                        if (origin != null && origin.boxedType == DynamoType.Bool && instr.dst >= 0) {
+                            outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = origin.srcReg, line = instr.line))
+                            inferredDstType = DynamoType.Bool
+                            handled = true
+                            changed = true
+                        } else if (srcKnown == DynamoType.Bool && instr.dst >= 0) {
+                            outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                            inferredDstType = DynamoType.Bool
+                            handled = true
+                            changed = true
+                        } else {
+                            inferredDstType = DynamoType.Bool
+                        }
+                    }
+                    DynamoOpcode.DYN_CAST -> {
+                        val targetType = instr.typeArg ?: if (instr.dst >= 0) regTypes[instr.dst] else DynamoType.Dynamic
+                        val origin = boxOrigins[instr.srcA]
+                        val srcKnown = knownTypeOf(instr.srcA)
+                        if (origin != null && origin.boxedType == targetType && instr.dst >= 0) {
+                            outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = origin.srcReg, line = instr.line))
+                            inferredDstType = targetType
+                            handled = true
+                            changed = true
+                        } else if (srcKnown != DynamoType.Dynamic && isStaticallyAssignable(srcKnown, targetType) && instr.dst >= 0) {
+                            outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                            inferredDstType = srcKnown
+                            handled = true
+                            changed = true
+                        } else {
+                            inferredDstType = targetType
+                        }
+                    }
+                    DynamoOpcode.GUARD_TYPE -> {
+                        val targetType = instr.typeArg
+                        val srcKnown = knownTypeOf(instr.srcA)
+                        if (targetType == null || targetType == DynamoType.Dynamic || isStaticallyAssignable(srcKnown, targetType)) {
+                            if (instr.targetBlock >= 0 && instr.falseBlock >= 0) {
+                                if (instr.dst >= 0 && instr.dst != instr.srcA) {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                }
+                                outInstrs.add(DynamoInstruction(DynamoOpcode.JUMP, targetBlock = instr.targetBlock, line = instr.line))
+                            } else {
+                                if (instr.dst >= 0 && instr.dst != instr.srcA) {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                } else {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.NOP, line = instr.line))
+                                }
+                            }
+                            inferredDstType = srcKnown
+                            handled = true
+                            changed = true
+                        } else {
+                            inferredDstType = targetType
+                        }
+                    }
+                    DynamoOpcode.DYN_ADD, DynamoOpcode.DYN_SUB, DynamoOpcode.DYN_MUL,
+                    DynamoOpcode.DYN_DIV, DynamoOpcode.DYN_MOD -> {
+                        val ta = knownTypeOf(instr.srcA)
+                        val tb = knownTypeOf(instr.srcB)
+                        if (isArithmeticInteger(ta) && isArithmeticInteger(tb) && instr.dst >= 0) {
+                            val targetOp = when (instr.opcode) {
+                                DynamoOpcode.DYN_ADD -> DynamoOpcode.ADD_I64
+                                DynamoOpcode.DYN_SUB -> DynamoOpcode.SUB_I64
+                                DynamoOpcode.DYN_MUL -> DynamoOpcode.MUL_I64
+                                DynamoOpcode.DYN_DIV -> DynamoOpcode.DIV_I64
+                                else -> DynamoOpcode.REM_I64
+                            }
+                            val ra = ensureI64Operand(instr.srcA, ta, instr.line, outInstrs, ::allocTemp)
+                            val rb = ensureI64Operand(instr.srcB, tb, instr.line, outInstrs, ::allocTemp)
+                            writeSpecializedResult(instr.dst, DynamoType.I64, instr.line) { dstReg ->
+                                DynamoInstruction(targetOp, dst = dstReg, srcA = ra, srcB = rb, line = instr.line)
+                            }
+                            inferredDstType = DynamoType.I64
+                            handled = true
+                        } else if (ta.isPrimitiveNumeric() && tb.isPrimitiveNumeric() &&
+                            (ta == DynamoType.F64 || tb == DynamoType.F64) && instr.dst >= 0
+                        ) {
+                            val targetOp = when (instr.opcode) {
+                                DynamoOpcode.DYN_ADD -> DynamoOpcode.ADD_F64
+                                DynamoOpcode.DYN_SUB -> DynamoOpcode.SUB_F64
+                                DynamoOpcode.DYN_MUL -> DynamoOpcode.MUL_F64
+                                DynamoOpcode.DYN_DIV -> DynamoOpcode.DIV_F64
+                                else -> DynamoOpcode.REM_F64
+                            }
+                            val ra = ensureF64Operand(instr.srcA, ta, instr.line, outInstrs, ::allocTemp)
+                            val rb = ensureF64Operand(instr.srcB, tb, instr.line, outInstrs, ::allocTemp)
+                            writeSpecializedResult(instr.dst, DynamoType.F64, instr.line) { dstReg ->
+                                DynamoInstruction(targetOp, dst = dstReg, srcA = ra, srcB = rb, line = instr.line)
+                            }
+                            inferredDstType = DynamoType.F64
+                            handled = true
+                        }
+                    }
+                    DynamoOpcode.DYN_BIT_AND, DynamoOpcode.DYN_BIT_OR, DynamoOpcode.DYN_BIT_XOR,
+                    DynamoOpcode.DYN_SHL, DynamoOpcode.DYN_SHR, DynamoOpcode.DYN_USHR -> {
+                        val ta = knownTypeOf(instr.srcA)
+                        val tb = knownTypeOf(instr.srcB)
+                        if (isArithmeticInteger(ta) && isArithmeticInteger(tb) && instr.dst >= 0) {
+                            val targetOp = when (instr.opcode) {
+                                DynamoOpcode.DYN_BIT_AND -> DynamoOpcode.AND_I64
+                                DynamoOpcode.DYN_BIT_OR -> DynamoOpcode.OR_I64
+                                DynamoOpcode.DYN_BIT_XOR -> DynamoOpcode.XOR_I64
+                                DynamoOpcode.DYN_SHL -> DynamoOpcode.SHL_I64
+                                DynamoOpcode.DYN_SHR -> DynamoOpcode.SHR_I64
+                                else -> DynamoOpcode.USHR_I64
+                            }
+                            val ra = ensureI64Operand(instr.srcA, ta, instr.line, outInstrs, ::allocTemp)
+                            val rb = ensureI64Operand(instr.srcB, tb, instr.line, outInstrs, ::allocTemp)
+                            writeSpecializedResult(instr.dst, DynamoType.I64, instr.line) { dstReg ->
+                                DynamoInstruction(targetOp, dst = dstReg, srcA = ra, srcB = rb, line = instr.line)
+                            }
+                            inferredDstType = DynamoType.I64
+                            handled = true
+                        }
+                    }
+                    DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_NE,
+                    DynamoOpcode.DYN_STRICT_EQ, DynamoOpcode.DYN_STRICT_NE,
+                    DynamoOpcode.DYN_LT, DynamoOpcode.DYN_LE,
+                    DynamoOpcode.DYN_GT, DynamoOpcode.DYN_GE -> {
+                        val ta = knownTypeOf(instr.srcA)
+                        val tb = knownTypeOf(instr.srcB)
+                        val pred = when (instr.opcode) {
+                            DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_STRICT_EQ -> DynamoCmpPredicate.EQ
+                            DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_NE -> DynamoCmpPredicate.NE
+                            DynamoOpcode.DYN_LT -> DynamoCmpPredicate.LT
+                            DynamoOpcode.DYN_LE -> DynamoCmpPredicate.LE
+                            DynamoOpcode.DYN_GT -> DynamoCmpPredicate.GT
+                            else -> DynamoCmpPredicate.GE
+                        }
+                        val boolOnlyEq = (instr.opcode == DynamoOpcode.DYN_EQ || instr.opcode == DynamoOpcode.DYN_NE ||
+                            instr.opcode == DynamoOpcode.DYN_STRICT_EQ || instr.opcode == DynamoOpcode.DYN_STRICT_NE) &&
+                            ta == DynamoType.Bool && tb == DynamoType.Bool
+                        if ((boolOnlyEq || (isArithmeticInteger(ta) && isArithmeticInteger(tb))) && instr.dst >= 0) {
+                            val ra = if (boolOnlyEq) instr.srcA else ensureI64Operand(instr.srcA, ta, instr.line, outInstrs, ::allocTemp)
+                            val rb = if (boolOnlyEq) instr.srcB else ensureI64Operand(instr.srcB, tb, instr.line, outInstrs, ::allocTemp)
+                            writeSpecializedResult(instr.dst, DynamoType.Bool, instr.line) { dstReg ->
+                                DynamoInstruction(DynamoOpcode.CMP_I64, dst = dstReg, srcA = ra, srcB = rb, predicate = pred, line = instr.line)
+                            }
+                            inferredDstType = DynamoType.Bool
+                            handled = true
+                        } else if (ta.isPrimitiveNumeric() && tb.isPrimitiveNumeric() &&
+                            (ta == DynamoType.F64 || tb == DynamoType.F64) && instr.dst >= 0
+                        ) {
+                            val ra = ensureF64Operand(instr.srcA, ta, instr.line, outInstrs, ::allocTemp)
+                            val rb = ensureF64Operand(instr.srcB, tb, instr.line, outInstrs, ::allocTemp)
+                            writeSpecializedResult(instr.dst, DynamoType.Bool, instr.line) { dstReg ->
+                                DynamoInstruction(DynamoOpcode.CMP_F64, dst = dstReg, srcA = ra, srcB = rb, predicate = pred, line = instr.line)
+                            }
+                            inferredDstType = DynamoType.Bool
+                            handled = true
+                        } else {
+                            inferredDstType = DynamoType.Bool
+                        }
+                    }
+                    DynamoOpcode.DYN_NEG -> {
+                        val ta = knownTypeOf(instr.srcA)
+                        if (isArithmeticInteger(ta) && instr.dst >= 0) {
+                            val ra = ensureI64Operand(instr.srcA, ta, instr.line, outInstrs, ::allocTemp)
+                            writeSpecializedResult(instr.dst, DynamoType.I64, instr.line) { dstReg ->
+                                DynamoInstruction(DynamoOpcode.NEG_I64, dst = dstReg, srcA = ra, line = instr.line)
+                            }
+                            inferredDstType = DynamoType.I64
+                            handled = true
+                        } else if (ta == DynamoType.F64 && instr.dst >= 0) {
+                            writeSpecializedResult(instr.dst, DynamoType.F64, instr.line) { dstReg ->
+                                DynamoInstruction(DynamoOpcode.NEG_F64, dst = dstReg, srcA = instr.srcA, line = instr.line)
+                            }
+                            inferredDstType = DynamoType.F64
+                            handled = true
+                        }
+                    }
+                    DynamoOpcode.DYN_NOT -> {
+                        val ta = knownTypeOf(instr.srcA)
+                        if (ta == DynamoType.Bool && instr.dst >= 0) {
+                            val falseReg = allocTemp(DynamoType.Bool)
+                            outInstrs.add(poolSession.constBool(falseReg, false, instr.line))
+                            writeSpecializedResult(instr.dst, DynamoType.Bool, instr.line) { dstReg ->
+                                DynamoInstruction(
+                                    DynamoOpcode.CMP_I64,
+                                    dst = dstReg,
+                                    srcA = instr.srcA,
+                                    srcB = falseReg,
+                                    predicate = DynamoCmpPredicate.EQ,
+                                    line = instr.line
+                                )
+                            }
+                            inferredDstType = DynamoType.Bool
+                            handled = true
+                        } else if (isArithmeticInteger(ta) && instr.dst >= 0) {
+                            val ra = ensureI64Operand(instr.srcA, ta, instr.line, outInstrs, ::allocTemp)
+                            val zeroReg = allocTemp(DynamoType.I64)
+                            outInstrs.add(poolSession.constI64(zeroReg, 0L, instr.line))
+                            writeSpecializedResult(instr.dst, DynamoType.Bool, instr.line) { dstReg ->
+                                DynamoInstruction(
+                                    DynamoOpcode.CMP_I64,
+                                    dst = dstReg,
+                                    srcA = ra,
+                                    srcB = zeroReg,
+                                    predicate = DynamoCmpPredicate.EQ,
+                                    line = instr.line
+                                )
+                            }
+                            inferredDstType = DynamoType.Bool
+                            handled = true
+                        } else {
+                            inferredDstType = DynamoType.Bool
+                        }
+                    }
+                    else -> Unit
+                }
+
+                if (!handled) {
+                    outInstrs.add(instr)
+                    inferredDstType = inferOutputType(instr, fn, ownerClassFqn, classMap, resolveCallee, ::knownTypeOf)
+                }
+
+                if (instr.dst >= 0) {
+                    if (instr.opcode != DynamoOpcode.BOX) {
+                        invalidateBoxOrigins(instr.dst)
+                    }
+                    if (instr.dst in types.indices && inferredDstType != null) {
+                        types[instr.dst] = inferredDstType
+                        if (defCounts[instr.dst] == 1 && regTypes[instr.dst] == DynamoType.Dynamic && inferredDstType != DynamoType.Dynamic) {
+                            regTypes[instr.dst] = inferredDstType
+                            changed = true
+                        }
+                    }
+                }
+            }
+
+            outTypeMaps[bIdx] = types
+            outBlocks[bIdx] = block.copy(instructions = outInstrs)
+        }
+
+        val finalBlocks = outBlocks.mapIndexed { idx, b -> b ?: fn.blocks[idx] }
+        return if (!changed) {
+            fn
+        } else {
+            fn.copy(
+                blocks = finalBlocks,
+                registerCount = regTypes.size,
+                registerTypes = regTypes,
+                constantPool = poolSession.build()
+            )
+        }
+    }
+
+    private fun inferOutputType(
+        instr: DynamoInstruction,
+        fn: DynamoFunctionDecl,
+        ownerClassFqn: String?,
+        classMap: Map<String, DynamoClassDecl>,
+        resolveCallee: (String) -> DynamoFunctionDecl?,
+        knownTypeOf: (Int) -> DynamoType
+    ): DynamoType? {
+        if (instr.dst < 0) return null
+        return when (instr.opcode) {
+            DynamoOpcode.MOVE -> knownTypeOf(instr.srcA)
+            DynamoOpcode.CONST_I32, DynamoOpcode.CONV_I64_I32 -> DynamoType.I32
+            DynamoOpcode.CONST_I64, DynamoOpcode.ADD_I64, DynamoOpcode.SUB_I64, DynamoOpcode.MUL_I64,
+            DynamoOpcode.DIV_I64, DynamoOpcode.REM_I64, DynamoOpcode.NEG_I64, DynamoOpcode.AND_I64,
+            DynamoOpcode.OR_I64, DynamoOpcode.XOR_I64, DynamoOpcode.SHL_I64, DynamoOpcode.SHR_I64,
+            DynamoOpcode.USHR_I64, DynamoOpcode.CONV_F64_I64, DynamoOpcode.CONV_I32_I64 -> DynamoType.I64
+            DynamoOpcode.CONST_F64, DynamoOpcode.ADD_F64, DynamoOpcode.SUB_F64, DynamoOpcode.MUL_F64,
+            DynamoOpcode.DIV_F64, DynamoOpcode.REM_F64, DynamoOpcode.NEG_F64, DynamoOpcode.CONV_I64_F64 -> DynamoType.F64
+            DynamoOpcode.CONST_BOOL, DynamoOpcode.CMP_I64, DynamoOpcode.CMP_F64,
+            DynamoOpcode.DYN_NOT, DynamoOpcode.DYN_TO_BOOL, DynamoOpcode.DYN_INSTANCEOF,
+            DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_EQ, DynamoOpcode.DYN_STRICT_NE,
+            DynamoOpcode.DYN_LT, DynamoOpcode.DYN_LE, DynamoOpcode.DYN_GT, DynamoOpcode.DYN_GE,
+            DynamoOpcode.DELETE_PROP, DynamoOpcode.DELETE_INDEX -> DynamoType.Bool
+            DynamoOpcode.CONST_STR, DynamoOpcode.STR_CONCAT_N, DynamoOpcode.DYN_CONCAT, DynamoOpcode.DYN_TYPEOF -> DynamoType.Str
+            DynamoOpcode.LOAD_PARAM -> {
+                val idx = instr.immLong.toInt()
+                fn.params.getOrNull(idx)?.type ?: fn.registerTypes[instr.dst]
+            }
+            DynamoOpcode.LOAD_THIS -> if (ownerClassFqn != null) DynamoType.Ref(ownerClassFqn) else fn.registerTypes[instr.dst]
+            DynamoOpcode.NEW_OBJECT, DynamoOpcode.NEW_INSTANCE -> {
+                val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
+                if (sym != null) DynamoType.Ref(sym) else fn.registerTypes[instr.dst]
+            }
+            DynamoOpcode.CALL_DIRECT -> {
+                val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex) ?: ""
+                resolveCallee(sym)?.returnType ?: fn.registerTypes[instr.dst]
+            }
+            DynamoOpcode.GET_FIELD, DynamoOpcode.GET_PROP_IC -> {
+                val recvType = knownTypeOf(instr.srcA)
+                val propName = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
+                val refFqn = (recvType as? DynamoType.Ref)?.fqn
+                if (refFqn != null && propName != null) {
+                    resolveFieldType(refFqn, propName, classMap) ?: fn.registerTypes[instr.dst]
+                } else {
+                    fn.registerTypes[instr.dst]
+                }
+            }
+            else -> fn.registerTypes[instr.dst]
+        }
+    }
+
+    private fun resolveFieldType(
+        classFqn: String,
+        fieldName: String,
+        classMap: Map<String, DynamoClassDecl>
+    ): DynamoType? {
+        var cur: DynamoClassDecl? = classMap[classFqn]
+        val visited = HashSet<String>()
+        while (cur != null && visited.add(cur.qualifiedName)) {
+            cur.fields.firstOrNull { it.name == fieldName }?.let { return it.type }
+            cur = cur.superClass?.let { classMap[it] }
+        }
+        return null
+    }
+
+    private fun ensureI64Operand(
+        reg: Int,
+        type: DynamoType,
+        line: Int,
+        outInstrs: MutableList<DynamoInstruction>,
+        allocTemp: (DynamoType) -> Int
+    ): Int {
+        if (type == DynamoType.I64) return reg
+        val tmp = allocTemp(DynamoType.I64)
+        outInstrs.add(DynamoInstruction(DynamoOpcode.CONV_I32_I64, dst = tmp, srcA = reg, line = line))
+        return tmp
+    }
+
+    private fun ensureF64Operand(
+        reg: Int,
+        type: DynamoType,
+        line: Int,
+        outInstrs: MutableList<DynamoInstruction>,
+        allocTemp: (DynamoType) -> Int
+    ): Int {
+        if (type == DynamoType.F64) return reg
+        val tmp = allocTemp(DynamoType.F64)
+        outInstrs.add(DynamoInstruction(DynamoOpcode.CONV_I64_F64, dst = tmp, srcA = reg, line = line))
+        return tmp
+    }
+
+    private fun isArithmeticInteger(t: DynamoType): Boolean = t == DynamoType.I32 || t == DynamoType.I64
+
+    private fun isStaticallyAssignable(actual: DynamoType, target: DynamoType): Boolean = when {
+        target == DynamoType.Dynamic -> true
+        actual == target -> true
+        target is DynamoType.Nullable -> actual == target.inner || actual == target
+        else -> false
+    }
+
+    private fun joinTypes(a: DynamoType, b: DynamoType): DynamoType = when {
+        a == b -> a
+        a is DynamoType.Nullable && a.inner == b -> a
+        b is DynamoType.Nullable && b.inner == a -> b
+        else -> DynamoType.Dynamic
+    }
+}

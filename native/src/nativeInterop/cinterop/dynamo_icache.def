@@ -1,0 +1,7 @@
+headers =
+package = com.nexustools.jitdynamo.native.cinterop
+
+---
+static inline void dynamo_clear_icache(void* start, void* end) {
+    __builtin___clear_cache((char*)start, (char*)end);
+}

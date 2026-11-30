@@ -1,0 +1,325 @@
+package com.nexustools.jitdynamo.ir.opt
+
+import com.nexustools.jitdynamo.ir.DynamoBasicBlock
+import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
+import com.nexustools.jitdynamo.ir.DynamoInstruction
+import com.nexustools.jitdynamo.ir.DynamoLivenessAnalyzer
+import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.DynamoOpcode
+
+/**
+ * Loop-Invariant Code Motion (LICM) pass.
+ * Detects natural loops (`u -> h` where `h` dominates `u`), inserts or reuses loop preheaders,
+ * and hoists loop-invariant pure operations, regex/format loads, and non-aliased `LOAD_ENV` /
+ * `GET_STATIC` / `GET_FIELD` reads out of loops.
+ */
+class DynamoLicmPass {
+    private val livenessAnalyzer = DynamoLivenessAnalyzer()
+
+    fun runModule(module: DynamoModule): DynamoModule {
+        val allFns = module.allFunctions()
+        val byId = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
+        val byUniqueName = HashMap<String, DynamoFunctionDecl>()
+        val nameCounts = HashMap<String, Int>()
+        for (fn in allFns) {
+            byId[fn.id] = fn
+            nameCounts[fn.name] = (nameCounts[fn.name] ?: 0) + 1
+        }
+        for (fn in allFns) {
+            if (nameCounts[fn.name] == 1) byUniqueName[fn.name] = fn
+        }
+        fun resolveCallee(sym: String): DynamoFunctionDecl? = byId[sym] ?: byUniqueName[sym]
+
+        return module.rewriteAllFunctions { fn ->
+            run(fn, ::resolveCallee)
+        }
+    }
+
+    fun run(
+        fn: DynamoFunctionDecl,
+        resolveCallee: (String) -> DynamoFunctionDecl? = { null }
+    ): DynamoFunctionDecl {
+        if (fn.blocks.size < 2) return fn
+
+        var current = fn
+        val dom = DynamoCfgDomTree(current)
+        val loops = dom.computeNaturalLoops(current)
+        if (loops.isEmpty()) return current
+
+        val blocks = current.blocks.toMutableList()
+        var tryRegions = current.tryRegions.toMutableList()
+        var changed = false
+
+        for (loop in loops) {
+            val header = loop.header
+            if (header == 0 || header !in blocks.indices) continue
+            val body = loop.body
+
+            // Find all outside predecessors of header.
+            val currentDom = DynamoCfgDomTree(current.copy(blocks = blocks, tryRegions = tryRegions))
+            val outsidePreds = currentDom.preds[header].filter { it !in body }
+            if (outsidePreds.isEmpty()) continue
+
+            // Collect loop-wide write counts and memory alias flags.
+            val loopDefCounts = HashMap<Int, Int>()
+            var loopHasCall = false
+            var loopClobbersAllFields = false
+            var loopClobbersAllStatics = false
+            var loopClobbersAllEnvs = false
+            val storedFields = HashSet<String>()
+            val storedStatics = HashSet<String>()
+            val storedEnvs = HashSet<String>()
+
+            for (b in body) {
+                val block = blocks[b]
+                for (ins in block.instructions) {
+                    if (ins.dst >= 0) {
+                        loopDefCounts[ins.dst] = (loopDefCounts[ins.dst] ?: 0) + 1
+                    }
+                    when (ins.opcode) {
+                        DynamoOpcode.SET_FIELD -> {
+                            val sym = current.constantPool.symbols.getOrNull(ins.symbolIndex)
+                            if (sym != null) storedFields.add(sym) else loopClobbersAllFields = true
+                        }
+                        DynamoOpcode.SET_PROP_IC, DynamoOpcode.DELETE_PROP -> {
+                            val sym = current.constantPool.symbols.getOrNull(ins.symbolIndex)
+                            if (sym != null) storedFields.add(sym) else loopClobbersAllFields = true
+                        }
+                        DynamoOpcode.SET_STATIC -> {
+                            val sym = current.constantPool.symbols.getOrNull(ins.symbolIndex)
+                            if (sym != null) storedStatics.add(sym) else loopClobbersAllStatics = true
+                        }
+                        DynamoOpcode.STORE_ENV, DynamoOpcode.DEFINE_ENV -> {
+                            val sym = current.constantPool.symbols.getOrNull(ins.symbolIndex)
+                            if (sym != null) storedEnvs.add(sym) else loopClobbersAllEnvs = true
+                        }
+                        DynamoOpcode.CALL_DIRECT -> {
+                            val sym = current.constantPool.symbols.getOrNull(ins.symbolIndex) ?: ""
+                            val callee = resolveCallee(sym)
+                            if (callee == null || !callee.effects.isReadOnly) {
+                                loopHasCall = true
+                                loopClobbersAllFields = true
+                                loopClobbersAllStatics = true
+                                loopClobbersAllEnvs = true
+                            }
+                        }
+                        DynamoOpcode.CALL_VIRTUAL, DynamoOpcode.CALL_METHOD_IC, DynamoOpcode.CALL_DYNAMIC,
+                        DynamoOpcode.CONSTRUCT, DynamoOpcode.NEW_INSTANCE, DynamoOpcode.AWAIT, DynamoOpcode.YIELD -> {
+                            loopHasCall = true
+                            loopClobbersAllFields = true
+                            loopClobbersAllStatics = true
+                            loopClobbersAllEnvs = true
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+            for (r in tryRegions) {
+                if (r.catchBlock in body && r.catchReg >= 0) {
+                    loopDefCounts[r.catchReg] = (loopDefCounts[r.catchReg] ?: 0) + 1
+                }
+            }
+
+            val liveInHeader = livenessAnalyzer.computeBlockLiveIn(current.copy(blocks = blocks, tryRegions = tryRegions))[header]
+
+            // Find exit blocks inside the loop (blocks in body that jump to a block outside body).
+            val exitDomBlocks = body.filter { b -> blocks[b].allSuccessorIds().any { it !in body } }
+
+            // Collect invariant instructions in RPO order inside the loop body.
+            val invariantRegs = HashSet<Int>()
+            val toHoist = ArrayList<Triple<Int, Int, DynamoInstruction>>() // (blockId, instrIdx, instr)
+            val bodyRpo = currentDom.rpo.filter { it in body }
+
+            var foundNew = true
+            while (foundNew) {
+                foundNew = false
+                for (b in bodyRpo) {
+                    val instrs = blocks[b].instructions
+                    for (idx in instrs.indices) {
+                        val ins = instrs[idx]
+                        if (ins.opcode == DynamoOpcode.NOP || ins.opcode.isTerminator() || ins.opcode == DynamoOpcode.LOAD_PARAM) continue
+                        if (ins.dst < 0) continue
+                        if (ins.dst in invariantRegs) continue // already scheduled for hoisting
+                        if ((loopDefCounts[ins.dst] ?: 0) != 1) continue
+                        if (ins.dst in liveInHeader) continue
+
+                        val inputsInvariant = ins.readRegisters().all { r ->
+                            (loopDefCounts[r] ?: 0) == 0 || r in invariantRegs
+                        }
+                        if (!inputsInvariant) continue
+
+                        val dominatesExits = exitDomBlocks.all { exitB -> currentDom.dominates(b, exitB) }
+                        val safe = isSafeToHoist(
+                            ins = ins,
+                            fn = current,
+                            dominatesExits = dominatesExits,
+                            loopHasCall = loopHasCall,
+                            loopClobbersAllFields = loopClobbersAllFields,
+                            loopClobbersAllStatics = loopClobbersAllStatics,
+                            loopClobbersAllEnvs = loopClobbersAllEnvs,
+                            storedFields = storedFields,
+                            storedStatics = storedStatics,
+                            storedEnvs = storedEnvs,
+                            resolveCallee = resolveCallee
+                        )
+                        if (safe) {
+                            invariantRegs.add(ins.dst)
+                            toHoist.add(Triple(b, idx, ins))
+                            foundNew = true
+                        }
+                    }
+                }
+            }
+
+            if (toHoist.isEmpty()) continue
+
+            // Reuse single outside predecessor if it ends with unconditional JUMP header and shares try-region set;
+            // otherwise create a dedicated preheader block.
+            val headerTrySet = activeTryRegionSet(header, tryRegions)
+            val reusablePreheader = outsidePreds.singleOrNull()?.takeIf { pred ->
+                val term = blocks[pred].terminatorOrNull()
+                term?.opcode == DynamoOpcode.JUMP &&
+                    term.targetBlock == header &&
+                    activeTryRegionSet(pred, tryRegions) == headerTrySet
+            }
+
+            if (reusablePreheader != null) {
+                val preInstrs = blocks[reusablePreheader].instructions.toMutableList()
+                val jumpTerm = preInstrs.removeAt(preInstrs.lastIndex)
+                for ((_, _, ins) in toHoist) {
+                    preInstrs.add(ins)
+                }
+                preInstrs.add(jumpTerm)
+                blocks[reusablePreheader] = blocks[reusablePreheader].copy(instructions = preInstrs)
+            } else {
+                val preheaderId = blocks.size
+                val preInstrs = ArrayList<DynamoInstruction>(toHoist.size + 1)
+                for ((_, _, ins) in toHoist) {
+                    preInstrs.add(ins)
+                }
+                preInstrs.add(DynamoInstruction(DynamoOpcode.JUMP, targetBlock = header, line = blocks[header].instructions.firstOrNull()?.line ?: -1))
+                blocks.add(DynamoBasicBlock(id = preheaderId, label = "preheader_$header", instructions = preInstrs))
+
+                // Redirect all outside predecessors of header to preheaderId.
+                for (pred in outsidePreds) {
+                    blocks[pred] = redirectTarget(blocks[pred], header, preheaderId)
+                }
+            }
+
+            // Replace hoisted instructions with NOP in the loop body.
+            val hoistedByBlock = toHoist.groupBy({ it.first }, { it.second })
+            for ((b, indices) in hoistedByBlock) {
+                val idxSet = indices.toHashSet()
+                val replaced = blocks[b].instructions.mapIndexed { i, ins ->
+                    if (i in idxSet) DynamoInstruction(DynamoOpcode.NOP, line = ins.line) else ins
+                }
+                blocks[b] = blocks[b].copy(instructions = replaced)
+            }
+            changed = true
+        }
+
+        return if (!changed) fn else current.copy(blocks = blocks, tryRegions = tryRegions)
+    }
+
+    private fun isSafeToHoist(
+        ins: DynamoInstruction,
+        fn: DynamoFunctionDecl,
+        dominatesExits: Boolean,
+        loopHasCall: Boolean,
+        loopClobbersAllFields: Boolean,
+        loopClobbersAllStatics: Boolean,
+        loopClobbersAllEnvs: Boolean,
+        storedFields: Set<String>,
+        storedStatics: Set<String>,
+        storedEnvs: Set<String>,
+        resolveCallee: (String) -> DynamoFunctionDecl?
+    ): Boolean = when (ins.opcode) {
+        DynamoOpcode.CONST_I32,
+        DynamoOpcode.CONST_I64,
+        DynamoOpcode.CONST_F64,
+        DynamoOpcode.CONST_BOOL,
+        DynamoOpcode.CONST_STR,
+        DynamoOpcode.CONST_NULL,
+        DynamoOpcode.CONST_BYTES,
+        DynamoOpcode.LOAD_THIS,
+        DynamoOpcode.LOAD_PRECOMPILED_REGEX,
+        DynamoOpcode.LOAD_FORMAT_TEMPLATE,
+        DynamoOpcode.LOAD_PRECOMPILED_OBJECT,
+        DynamoOpcode.ADD_I64,
+        DynamoOpcode.SUB_I64,
+        DynamoOpcode.MUL_I64,
+        DynamoOpcode.NEG_I64,
+        DynamoOpcode.AND_I64,
+        DynamoOpcode.OR_I64,
+        DynamoOpcode.XOR_I64,
+        DynamoOpcode.SHL_I64,
+        DynamoOpcode.SHR_I64,
+        DynamoOpcode.USHR_I64,
+        DynamoOpcode.CMP_I64,
+        DynamoOpcode.ADD_F64,
+        DynamoOpcode.SUB_F64,
+        DynamoOpcode.MUL_F64,
+        DynamoOpcode.DIV_F64,
+        DynamoOpcode.REM_F64,
+        DynamoOpcode.NEG_F64,
+        DynamoOpcode.CMP_F64,
+        DynamoOpcode.CONV_I64_F64,
+        DynamoOpcode.CONV_F64_I64,
+        DynamoOpcode.CONV_I32_I64,
+        DynamoOpcode.CONV_I64_I32,
+        DynamoOpcode.STR_CONCAT_N,
+        DynamoOpcode.MOVE -> true
+
+        DynamoOpcode.DIV_I64, DynamoOpcode.REM_I64 -> dominatesExits
+        DynamoOpcode.LOAD_ENV -> {
+            val sym = fn.constantPool.symbols.getOrNull(ins.symbolIndex)
+            dominatesExits && !loopHasCall && !loopClobbersAllEnvs && (sym != null && sym !in storedEnvs)
+        }
+        DynamoOpcode.GET_STATIC -> {
+            val sym = fn.constantPool.symbols.getOrNull(ins.symbolIndex)
+            dominatesExits && !loopHasCall && !loopClobbersAllStatics && (sym != null && sym !in storedStatics)
+        }
+        DynamoOpcode.GET_FIELD -> {
+            val sym = fn.constantPool.symbols.getOrNull(ins.symbolIndex)
+            dominatesExits && !loopHasCall && !loopClobbersAllFields && (sym != null && sym !in storedFields)
+        }
+        DynamoOpcode.CALL_DIRECT -> {
+            val sym = fn.constantPool.symbols.getOrNull(ins.symbolIndex) ?: return false
+            val callee = resolveCallee(sym)
+            callee != null && callee.effects.isPure && callee.effects.isNoThrow
+        }
+        else -> false
+    }
+
+    private fun redirectTarget(block: DynamoBasicBlock, oldTarget: Int, newTarget: Int): DynamoBasicBlock {
+        if (block.instructions.isEmpty()) return block
+        val lastIdx = block.instructions.lastIndex
+        val term = block.instructions[lastIdx]
+        val newTerm = when (term.opcode) {
+            DynamoOpcode.JUMP -> if (term.targetBlock == oldTarget) term.copy(targetBlock = newTarget) else term
+            DynamoOpcode.BRANCH_IF_TRUE, DynamoOpcode.BRANCH_IF_FALSE -> term.copy(
+                targetBlock = if (term.targetBlock == oldTarget) newTarget else term.targetBlock,
+                falseBlock = if (term.falseBlock == oldTarget) newTarget else term.falseBlock
+            )
+            DynamoOpcode.GUARD_TYPE -> if (term.targetBlock >= 0 || term.falseBlock >= 0) {
+                term.copy(
+                    targetBlock = if (term.targetBlock == oldTarget) newTarget else term.targetBlock,
+                    falseBlock = if (term.falseBlock == oldTarget) newTarget else term.falseBlock
+                )
+            } else {
+                term
+            }
+            DynamoOpcode.SWITCH_TABLE -> term.copy(
+                targetBlock = if (term.targetBlock == oldTarget) newTarget else term.targetBlock,
+                switchTargets = IntArray(term.switchTargets.size) { i ->
+                    if (term.switchTargets[i] == oldTarget) newTarget else term.switchTargets[i]
+                }
+            )
+            else -> term
+        }
+        if (newTerm == term) return block
+        val out = block.instructions.toMutableList()
+        out[lastIdx] = newTerm
+        return block.copy(instructions = out)
+    }
+}

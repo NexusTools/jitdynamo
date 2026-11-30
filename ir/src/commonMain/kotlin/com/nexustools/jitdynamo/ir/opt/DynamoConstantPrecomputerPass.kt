@@ -1,0 +1,917 @@
+package com.nexustools.jitdynamo.ir.opt
+
+import com.nexustools.jitdynamo.ir.DynamoBasicBlock
+import com.nexustools.jitdynamo.ir.DynamoCmpPredicate
+import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
+import com.nexustools.jitdynamo.ir.DynamoInstruction
+import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoType
+
+private sealed class PrecompVal {
+    data class BoolVal(val value: Boolean) : PrecompVal()
+    data class I32Val(val value: Int) : PrecompVal()
+    data class I64Val(val value: Long) : PrecompVal()
+    data class F64Val(val value: Double) : PrecompVal() {
+        override fun equals(other: Any?): Boolean =
+            other is F64Val && value.toRawBits() == other.value.toRawBits()
+        override fun hashCode(): Int = value.toRawBits().hashCode()
+    }
+    data class StrVal(val value: String) : PrecompVal()
+    data object NullVal : PrecompVal()
+    data class BytesVal(val value: ByteArray) : PrecompVal() {
+        override fun equals(other: Any?): Boolean =
+            other is BytesVal && value.contentEquals(other.value)
+        override fun hashCode(): Int = value.contentHashCode()
+    }
+}
+
+/**
+ * Compile-time function evaluation (CTFE) and constant precomputation pass:
+ * evaluates pure module functions and [DynamoPureIntrinsicRegistry] calls on constant arguments,
+ * folds/coarsens `STR_CONCAT_N` and `DYN_CONCAT` chains, promotes byte-sink `CONST_STR` to `CONST_BYTES`,
+ * and simplifies constant branches/switches.
+ */
+class DynamoConstantPrecomputerPass(
+    private val intrinsicRegistry: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry.DEFAULT,
+    private val maxCtfeSteps: Int = 10_000,
+    private val maxCtfeDepth: Int = 32
+) {
+    fun runModule(module: DynamoModule): DynamoModule {
+        val allFns = module.allFunctions()
+        val byId = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
+        val nameCounts = HashMap<String, Int>()
+        val byUniqueName = HashMap<String, DynamoFunctionDecl>()
+        for (fn in allFns) {
+            byId[fn.id] = fn
+            nameCounts[fn.name] = (nameCounts[fn.name] ?: 0) + 1
+        }
+        for (fn in allFns) {
+            if (nameCounts[fn.name] == 1) {
+                byUniqueName[fn.name] = fn
+            }
+        }
+        fun resolveCallee(sym: String): DynamoFunctionDecl? = byId[sym] ?: byUniqueName[sym]
+
+        return module.rewriteAllFunctions { fn ->
+            run(fn, ::resolveCallee)
+        }
+    }
+
+    fun run(
+        fn: DynamoFunctionDecl,
+        resolveCallee: (String) -> DynamoFunctionDecl? = { null }
+    ): DynamoFunctionDecl {
+        if (fn.blocks.isEmpty()) return fn
+
+        val poolSession = DynamoConstantPoolSession(fn.constantPool)
+        val regTypes = fn.registerTypes.toMutableList()
+        var changed = false
+
+        val blockCount = fn.blocks.size
+        val preds = Array(blockCount) { ArrayList<Int>() }
+        for (b in fn.blocks.indices) {
+            for (s in fn.blocks[b].allSuccessorIds()) {
+                if (s in 0 until blockCount) preds[s].add(b)
+            }
+        }
+        val tryHandlers = HashSet<Int>()
+        for (r in fn.tryRegions) {
+            if (r.catchBlock >= 0) tryHandlers.add(r.catchBlock)
+            if (r.finallyBlock >= 0) tryHandlers.add(r.finallyBlock)
+        }
+
+        val dom = DynamoCfgDomTree(fn)
+        val outConstMaps = arrayOfNulls<Map<Int, PrecompVal>>(blockCount)
+        val outBlocks = arrayOfNulls<DynamoBasicBlock>(blockCount)
+
+        for (bIdx in dom.rpo) {
+            val block = fn.blocks[bIdx]
+            val constMap = HashMap<Int, PrecompVal>()
+            val blockPreds = preds[bIdx]
+            if (bIdx != 0 && bIdx !in tryHandlers && blockPreds.isNotEmpty() && blockPreds.all { outConstMaps[it] != null }) {
+                val first = outConstMaps[blockPreds[0]]!!
+                for ((reg, value) in first) {
+                    if (blockPreds.all { outConstMaps[it]?.get(reg) == value }) {
+                        constMap[reg] = value
+                    }
+                }
+            }
+
+            // Track local DYN_CONCAT chains inside the block so adjacent concat ops can coalesce.
+            val dynConcatOrigin = HashMap<Int, Pair<Int, Int>>()
+            val outInstrs = ArrayList<DynamoInstruction>(block.instructions.size)
+
+            for (rawInstr in block.instructions) {
+                var instr = rawInstr
+                var extraEmitted = false
+
+                when (instr.opcode) {
+                    DynamoOpcode.STR_CONCAT_N -> {
+                        val allConsts = instr.argRegs.map { constMap[it] }
+                        if (allConsts.all { it != null && toConcatString(it) != null }) {
+                            val combined = buildString {
+                                for (c in allConsts) append(toConcatString(c!!))
+                            }
+                            instr = poolSession.constStr(instr.dst, combined, instr.line)
+                            changed = true
+                        } else {
+                            // Coarsen adjacent constant segments inside STR_CONCAT_N.
+                            val coarsenedArgs = ArrayList<Int>(instr.argRegs.size)
+                            var idx = 0
+                            var didCoarsen = false
+                            while (idx < instr.argRegs.size) {
+                                val firstStr = constMap[instr.argRegs[idx]]?.let(::toConcatString)
+                                if (firstStr != null) {
+                                    var end = idx + 1
+                                    val sb = StringBuilder(firstStr)
+                                    while (end < instr.argRegs.size) {
+                                        val nextStr = constMap[instr.argRegs[end]]?.let(::toConcatString) ?: break
+                                        sb.append(nextStr)
+                                        end++
+                                    }
+                                    if (end - idx >= 2) {
+                                        val mergedReg = regTypes.size
+                                        regTypes.add(DynamoType.Str)
+                                        val mergedStr = sb.toString()
+                                        outInstrs.add(poolSession.constStr(mergedReg, mergedStr, instr.line))
+                                        constMap[mergedReg] = PrecompVal.StrVal(mergedStr)
+                                        coarsenedArgs.add(mergedReg)
+                                        didCoarsen = true
+                                    } else {
+                                        coarsenedArgs.add(instr.argRegs[idx])
+                                    }
+                                    idx = end
+                                } else {
+                                    coarsenedArgs.add(instr.argRegs[idx])
+                                    idx++
+                                }
+                            }
+                            if (didCoarsen) {
+                                instr = if (coarsenedArgs.size == 1 && instr.dst >= 0) {
+                                    DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = coarsenedArgs[0], line = instr.line)
+                                } else {
+                                    instr.copy(argRegs = coarsenedArgs.toIntArray())
+                                }
+                                changed = true
+                            }
+                        }
+                    }
+                    DynamoOpcode.DYN_CONCAT -> {
+                        val sa = constMap[instr.srcA]?.let(::toConcatString)
+                        val sb = constMap[instr.srcB]?.let(::toConcatString)
+                        if (sa != null && sb != null && instr.dst >= 0) {
+                            instr = poolSession.constStr(instr.dst, sa + sb, instr.line)
+                            changed = true
+                        } else if (sb != null && instr.dst >= 0) {
+                            // Reassociate (x + "a") + "b" -> x + "ab"
+                            val prev = dynConcatOrigin[instr.srcA]
+                            if (prev != null) {
+                                val prevRight = constMap[prev.second]?.let(::toConcatString)
+                                if (prevRight != null) {
+                                    val mergedReg = regTypes.size
+                                    regTypes.add(DynamoType.Str)
+                                    val combined = prevRight + sb
+                                    outInstrs.add(poolSession.constStr(mergedReg, combined, instr.line))
+                                    constMap[mergedReg] = PrecompVal.StrVal(combined)
+                                    instr = DynamoInstruction(
+                                        DynamoOpcode.DYN_CONCAT,
+                                        dst = instr.dst,
+                                        srcA = prev.first,
+                                        srcB = mergedReg,
+                                        line = instr.line
+                                    )
+                                    changed = true
+                                    extraEmitted = true
+                                }
+                            }
+                        }
+                    }
+                    DynamoOpcode.CALL_DIRECT -> {
+                        val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex) ?: ""
+                        val argConsts = instr.argRegs.map { constMap[it] }
+                        if (argConsts.all { it != null }) {
+                            val rawArgs = argConsts.map { toRawValue(it!!) }
+                            val intrinsicRes = if (intrinsicRegistry.isPure(sym)) {
+                                intrinsicRegistry.evaluate(sym, rawArgs)
+                            } else {
+                                DynamoConstantEvalResult.Leave
+                            }
+                            val evaluated: DynamoConstantEvalResult = if (intrinsicRes is DynamoConstantEvalResult.Value) {
+                                intrinsicRes
+                            } else {
+                                val callee = resolveCallee(sym)
+                                if (callee != null && callee.effects.isPure && callee.effects.isNoThrow) {
+                                    evaluatePureFunction(callee, rawArgs, resolveCallee)
+                                } else {
+                                    DynamoConstantEvalResult.Leave
+                                }
+                            }
+                            if (evaluated is DynamoConstantEvalResult.Value && instr.dst >= 0) {
+                                val folded = rawToConstInstr(instr.dst, evaluated.value, instr.line, poolSession, regTypes[instr.dst])
+                                if (folded != null) {
+                                    instr = folded
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    DynamoOpcode.BRANCH_IF_TRUE -> {
+                        val truth = truthinessOf(constMap[instr.srcA])
+                        if (truth != null) {
+                            instr = DynamoInstruction(
+                                DynamoOpcode.JUMP,
+                                targetBlock = if (truth) instr.targetBlock else instr.falseBlock,
+                                line = instr.line
+                            )
+                            changed = true
+                        }
+                    }
+                    DynamoOpcode.BRANCH_IF_FALSE -> {
+                        val truth = truthinessOf(constMap[instr.srcA])
+                        if (truth != null) {
+                            instr = DynamoInstruction(
+                                DynamoOpcode.JUMP,
+                                targetBlock = if (!truth) instr.targetBlock else instr.falseBlock,
+                                line = instr.line
+                            )
+                            changed = true
+                        }
+                    }
+                    DynamoOpcode.SWITCH_TABLE -> {
+                        val c = constMap[instr.srcA]
+                        val key = when (c) {
+                            is PrecompVal.I32Val -> c.value.toLong()
+                            is PrecompVal.I64Val -> c.value
+                            else -> null
+                        }
+                        if (key != null) {
+                            var chosen = instr.targetBlock
+                            for (i in instr.switchKeys.indices) {
+                                if (instr.switchKeys[i] == key) {
+                                    chosen = instr.switchTargets[i]
+                                    break
+                                }
+                            }
+                            instr = DynamoInstruction(DynamoOpcode.JUMP, targetBlock = chosen, line = instr.line)
+                            changed = true
+                        }
+                    }
+                    else -> {
+                        val folded = foldLocalTypedInstr(instr, constMap, poolSession, regTypes.getOrNull(instr.dst))
+                        if (folded != null) {
+                            instr = folded
+                            changed = true
+                        }
+                    }
+                }
+
+                if (!extraEmitted && instr.opcode == DynamoOpcode.DYN_CONCAT && instr.dst >= 0) {
+                    dynConcatOrigin[instr.dst] = instr.srcA to instr.srcB
+                } else if (instr.dst >= 0) {
+                    dynConcatOrigin.remove(instr.dst)
+                }
+
+                outInstrs.add(instr)
+
+                if (instr.dst >= 0) {
+                    constMap.remove(instr.dst)
+                    val dstType = regTypes.getOrNull(instr.dst)
+                    when (instr.opcode) {
+                        DynamoOpcode.CONST_BOOL -> constMap[instr.dst] = PrecompVal.BoolVal(instr.immBool)
+                        DynamoOpcode.CONST_I32 -> {
+                            val v = (if (instr.constIndex >= 0) poolSession.getIntOrNull(instr.constIndex) ?: instr.immLong else instr.immLong).toInt()
+                            constMap[instr.dst] = normalizePrecompForType(PrecompVal.I32Val(v), dstType)
+                        }
+                        DynamoOpcode.CONST_I64 -> {
+                            val v = if (instr.constIndex >= 0) poolSession.getIntOrNull(instr.constIndex) ?: instr.immLong else instr.immLong
+                            constMap[instr.dst] = normalizePrecompForType(PrecompVal.I64Val(v), dstType)
+                        }
+                        DynamoOpcode.CONST_F64 -> {
+                            val v = if (instr.constIndex >= 0) poolSession.getDoubleOrNull(instr.constIndex) ?: instr.immDouble else instr.immDouble
+                            constMap[instr.dst] = normalizePrecompForType(PrecompVal.F64Val(v), dstType)
+                        }
+                        DynamoOpcode.CONST_STR -> {
+                            val s = poolSession.getStringOrNull(instr.constIndex)
+                            if (s != null) constMap[instr.dst] = PrecompVal.StrVal(s)
+                        }
+                        DynamoOpcode.CONST_NULL -> constMap[instr.dst] = PrecompVal.NullVal
+                        DynamoOpcode.CONST_BYTES -> {
+                            val b = poolSession.getBytesOrNull(instr.constIndex)
+                            if (b != null) constMap[instr.dst] = PrecompVal.BytesVal(b)
+                        }
+                        DynamoOpcode.MOVE -> {
+                            constMap[instr.srcA]?.let { constMap[instr.dst] = normalizePrecompForType(it, dstType) }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+
+            outConstMaps[bIdx] = constMap
+            outBlocks[bIdx] = block.copy(instructions = outInstrs)
+        }
+
+        var resultBlocks = outBlocks.mapIndexed { idx, b -> b ?: fn.blocks[idx] }
+        val byteSinkResult = promoteByteSinkStrings(resultBlocks, regTypes.size, poolSession, resolveCallee)
+        if (byteSinkResult != null) {
+            resultBlocks = byteSinkResult
+            changed = true
+        }
+
+        return if (!changed) {
+            fn
+        } else {
+            fn.copy(
+                blocks = resultBlocks,
+                registerCount = regTypes.size,
+                registerTypes = regTypes,
+                constantPool = poolSession.build()
+            )
+        }
+    }
+
+    private fun promoteByteSinkStrings(
+        blocks: List<DynamoBasicBlock>,
+        regCount: Int,
+        poolSession: DynamoConstantPoolSession,
+        resolveCallee: (String) -> DynamoFunctionDecl?
+    ): List<DynamoBasicBlock>? {
+        val defCounts = IntArray(regCount)
+        val constStrBlocks = ArrayList<Pair<Int, Int>>()
+        val currentPool = poolSession.build()
+
+        for (b in blocks.indices) {
+            val instrs = blocks[b].instructions
+            for (i in instrs.indices) {
+                val ins = instrs[i]
+                if (ins.dst in 0 until regCount) {
+                    defCounts[ins.dst]++
+                    if (ins.opcode == DynamoOpcode.CONST_STR) {
+                        constStrBlocks.add(b to i)
+                    }
+                }
+            }
+        }
+        if (constStrBlocks.isEmpty()) return null
+
+        val candidateRegs = HashSet<Int>()
+        for ((b, i) in constStrBlocks) {
+            val reg = blocks[b].instructions[i].dst
+            if (defCounts[reg] == 1) candidateRegs.add(reg)
+        }
+        if (candidateRegs.isEmpty()) return null
+
+        val hasByteSinkUse = HashSet<Int>()
+        for (block in blocks) {
+            for (ins in block.instructions) {
+                for (usedReg in ins.readRegisters()) {
+                    if (usedReg !in candidateRegs) continue
+                    val isSink = isByteSinkUse(ins, usedReg, currentPool, resolveCallee)
+                    if (isSink) {
+                        hasByteSinkUse.add(usedReg)
+                    } else {
+                        candidateRegs.remove(usedReg)
+                    }
+                }
+            }
+        }
+        candidateRegs.retainAll(hasByteSinkUse)
+        if (candidateRegs.isEmpty()) return null
+
+        return blocks.map { block ->
+            var blockChanged = false
+            val newInstrs = block.instructions.map { ins ->
+                if (ins.opcode == DynamoOpcode.CONST_STR && ins.dst in candidateRegs) {
+                    val str = currentPool.strings.getOrNull(ins.constIndex)
+                    if (str != null) {
+                        blockChanged = true
+                        poolSession.constBytes(ins.dst, str.encodeToByteArray(), ins.line)
+                    } else {
+                        ins
+                    }
+                } else {
+                    ins
+                }
+            }
+            if (blockChanged) block.copy(instructions = newInstrs) else block
+        }
+    }
+
+    private fun isByteSinkUse(
+        instr: DynamoInstruction,
+        reg: Int,
+        pool: com.nexustools.jitdynamo.ir.DynamoConstantPool,
+        resolveCallee: (String) -> DynamoFunctionDecl?
+    ): Boolean = when (instr.opcode) {
+        DynamoOpcode.CALL_DIRECT -> {
+            val sym = pool.symbols.getOrNull(instr.symbolIndex) ?: ""
+            val callee = resolveCallee(sym)
+            var ok = true
+            for (idx in instr.argRegs.indices) {
+                if (instr.argRegs[idx] == reg) {
+                    val pType = callee?.params?.getOrNull(idx)?.type
+                    val byParamType = pType != null && isBytesType(pType)
+                    val byBuiltinName = sym.startsWith("bytes.") || sym == "utf8.decode" || sym == "io.writeBytes"
+                    if (!byParamType && !byBuiltinName) {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            ok
+        }
+        DynamoOpcode.UNBOX, DynamoOpcode.DYN_CAST, DynamoOpcode.GUARD_TYPE -> {
+            val t = instr.typeArg
+            instr.srcA == reg && t != null && isBytesType(t)
+        }
+        else -> false
+    }
+
+    private fun isBytesType(type: DynamoType): Boolean = when (type) {
+        is DynamoType.Ref -> type.fqn == "ByteArray" || type.fqn == "kotlin.ByteArray" || type.fqn == "bytes"
+        is DynamoType.ArrayOf -> type.elementType == DynamoType.I32
+        else -> false
+    }
+
+    private fun evaluatePureFunction(
+        fn: DynamoFunctionDecl,
+        args: List<Any?>,
+        resolveCallee: (String) -> DynamoFunctionDecl?
+    ): DynamoConstantEvalResult {
+        var remainingSteps = maxCtfeSteps
+
+        fun exec(target: DynamoFunctionDecl, callArgs: List<Any?>, depth: Int): DynamoConstantEvalResult {
+            if (depth > maxCtfeDepth || target.blocks.isEmpty()) return DynamoConstantEvalResult.Leave
+            val regs = arrayOfNulls<Any?>(target.registerCount)
+            val pool = target.constantPool
+            var blockId = 0
+            var ip = 0
+
+            while (remainingSteps-- > 0) {
+                val block = target.blocks.getOrNull(blockId) ?: return DynamoConstantEvalResult.Leave
+                val instr = block.instructions.getOrNull(ip) ?: return DynamoConstantEvalResult.Leave
+                when (instr.opcode) {
+                    DynamoOpcode.NOP -> ip++
+                    DynamoOpcode.MOVE -> {
+                        regs[instr.dst] = regs[instr.srcA]
+                        ip++
+                    }
+                    DynamoOpcode.CONST_I32 -> {
+                        val v = (if (instr.constIndex >= 0) pool.ints[instr.constIndex] else instr.immLong).toInt()
+                        regs[instr.dst] = v
+                        ip++
+                    }
+                    DynamoOpcode.CONST_I64 -> {
+                        val v = if (instr.constIndex >= 0) pool.ints[instr.constIndex] else instr.immLong
+                        regs[instr.dst] = v
+                        ip++
+                    }
+                    DynamoOpcode.CONST_F64 -> {
+                        val v = if (instr.constIndex >= 0) pool.doubles[instr.constIndex] else instr.immDouble
+                        regs[instr.dst] = v
+                        ip++
+                    }
+                    DynamoOpcode.CONST_BOOL -> {
+                        regs[instr.dst] = instr.immBool
+                        ip++
+                    }
+                    DynamoOpcode.CONST_STR -> {
+                        regs[instr.dst] = pool.strings[instr.constIndex]
+                        ip++
+                    }
+                    DynamoOpcode.CONST_NULL -> {
+                        regs[instr.dst] = null
+                        ip++
+                    }
+                    DynamoOpcode.CONST_BYTES -> {
+                        regs[instr.dst] = pool.byteBlobs[instr.constIndex]
+                        ip++
+                    }
+                    DynamoOpcode.LOAD_PARAM -> {
+                        val pIdx = instr.immLong.toInt()
+                        regs[instr.dst] = callArgs.getOrNull(pIdx)
+                        ip++
+                    }
+                    DynamoOpcode.ADD_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a + b
+                        ip++
+                    }
+                    DynamoOpcode.SUB_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a - b
+                        ip++
+                    }
+                    DynamoOpcode.MUL_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a * b
+                        ip++
+                    }
+                    DynamoOpcode.DIV_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        if (b == 0L) return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a / b
+                        ip++
+                    }
+                    DynamoOpcode.REM_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        if (b == 0L) return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a % b
+                        ip++
+                    }
+                    DynamoOpcode.NEG_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = -a
+                        ip++
+                    }
+                    DynamoOpcode.AND_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a and b
+                        ip++
+                    }
+                    DynamoOpcode.OR_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a or b
+                        ip++
+                    }
+                    DynamoOpcode.XOR_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a xor b
+                        ip++
+                    }
+                    DynamoOpcode.SHL_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a shl b.toInt()
+                        ip++
+                    }
+                    DynamoOpcode.SHR_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a shr b.toInt()
+                        ip++
+                    }
+                    DynamoOpcode.USHR_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a ushr b.toInt()
+                        ip++
+                    }
+                    DynamoOpcode.CMP_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asLong(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = evalCmpLong(a, b, instr.predicate)
+                        ip++
+                    }
+                    DynamoOpcode.ADD_F64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asDouble(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a + b
+                        ip++
+                    }
+                    DynamoOpcode.SUB_F64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asDouble(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a - b
+                        ip++
+                    }
+                    DynamoOpcode.MUL_F64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asDouble(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a * b
+                        ip++
+                    }
+                    DynamoOpcode.DIV_F64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asDouble(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a / b
+                        ip++
+                    }
+                    DynamoOpcode.REM_F64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asDouble(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a % b
+                        ip++
+                    }
+                    DynamoOpcode.NEG_F64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = -a
+                        ip++
+                    }
+                    DynamoOpcode.CMP_F64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val b = asDouble(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = evalCmpDouble(a, b, instr.predicate)
+                        ip++
+                    }
+                    DynamoOpcode.CONV_I64_F64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a.toDouble()
+                        ip++
+                    }
+                    DynamoOpcode.CONV_F64_I64 -> {
+                        val a = asDouble(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a.toLong()
+                        ip++
+                    }
+                    DynamoOpcode.CONV_I32_I64 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a.toInt().toLong()
+                        ip++
+                    }
+                    DynamoOpcode.CONV_I64_I32 -> {
+                        val a = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = a.toInt()
+                        ip++
+                    }
+                    DynamoOpcode.BOX -> {
+                        regs[instr.dst] = regs[instr.srcA]
+                        ip++
+                    }
+                    DynamoOpcode.UNBOX -> {
+                        val t = instr.typeArg ?: target.registerTypes[instr.dst]
+                        val coerced = coerceScalar(regs[instr.srcA], t) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = coerced
+                        ip++
+                    }
+                    DynamoOpcode.STR_CONCAT_N -> {
+                        val sb = StringBuilder()
+                        for (r in instr.argRegs) {
+                            val s = scalarToString(regs[r]) ?: return DynamoConstantEvalResult.Leave
+                            sb.append(s)
+                        }
+                        regs[instr.dst] = sb.toString()
+                        ip++
+                    }
+                    DynamoOpcode.DYN_CONCAT -> {
+                        val sa = scalarToString(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        val sb = scalarToString(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        regs[instr.dst] = sa + sb
+                        ip++
+                    }
+                    DynamoOpcode.CALL_DIRECT -> {
+                        val sym = pool.symbols.getOrNull(instr.symbolIndex) ?: return DynamoConstantEvalResult.Leave
+                        val subArgs = instr.argRegs.map { regs[it] }
+                        val intrinsicRes = if (intrinsicRegistry.isPure(sym)) {
+                            intrinsicRegistry.evaluate(sym, subArgs)
+                        } else {
+                            DynamoConstantEvalResult.Leave
+                        }
+                        val subRes = if (intrinsicRes is DynamoConstantEvalResult.Value) {
+                            intrinsicRes
+                        } else {
+                            val subFn = resolveCallee(sym)
+                            if (subFn != null && subFn.effects.isPure && subFn.effects.isNoThrow) {
+                                exec(subFn, subArgs, depth + 1)
+                            } else {
+                                DynamoConstantEvalResult.Leave
+                            }
+                        }
+                        if (subRes !is DynamoConstantEvalResult.Value) return DynamoConstantEvalResult.Leave
+                        if (instr.dst >= 0) regs[instr.dst] = subRes.value
+                        ip++
+                    }
+                    DynamoOpcode.JUMP -> {
+                        blockId = instr.targetBlock
+                        ip = 0
+                    }
+                    DynamoOpcode.BRANCH_IF_TRUE -> {
+                        val cond = rawTruthiness(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        blockId = if (cond) instr.targetBlock else instr.falseBlock
+                        ip = 0
+                    }
+                    DynamoOpcode.BRANCH_IF_FALSE -> {
+                        val cond = rawTruthiness(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        blockId = if (!cond) instr.targetBlock else instr.falseBlock
+                        ip = 0
+                    }
+                    DynamoOpcode.SWITCH_TABLE -> {
+                        val key = asLong(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
+                        var chosen = instr.targetBlock
+                        for (i in instr.switchKeys.indices) {
+                            if (instr.switchKeys[i] == key) {
+                                chosen = instr.switchTargets[i]
+                                break
+                            }
+                        }
+                        blockId = chosen
+                        ip = 0
+                    }
+                    DynamoOpcode.RETURN -> return DynamoConstantEvalResult.Value(regs[instr.srcA])
+                    DynamoOpcode.RETURN_VOID -> return DynamoConstantEvalResult.Value(null)
+                    else -> return DynamoConstantEvalResult.Leave
+                }
+            }
+            return DynamoConstantEvalResult.Leave
+        }
+
+        return exec(fn, args, 0)
+    }
+
+    private fun normalizeLongForType(v: Long, regType: DynamoType?): Long = when (regType) {
+        DynamoType.Bool -> if (v != 0L) 1L else 0L
+        DynamoType.I8 -> v.toByte().toLong()
+        DynamoType.U8 -> v and 0xFFL
+        DynamoType.I16 -> v.toShort().toLong()
+        DynamoType.I32 -> v.toInt().toLong()
+        else -> v
+    }
+
+    private fun normalizePrecompForType(v: PrecompVal, regType: DynamoType?): PrecompVal = when (regType) {
+        DynamoType.Bool -> asLong(v)?.let { PrecompVal.BoolVal(it != 0L) } ?: v
+        DynamoType.I8 -> asLong(v)?.let { PrecompVal.I64Val(it.toByte().toLong()) } ?: v
+        DynamoType.U8 -> asLong(v)?.let { PrecompVal.I64Val(it and 0xFFL) } ?: v
+        DynamoType.I16 -> asLong(v)?.let { PrecompVal.I64Val(it.toShort().toLong()) } ?: v
+        DynamoType.I32 -> asLong(v)?.let { PrecompVal.I32Val(it.toInt()) } ?: v
+        DynamoType.F32 -> asDouble(v)?.let { PrecompVal.F64Val(it.toFloat().toDouble()) } ?: v
+        else -> v
+    }
+
+    private fun foldLocalTypedInstr(
+        instr: DynamoInstruction,
+        constMap: Map<Int, PrecompVal>,
+        pool: DynamoConstantPoolSession,
+        dstType: DynamoType? = null
+    ): DynamoInstruction? {
+        if (instr.dst < 0) return null
+        val a = constMap[instr.srcA]
+        val b = constMap[instr.srcB]
+        val aLong = asLong(a)
+        val bLong = asLong(b)
+        val aDouble = asDouble(a)
+        val bDouble = asDouble(b)
+
+        fun foldLong(v: Long): DynamoInstruction = when (dstType) {
+            DynamoType.Bool -> pool.constBool(instr.dst, v != 0L, instr.line)
+            DynamoType.I32 -> pool.constI32(instr.dst, v.toInt(), instr.line)
+            else -> pool.constI64(instr.dst, normalizeLongForType(v, dstType), instr.line)
+        }
+
+        fun foldDouble(v: Double): DynamoInstruction =
+            pool.constF64(instr.dst, if (dstType == DynamoType.F32) v.toFloat().toDouble() else v, instr.line)
+
+        return when (instr.opcode) {
+            DynamoOpcode.NEG_I64 -> if (aLong != null) foldLong(-aLong) else null
+            DynamoOpcode.NEG_F64 -> if (aDouble != null) foldDouble(-aDouble) else null
+            DynamoOpcode.CONV_I64_F64 -> if (aLong != null) foldDouble(aLong.toDouble()) else null
+            DynamoOpcode.CONV_F64_I64 -> if (aDouble != null) foldLong(aDouble.toLong()) else null
+            DynamoOpcode.CONV_I32_I64 -> if (aLong != null) foldLong(aLong.toInt().toLong()) else null
+            DynamoOpcode.CONV_I64_I32 -> if (aLong != null) pool.constI32(instr.dst, aLong.toInt(), instr.line) else null
+            DynamoOpcode.ADD_I64 -> if (aLong != null && bLong != null) foldLong(aLong + bLong) else null
+            DynamoOpcode.SUB_I64 -> if (aLong != null && bLong != null) foldLong(aLong - bLong) else null
+            DynamoOpcode.MUL_I64 -> if (aLong != null && bLong != null) foldLong(aLong * bLong) else null
+            DynamoOpcode.DIV_I64 -> if (aLong != null && bLong != null && bLong != 0L) foldLong(aLong / bLong) else null
+            DynamoOpcode.REM_I64 -> if (aLong != null && bLong != null && bLong != 0L) foldLong(aLong % bLong) else null
+            DynamoOpcode.AND_I64 -> if (aLong != null && bLong != null) foldLong(aLong and bLong) else null
+            DynamoOpcode.OR_I64 -> if (aLong != null && bLong != null) foldLong(aLong or bLong) else null
+            DynamoOpcode.XOR_I64 -> if (aLong != null && bLong != null) foldLong(aLong xor bLong) else null
+            DynamoOpcode.SHL_I64 -> if (aLong != null && bLong != null) foldLong(aLong shl bLong.toInt()) else null
+            DynamoOpcode.SHR_I64 -> if (aLong != null && bLong != null) foldLong(aLong shr bLong.toInt()) else null
+            DynamoOpcode.USHR_I64 -> if (aLong != null && bLong != null) foldLong(aLong ushr bLong.toInt()) else null
+            DynamoOpcode.CMP_I64 -> if (aLong != null && bLong != null) pool.constBool(instr.dst, evalCmpLong(aLong, bLong, instr.predicate), instr.line) else null
+            DynamoOpcode.ADD_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble + bDouble) else null
+            DynamoOpcode.SUB_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble - bDouble) else null
+            DynamoOpcode.MUL_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble * bDouble) else null
+            DynamoOpcode.DIV_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble / bDouble) else null
+            DynamoOpcode.REM_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble % bDouble) else null
+            DynamoOpcode.CMP_F64 -> if (aDouble != null && bDouble != null) pool.constBool(instr.dst, evalCmpDouble(aDouble, bDouble, instr.predicate), instr.line) else null
+            else -> null
+        }
+    }
+
+    private fun rawToConstInstr(
+        dst: Int,
+        value: Any?,
+        line: Int,
+        pool: DynamoConstantPoolSession,
+        regType: DynamoType
+    ): DynamoInstruction? = when (value) {
+        null -> pool.constNull(dst, line)
+        is Boolean -> pool.constBool(dst, value, line)
+        is Int -> if (regType == DynamoType.I64) pool.constI64(dst, value.toLong(), line) else pool.constI32(dst, value, line)
+        is Long -> if (regType == DynamoType.I32) pool.constI32(dst, value.toInt(), line) else pool.constI64(dst, value, line)
+        is Double -> pool.constF64(dst, value, line)
+        is Float -> pool.constF64(dst, value.toDouble(), line)
+        is String -> pool.constStr(dst, value, line)
+        is ByteArray -> pool.constBytes(dst, value, line)
+        else -> null
+    }
+
+    private fun toRawValue(v: PrecompVal): Any? = when (v) {
+        is PrecompVal.BoolVal -> v.value
+        is PrecompVal.I32Val -> v.value
+        is PrecompVal.I64Val -> v.value
+        is PrecompVal.F64Val -> v.value
+        is PrecompVal.StrVal -> v.value
+        is PrecompVal.NullVal -> null
+        is PrecompVal.BytesVal -> v.value
+    }
+
+    private fun toConcatString(v: PrecompVal): String? = when (v) {
+        is PrecompVal.StrVal -> v.value
+        is PrecompVal.I32Val -> v.value.toString()
+        is PrecompVal.I64Val -> v.value.toString()
+        is PrecompVal.F64Val -> v.value.toString()
+        is PrecompVal.BoolVal -> v.value.toString()
+        is PrecompVal.NullVal -> "null"
+        is PrecompVal.BytesVal -> null
+    }
+
+    private fun scalarToString(v: Any?): String? = when (v) {
+        null -> "null"
+        is String, is Int, is Long, is Double, is Float, is Boolean -> v.toString()
+        else -> null
+    }
+
+    private fun coerceScalar(v: Any?, t: DynamoType): Any? = when (t) {
+        DynamoType.Bool -> rawTruthiness(v)
+        DynamoType.I32 -> asLong(v)?.toInt()
+        DynamoType.I64 -> asLong(v)
+        DynamoType.F64 -> asDouble(v)
+        DynamoType.Str -> if (v == null) null else scalarToString(v)
+        DynamoType.Dynamic -> v
+        is DynamoType.Nullable -> if (v == null) null else coerceScalar(v, t.inner)
+        else -> null
+    }
+
+    private fun truthinessOf(v: PrecompVal?): Boolean? = when (v) {
+        is PrecompVal.BoolVal -> v.value
+        is PrecompVal.I32Val -> v.value != 0
+        is PrecompVal.I64Val -> v.value != 0L
+        is PrecompVal.F64Val -> v.value != 0.0 && !v.value.isNaN()
+        is PrecompVal.StrVal -> v.value.isNotEmpty()
+        is PrecompVal.NullVal -> false
+        is PrecompVal.BytesVal -> true
+        null -> null
+    }
+
+    private fun rawTruthiness(v: Any?): Boolean? = when (v) {
+        null -> false
+        is Boolean -> v
+        is Int -> v != 0
+        is Long -> v != 0L
+        is Double -> v != 0.0 && !v.isNaN()
+        is Float -> v != 0.0f && !v.isNaN()
+        is String -> v.isNotEmpty()
+        is ByteArray -> true
+        else -> null
+    }
+
+    private fun asLong(v: PrecompVal?): Long? = when (v) {
+        is PrecompVal.I32Val -> v.value.toLong()
+        is PrecompVal.I64Val -> v.value
+        is PrecompVal.BoolVal -> if (v.value) 1L else 0L
+        else -> null
+    }
+
+    private fun asLong(v: Any?): Long? = when (v) {
+        is Long -> v
+        is Int -> v.toLong()
+        is Short -> v.toLong()
+        is Byte -> v.toLong()
+        is Boolean -> if (v) 1L else 0L
+        else -> null
+    }
+
+    private fun asDouble(v: PrecompVal?): Double? = when (v) {
+        is PrecompVal.F64Val -> v.value
+        is PrecompVal.I32Val -> v.value.toDouble()
+        is PrecompVal.I64Val -> v.value.toDouble()
+        else -> null
+    }
+
+    private fun asDouble(v: Any?): Double? = when (v) {
+        is Double -> v
+        is Float -> v.toDouble()
+        is Long -> v.toDouble()
+        is Int -> v.toDouble()
+        else -> null
+    }
+
+    private fun evalCmpLong(a: Long, b: Long, p: DynamoCmpPredicate): Boolean = when (p) {
+        DynamoCmpPredicate.EQ -> a == b
+        DynamoCmpPredicate.NE -> a != b
+        DynamoCmpPredicate.LT -> a < b
+        DynamoCmpPredicate.LE -> a <= b
+        DynamoCmpPredicate.GT -> a > b
+        DynamoCmpPredicate.GE -> a >= b
+    }
+
+    private fun evalCmpDouble(a: Double, b: Double, p: DynamoCmpPredicate): Boolean = when (p) {
+        DynamoCmpPredicate.EQ -> a == b
+        DynamoCmpPredicate.NE -> a != b
+        DynamoCmpPredicate.LT -> a < b
+        DynamoCmpPredicate.LE -> a <= b
+        DynamoCmpPredicate.GT -> a > b
+        DynamoCmpPredicate.GE -> a >= b
+    }
+}
