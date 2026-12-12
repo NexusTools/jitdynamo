@@ -1,5 +1,6 @@
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
+    id("com.nexustools.knode.jest")
 }
 
 kotlin {
@@ -16,7 +17,6 @@ kotlin {
         }
     }
     macosArm64()
-    macosX64()
 
     sourceSets {
         commonMain.dependencies {
@@ -24,8 +24,18 @@ kotlin {
             api(project(":runtime-spi"))
             api(project(":interpreter"))
         }
-        commonTest.dependencies {
-            implementation(kotlin("test"))
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
+            }
+        }
+        val mingwJest = maybeCreate("mingwJest").apply {
+            dependsOn(commonJest)
         }
     }
+}
+
+kjest {
+    autoDiscoverSuites.set(true)
+    allowLegacyTestSourceSets.set(false)
 }

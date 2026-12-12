@@ -23,6 +23,7 @@ open class JitDynamoNativeSharedLibraryCatalog {
         manifest: JitDynamoKlibManifestInfo,
         konanTarget: String
     ): Pair<String, Int>? {
+        if (!isNativeDesktopKonanTarget(toKonanTargetName(konanTarget))) return null
         val meta = classifyGroupMeta(manifest) ?: return null
         return meta.stem to meta.tierOrder
     }
@@ -41,7 +42,16 @@ open class JitDynamoNativeSharedLibraryCatalog {
             )
         }
 
-        if (isJitDynamoCoreKlib(unique, shortName) || isKonanRuntimeKlib(unique, shortName)) {
+        if (isKonanRuntimeKlib(unique, shortName)) {
+            return GroupMeta(
+                stem = KLIB_STEM,
+                tierOrder = TIER_KLIB,
+                isCoreRuntime = true,
+                isFrontendPlugin = false
+            )
+        }
+
+        if (isJitDynamoCoreKlib(unique, shortName)) {
             return GroupMeta(
                 stem = CORE_STEM,
                 tierOrder = TIER_CORE,
@@ -125,29 +135,23 @@ open class JitDynamoNativeSharedLibraryCatalog {
         }
 
         if (platformByUnique.isNotEmpty()) {
-            val coreTargetStem = if (CORE_STEM in manifestsByStem) {
-                CORE_STEM
-            } else {
-                manifestsByStem.keys.minWithOrNull(
-                    compareBy<String> { groupMetaByStem.getValue(it).tierOrder }.thenBy { it }
-                ) ?: CORE_STEM
-            }
+            val klibTargetStem = KLIB_STEM
             groupMetaByStem.putIfAbsent(
-                coreTargetStem,
+                klibTargetStem,
                 GroupMeta(
-                    stem = coreTargetStem,
-                    tierOrder = TIER_CORE,
+                    stem = klibTargetStem,
+                    tierOrder = TIER_KLIB,
                     isCoreRuntime = true,
                     isFrontendPlugin = false
                 )
             )
-            val targetList = manifestsByStem.getOrPut(coreTargetStem) { mutableListOf() }
+            val targetList = manifestsByStem.getOrPut(klibTargetStem) { mutableListOf() }
             val existingUnique = targetList.mapTo(HashSet()) { it.uniqueName.lowercase(Locale.ROOT) }
             for ((lowerPlat, info) in platformByUnique) {
                 if (existingUnique.add(lowerPlat)) {
                     targetList.add(info)
                 }
-                stemByUniqueName[lowerPlat] = coreTargetStem
+                stemByUniqueName[lowerPlat] = klibTargetStem
             }
         }
 
@@ -171,7 +175,11 @@ open class JitDynamoNativeSharedLibraryCatalog {
                 }
             }
             val meta = groupMetaByStem.getValue(stem)
-            if (stem != CORE_STEM && CORE_STEM in manifestsByStem && !meta.isCoreRuntime) {
+            if (stem != KLIB_STEM && KLIB_STEM in manifestsByStem) {
+                depsByStem.getValue(stem).add(KLIB_STEM)
+                dependentsByStem.getValue(KLIB_STEM).add(stem)
+            }
+            if (stem != KLIB_STEM && stem != CORE_STEM && CORE_STEM in manifestsByStem && !meta.isCoreRuntime) {
                 depsByStem.getValue(stem).add(CORE_STEM)
                 dependentsByStem.getValue(CORE_STEM).add(stem)
             }
@@ -439,7 +447,8 @@ open class JitDynamoNativeSharedLibraryCatalog {
             lowerUnique.startsWith("org.jetbrains.kotlinx:kotlinx-atomicfu") ||
             lowerUnique.startsWith("org.jetbrains.kotlinx:kotlinx-coroutines") ||
             lowerShort == "stdlib" ||
-            lowerShort == "atomicfu"
+            lowerShort == "atomicfu" ||
+            lowerShort == "kotlinx-coroutines-core"
 
     protected open fun isJitDynamoCoreKlib(lowerUnique: String, lowerShort: String): Boolean =
         lowerUnique.startsWith("com.nexustools.jitdynamo:") ||
@@ -464,7 +473,9 @@ open class JitDynamoNativeSharedLibraryCatalog {
     }
 
     companion object {
+        const val KLIB_STEM = "klib"
         const val CORE_STEM = "jitdynamo"
+        const val TIER_KLIB = 0
         const val TIER_CORE = 10
         const val TIER_FRONTENDS = 20
 

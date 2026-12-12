@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     `kotlin-dsl`
     `java-gradle-plugin`
+    id("com.nexustools.knode.jest")
     jacoco
 }
 
@@ -17,22 +18,28 @@ kotlin {
     }
 }
 
+kotlin.target.compilations.maybeCreate("jest")
+
 dependencies {
     compileOnly(gradleApi())
-    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.20")
+    implementation(libs.kotlin.gradle.plugin)
     implementation(project(":ir"))
     implementation(project(":aot-java"))
     implementation(project(":aot-kotlin"))
     implementation(project(":classwrapper"))
-    testImplementation(kotlin("test"))
-    testImplementation(kotlin("test-junit5"))
+    "jestImplementation"(gradleApi())
+    "jestImplementation"(gradleTestKit())
+    "jestImplementation"("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
 }
 
-tasks.test {
-    useJUnitPlatform()
+kjest {
+    autoDiscoverSuites.set(true)
+    allowLegacyTestSourceSets.set(false)
+    timeoutMs.set(60_000L)
 }
 
 gradlePlugin {
+    testSourceSets(sourceSets.getByName("jest"))
     plugins {
         create("jitDynamoPlugin") {
             id = "com.nexustools.jitdynamo"

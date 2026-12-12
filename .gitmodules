@@ -1,0 +1,3 @@
+[submodule "lib/knode"]
+	path = lib/knode
+	url = https://github.com/NexusTools/knode.git

@@ -33,6 +33,20 @@ class DynamoGenerator internal constructor(
         }
     }
 
+    fun throwException(thrownPayload: Any?, throwable: Throwable): DynamoGeneratorStep {
+        hasLookahead = false
+        lookaheadValue = null
+        if (frame.isDone) {
+            throw throwable
+        }
+        val yielded = runFrameThrow(thrownPayload, throwable)
+        return if (yielded) {
+            DynamoGeneratorStep(value = frame.yieldedValue, done = false)
+        } else {
+            DynamoGeneratorStep(value = frame.returnValue, done = true)
+        }
+    }
+
     override fun hasNext(): Boolean {
         if (hasLookahead) return true
         if (frame.isDone) return false
@@ -63,6 +77,18 @@ class DynamoGenerator internal constructor(
         stackTrace.pushFrame(fn.frameDescriptor, fn.name, fn.sourceSpan?.startLine ?: -1)
         return try {
             frame.runUntilYieldOrReturn(sentValue)
+        } finally {
+            stackTrace.truncate(savedDepth)
+        }
+    }
+
+    private fun runFrameThrow(thrownPayload: Any?, throwable: Throwable): Boolean {
+        val stackTrace = frame.interpreter.stackTrace
+        val savedDepth = stackTrace.depth()
+        val fn = frame.fn
+        stackTrace.pushFrame(fn.frameDescriptor, fn.name, fn.sourceSpan?.startLine ?: -1)
+        return try {
+            frame.resumeWithThrow(thrownPayload, throwable)
         } finally {
             stackTrace.truncate(savedDepth)
         }

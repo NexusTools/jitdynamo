@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
+    id("com.nexustools.knode.jest")
     jacoco
 }
 
@@ -19,7 +20,12 @@ kotlin {
         namespace = "com.nexustools.jitdynamo.wrapper"
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = false
+            isReturnDefaultValues = true
+        }
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_11)
         }
@@ -32,7 +38,6 @@ kotlin {
     linuxX64()
     linuxArm64()
     macosArm64()
-    macosX64()
 
     js {
         browser()
@@ -72,16 +77,25 @@ kotlin {
         named("desktopNativeMain").dependencies {
             api(project(":native"))
         }
-        commonTest.dependencies {
-            implementation(kotlin("test"))
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
+            }
         }
-        jvmTest.dependencies {
-            implementation(kotlin("test-junit5"))
+        val jvmJest = maybeCreate("jvmJest").apply {
+            dependsOn(commonJest)
         }
     }
 }
 
-tasks.named<Test>("jvmTest") {
-    useJUnitPlatform()
-    jvmArgs("-Xverify:all")
+kjest {
+    autoDiscoverSuites.set(true)
+    allowLegacyTestSourceSets.set(false)
+    timeoutMs.set(60_000L)
+}
+
+tasks.withType<com.nexustools.knode.jest.gradle.KJestExecTask>().configureEach {
+    if (name == "jestJvm") {
+        extraJvmArgs.add("-Xverify:all")
+    }
 }

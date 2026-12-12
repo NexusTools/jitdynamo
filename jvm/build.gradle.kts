@@ -2,6 +2,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
+    id("com.nexustools.knode.jest")
     jacoco
 }
 
@@ -19,14 +20,21 @@ kotlin {
             api(project(":interpreter"))
             api(project(":aot-java"))
         }
-        jvmTest.dependencies {
-            implementation(kotlin("test"))
-            implementation(kotlin("test-junit5"))
+        val jvmJest = maybeCreate("jvmJest").apply {
+            dependencies {
+                implementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
+            }
         }
     }
 }
 
-tasks.named<Test>("jvmTest") {
-    useJUnitPlatform()
-    jvmArgs("-Xverify:all")
+kjest {
+    autoDiscoverSuites.set(true)
+    allowLegacyTestSourceSets.set(false)
+}
+
+tasks.withType<com.nexustools.knode.jest.gradle.KJestExecTask>().configureEach {
+    if (name == "jestJvm") {
+        extraJvmArgs.add("-Xverify:all")
+    }
 }

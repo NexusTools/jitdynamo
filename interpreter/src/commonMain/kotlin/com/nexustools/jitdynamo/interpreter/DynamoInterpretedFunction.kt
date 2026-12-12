@@ -1,6 +1,7 @@
 package com.nexustools.jitdynamo.interpreter
 
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
+import com.nexustools.jitdynamo.ir.DynamoTryRegion
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
@@ -32,6 +33,36 @@ class DynamoInterpretedFunction internal constructor(
     private var formatTemplateCache: Array<Any?>? = null
     private var precompiledArtifactCache: Array<Any?>? = null
     private val framePool = ArrayList<DynamoExecutionFrame>(4)
+
+    internal val captureSlotBySymbolIndex: IntArray = run {
+        val symbols = declaration.constantPool.symbols
+        val captureNames = declaration.captureNames
+        if (symbols.isEmpty() || captureNames.isEmpty()) {
+            IntArray(0)
+        } else {
+            val nameToIdx = HashMap<String, Int>(captureNames.size * 2)
+            for (i in captureNames.indices) {
+                val name = captureNames[i]
+                if (!nameToIdx.containsKey(name)) {
+                    nameToIdx[name] = i
+                }
+            }
+            IntArray(symbols.size) { symIdx -> nameToIdx[symbols[symIdx]] ?: -1 }
+        }
+    }
+
+    internal val sortedTryRegions: List<DynamoTryRegion> =
+        declaration.tryRegions.sortedBy { it.tryEndBlock - it.tryStartBlock }
+
+    internal val hasFinallyRegions: Boolean =
+        declaration.tryRegions.any { it.finallyBlock >= 0 }
+
+    internal val nestedLookup: Map<String, DynamoFunctionDecl> = buildMap {
+        for (nested in declaration.nestedFunctions) {
+            put(nested.id, nested)
+            put(nested.name, nested)
+        }
+    }
 
     internal val pooledFrameCount: Int
         get() = framePool.size

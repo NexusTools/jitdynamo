@@ -22,6 +22,7 @@ object JvmDynamoRuntimeSupport {
 
     private val MISSING_FIELD_SENTINEL = Any()
     private val OPCODES_BY_ORDINAL = DynamoOpcode.entries.toTypedArray()
+    private val EMPTY_ANY_ARRAY: Array<Any?> = emptyArray()
 
     private val declaredFieldCache = object : ClassValue<ConcurrentHashMap<String, Any>>() {
         override fun computeValue(type: Class<*>): ConcurrentHashMap<String, Any> = ConcurrentHashMap()
@@ -129,6 +130,9 @@ object JvmDynamoRuntimeSupport {
         functionName: String,
         args: Array<Any?>
     ): Any? {
+        if (functionName.startsWith("wasm_") && !functionName.startsWith("wasm_fn_")) {
+            return hooks.callDirect(functionName, args)
+        }
         val context = JvmHooksContext.getModuleContext(callerClass)
         val binding = context?.findBinding(functionName)
         if (binding != null) {
@@ -441,6 +445,39 @@ object JvmDynamoRuntimeSupport {
         return JvmGenerator(state, stepHandle)
     }
 
+    private fun resolveSpreaderHandle(
+        binding: JvmHooksContext.FunctionBinding,
+        context: JvmHooksContext.ModuleContext
+    ): MethodHandle {
+        binding.cachedSpreaderHandle?.let { return it }
+        val mh = resolveMethodHandle(binding, context)
+        val arity = mh.type().parameterCount()
+        val spreader = mh.asType(MethodType.genericMethodType(arity)).asSpreader(Array<Any?>::class.java, arity)
+        binding.cachedSpreaderHandle = spreader
+        return spreader
+    }
+
+    private fun isAlreadyExactType(value: Any?, type: DynamoType): Boolean = when (type) {
+        DynamoType.I64 -> value is Long
+        DynamoType.F64 -> value is Double
+        DynamoType.I32 -> value is Int
+        DynamoType.F32 -> value is Float
+        DynamoType.Bool -> value is Boolean
+        DynamoType.Dynamic -> true
+        is DynamoType.Ref -> type.fqn == "java/lang/Object"
+        else -> false
+    }
+
+    private fun allParamsMatchExact(
+        args: Array<Any?>,
+        params: List<com.nexustools.jitdynamo.ir.DynamoParamDecl>
+    ): Boolean {
+        for (i in params.indices) {
+            if (!isAlreadyExactType(args[i], params[i].type)) return false
+        }
+        return true
+    }
+
     fun invokeBinding(
         binding: JvmHooksContext.FunctionBinding,
         context: JvmHooksContext.ModuleContext,
@@ -448,32 +485,46 @@ object JvmDynamoRuntimeSupport {
         receiver: Any?,
         captures: Array<Any?>
     ): Any? {
-        val mh = resolveMethodHandle(binding, context)
+        val spreader = resolveSpreaderHandle(binding, context)
         val params = binding.declaration.params
-        val callArgs = ArrayList<Any?>(params.size + 2)
-        if (!binding.isStatic) {
-            callArgs.add(receiver)
-        }
-        for (i in params.indices) {
-            val raw = if (i < args.size) args[i] else defaultForType(params[i].type)
-            callArgs.add(DynamoValueCodec.coerceToType(raw, params[i].type))
-        }
-        if (binding.hasCapturesParam) {
-            val paddedCaptures = if (captures.size == binding.declaration.captureNames.size) {
-                captures
-            } else {
-                Array(binding.declaration.captureNames.size) { idx ->
-                    if (idx < captures.size) captures[idx] else null
+        val paramCount = params.size
+        val callArray: Array<Any?> = if (binding.isStatic && !binding.hasCapturesParam) {
+            when {
+                paramCount == 0 -> EMPTY_ANY_ARRAY
+                args.size == paramCount && allParamsMatchExact(args, params) -> args
+                else -> Array(paramCount) { i ->
+                    val raw = if (i < args.size) args[i] else defaultForType(params[i].type)
+                    if (isAlreadyExactType(raw, params[i].type)) raw else DynamoValueCodec.coerceToType(raw, params[i].type)
                 }
             }
-            callArgs.add(paddedCaptures)
+        } else {
+            val hasReceiver = !binding.isStatic
+            val totalLen = paramCount + (if (hasReceiver) 1 else 0) + (if (binding.hasCapturesParam) 1 else 0)
+            val arr = arrayOfNulls<Any?>(totalLen)
+            var idx = 0
+            if (hasReceiver) {
+                arr[idx++] = receiver
+            }
+            for (i in 0 until paramCount) {
+                val raw = if (i < args.size) args[i] else defaultForType(params[i].type)
+                arr[idx++] = if (isAlreadyExactType(raw, params[i].type)) raw else DynamoValueCodec.coerceToType(raw, params[i].type)
+            }
+            if (binding.hasCapturesParam) {
+                val expectedCaps = binding.declaration.captureNames.size
+                arr[idx] = if (captures.size == expectedCaps) {
+                    captures
+                } else {
+                    Array(expectedCaps) { ci -> if (ci < captures.size) captures[ci] else null }
+                }
+            }
+            arr
         }
         val result = if (binding.isStatic && receiver != null) {
             JvmHooksContext.withReceiver(receiver) {
-                mh.invokeWithArguments(callArgs)
+                spreader.invokeExact(callArray)
             }
         } else {
-            mh.invokeWithArguments(callArgs)
+            spreader.invokeExact(callArray)
         }
         return if (binding.declaration.returnType == DynamoType.Void) Unit else result
     }

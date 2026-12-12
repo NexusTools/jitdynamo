@@ -82,3 +82,10 @@ Language-agnostic multi-tier compiler, 12-pass IR optimizer, Native JIT, direct 
 6. **Gradle Plugin & Packaging (`:gradle-plugin`)**:
    - `JitDynamoGradlePlugin` configures `jitdynamo { ... }` (`JitDynamoExtension`, `O3` default) and `JitDynamoTranspileTask`, discovering both per-file **`JitDynamoFrontendProvider`** and whole-library/package-graph **`JitDynamoLibraryFrontendProvider`** (e.g., `NjsNpmFrontendProvider`, `KphpComposerFrontendProvider`) via `ServiceLoader`.
    - `JitDynamoBuildNativeSharedLibsTask` builds `jitdynamo.dll`/`libjitdynamo.so`/`libjitdynamo.dylib` via Stage A/B Konan `dynamic_cache` compilation; JVM and mobile/web targets bundle portable modules into a single JAR/APK/framework/bundle.
+
+---
+
+## 6. Unified `knode:jest` Testing (`lib/knode`)
+
+- `lib/knode` (`jitdynamo-knode-jest-gradle-plugin`) is wired solely for testing while core modules retain zero `knode`/`GenericUI` runtime dependencies.
+- Author `@JestSuite` + `jestSuite(...)` suites in `src/commonJest/kotlin`, `src/<target>Jest/kotlin`, or `src/jest/kotlin` (zero JUnit/`kotlin.test`, enforced by `verifyKNodeJestOnlyTests`); run `jest(Platform)(Arch)?` and `jestCoverageReport -PkjestCoverage=true` with `-Xverify:all`, `allowInterpreterFallback = false`, and `nativeExecutions > 0`.

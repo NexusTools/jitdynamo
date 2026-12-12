@@ -29,13 +29,19 @@ class DynamoEscapeAnalysisPass(
 
         val defCounts = IntArray(fn.registerCount)
         val defInstrs = arrayOfNulls<DynamoInstruction>(fn.registerCount)
+        val defBlocks = IntArray(fn.registerCount) { -1 }
+        val defIndices = IntArray(fn.registerCount) { -1 }
         val singleConstInts = HashMap<Int, Long>()
 
-        for (block in fn.blocks) {
-            for (instr in block.instructions) {
+        for (blockIdx in fn.blocks.indices) {
+            val block = fn.blocks[blockIdx]
+            for (instrIdx in block.instructions.indices) {
+                val instr = block.instructions[instrIdx]
                 if (instr.dst in 0 until fn.registerCount) {
                     defCounts[instr.dst]++
                     defInstrs[instr.dst] = instr
+                    defBlocks[instr.dst] = blockIdx
+                    defIndices[instr.dst] = instrIdx
                     when (instr.opcode) {
                         DynamoOpcode.CONST_I32 -> {
                             val v = (if (instr.constIndex >= 0) fn.constantPool.ints.getOrNull(instr.constIndex) ?: instr.immLong else instr.immLong).toInt().toLong()
@@ -84,9 +90,14 @@ class DynamoEscapeAnalysisPass(
             return fn
         }
 
+        val objReadSites = HashMap<Int, ArrayList<Triple<String, Int, Int>>>()
+        val objWriteSites = HashMap<Int, HashMap<String, HashMap<Int, Int>>>()
+
         // Verify non-escape across every instruction in the function.
-        for (block in fn.blocks) {
-            for (instr in block.instructions) {
+        for (blockIdx in fn.blocks.indices) {
+            val block = fn.blocks[blockIdx]
+            for (instrIdx in block.instructions.indices) {
+                val instr = block.instructions[instrIdx]
                 when (instr.opcode) {
                     DynamoOpcode.LOAD_CELL -> {
                         objCandidates.remove(instr.srcA)
@@ -103,10 +114,11 @@ class DynamoEscapeAnalysisPass(
                         cellCandidates.remove(instr.srcA)
                         arrCandidates.remove(instr.srcA)
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
-                        if (sym == null) {
+                        if (sym == null || sym == "__proto__") {
                             objCandidates.remove(instr.srcA)
                         } else if (instr.srcA in objCandidates) {
                             objFields.getOrPut(instr.srcA) { LinkedHashSet() }.add(sym)
+                            objReadSites.getOrPut(instr.srcA) { ArrayList() }.add(Triple(sym, blockIdx, instrIdx))
                         }
                     }
                     DynamoOpcode.SET_FIELD, DynamoOpcode.SET_PROP_IC -> {
@@ -116,10 +128,17 @@ class DynamoEscapeAnalysisPass(
                         arrCandidates.remove(instr.srcA)
                         arrCandidates.remove(instr.srcB)
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
-                        if (sym == null) {
+                        if (sym == null || sym == "__proto__") {
                             objCandidates.remove(instr.srcA)
                         } else if (instr.srcA in objCandidates) {
                             objFields.getOrPut(instr.srcA) { LinkedHashSet() }.add(sym)
+                            val blockMap = objWriteSites
+                                .getOrPut(instr.srcA) { HashMap() }
+                                .getOrPut(sym) { HashMap() }
+                            val prev = blockMap[blockIdx]
+                            if (prev == null || instrIdx < prev) {
+                                blockMap[blockIdx] = instrIdx
+                            }
                         }
                     }
                     DynamoOpcode.GET_INDEX -> {
@@ -164,6 +183,48 @@ class DynamoEscapeAnalysisPass(
                             arrCandidates.remove(r)
                         }
                     }
+                }
+            }
+        }
+
+        // Only scalarize NEW_OBJECT instances when every property read is strictly dominated by a write
+        // to that same property on this object (preserving prototype lookups such as `{}.toString`).
+        if (objCandidates.isNotEmpty()) {
+            val domTree = DynamoCfgDomTree(fn)
+            val iter = objCandidates.iterator()
+            while (iter.hasNext()) {
+                val objReg = iter.next()
+                val reads = objReadSites[objReg] ?: continue
+                val writesByField = objWriteSites[objReg]
+                val defBlock = defBlocks[objReg]
+                var allReadsDominated = true
+                for ((sym, readBlock, readIdx) in reads) {
+                    val fieldWrites = writesByField?.get(sym)
+                    if (fieldWrites == null) {
+                        allReadsDominated = false
+                        break
+                    }
+                    val sameBlockWrite = fieldWrites[readBlock]
+                    var covered = sameBlockWrite != null && sameBlockWrite < readIdx &&
+                        (readBlock != defBlock || sameBlockWrite > defIndices[objReg])
+                    if (!covered) {
+                        for ((writeBlock, _) in fieldWrites) {
+                            if (writeBlock != readBlock &&
+                                domTree.dominates(defBlock, writeBlock) &&
+                                domTree.dominates(writeBlock, readBlock)
+                            ) {
+                                covered = true
+                                break
+                            }
+                        }
+                    }
+                    if (!covered) {
+                        allReadsDominated = false
+                        break
+                    }
+                }
+                if (!allReadsDominated) {
+                    iter.remove()
                 }
             }
         }

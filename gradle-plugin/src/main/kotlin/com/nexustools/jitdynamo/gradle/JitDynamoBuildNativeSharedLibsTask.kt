@@ -24,9 +24,10 @@ import java.util.Properties
 import java.util.zip.ZipFile
 
 /**
- * Compiles and stages `jitdynamo` desktop-native shared libraries (`jitdynamo.dll` + `jitdynamo.dll.a`,
- * `libjitdynamo.so`, `libjitdynamo.dylib`) via Stage A Konan `dynamic_cache` compilation and Stage B
- * shared library linking, using content-addressed caching under Gradle user home.
+ * Compiles and stages `jitdynamo` desktop-native shared libraries (`klib.dll` + `jitdynamo.dll`,
+ * `libklib.so` + `libjitdynamo.so`, `libklib.dylib` + `libjitdynamo.dylib`, and optional
+ * `jitdynamo-frontend-*` plugins) via Stage A Konan `dynamic_cache` compilation and Stage B
+ * shared library linking, reusing an external Tier 0 `klib` when coordinated with KNode/KPHP/GenericUI.
  */
 @DisableCachingByDefault(
     because = "Maintains a cross-project content-addressed shared library cache under Gradle user home"
@@ -53,6 +54,18 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
     @get:Input
     @get:Optional
     abstract val gradleUserHomePath: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val externalKlibSharedLibsDirPath: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val externalKlibFacadeCacheRootDirPath: Property<String>
+
+    @get:Input
+    @get:Optional
+    abstract val externalKlibCachedLibrariesManifestPath: Property<String>
 
     @get:InputFiles
     @get:Classpath
@@ -168,12 +181,27 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
             info.uniqueName to computeKlibFingerprint(info.klibFile, target)
         }
 
+        val externalKlibCtx = resolveExternalKlibContext(target)
+        val klibPlanUniqueNames = plans.firstOrNull {
+            it.stem == JitDynamoNativeSharedLibraryCatalog.KLIB_STEM
+        }?.uniqueNames?.toSet().orEmpty()
+
         val konanProps = loadKonanProperties(konanHomeDir)
         val stageACacheDirByUnique = LinkedHashMap<String, File>()
         val manifestLines = mutableListOf<String>()
 
-        // Stage A: Compile per-klib Konan caches cleanly in topological order.
+        // Stage A: Compile per-klib Konan caches cleanly in topological order (reusing external Tier 0 klib facades when present).
         for (info in orderedKlibInfos) {
+            val externalFacade = if (externalKlibCtx != null && info.uniqueName in klibPlanUniqueNames) {
+                externalKlibCtx.findFacadeDir(info)
+            } else {
+                null
+            }
+            if (externalFacade != null) {
+                stageACacheDirByUnique[info.uniqueName] = externalFacade
+                continue
+            }
+
             val cacheKey = sha256Hex(
                 ("${info.uniqueName}|${klibHashes[info.uniqueName]}|$target|$modeKey|v1").toByteArray(Charsets.UTF_8)
             ).take(24)
@@ -201,12 +229,20 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
             manifestLines.add("${info.klibFile.absolutePath}=${facadeDir.absolutePath}")
         }
 
-        // Stage B: Link combined shared library per plan (`jitdynamo.dll`+`.dll.a`, `libjitdynamo.so`, `libjitdynamo.dylib`).
+        // Stage B: Link combined shared library per plan (`klib`, `jitdynamo`, `jitdynamo-frontend-*`).
         val builtSharedLibsByStem = LinkedHashMap<String, File>()
         val builtImportLibsByStem = LinkedHashMap<String, File>()
+        val externallyProvidedStems = HashSet<String>()
         for (plan in plans) {
+            if (plan.stem == JitDynamoNativeSharedLibraryCatalog.KLIB_STEM && externalKlibCtx != null) {
+                builtSharedLibsByStem[plan.stem] = externalKlibCtx.sharedLibFile
+                externalKlibCtx.importLibFile?.let { builtImportLibsByStem[plan.stem] = it }
+                externallyProvidedStems.add(plan.stem)
+                continue
+            }
+
             val planInputHashes = plan.uniqueNames.joinToString("|") { "$it:${klibHashes[it]}" }
-            val planKey = sha256Hex(("$planInputHashes|$target|$modeKey|stageB-v1").toByteArray(Charsets.UTF_8)).take(24)
+            val planKey = sha256Hex(("$planInputHashes|$target|$modeKey|stageB-v2").toByteArray(Charsets.UTF_8)).take(24)
             val planCacheDir = File(cacheRoot, "stageB/${plan.stem}-$planKey")
             val cachedShared = File(planCacheDir, plan.sharedLibraryFileName)
             val cachedImport = plan.importLibraryFileName?.let { File(planCacheDir, it) }
@@ -246,13 +282,14 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
         manifestFile.parentFile?.mkdirs()
         manifestFile.writeText(manifestLines.joinToString("\n"), Charsets.UTF_8)
 
-        // Stage runtime shared libraries (excluding `.dll.a` import libraries) into any configured staging dirs.
+        // Stage runtime shared libraries (excluding `.dll.a` import libraries and externally provided Tier 0 klib)
+        // into any configured staging dirs.
         val stagingDirs = stagingDirectories.orNull.orEmpty()
         for (rawDir in stagingDirs) {
             val dir = File(rawDir)
             dir.mkdirs()
             for (plan in plans) {
-                if (plan.stageBesideExecutable) {
+                if (plan.stageBesideExecutable && plan.stem !in externallyProvidedStems) {
                     val src = File(sharedOutDir, plan.sharedLibraryFileName)
                     if (src.isFile) {
                         Files.copy(src.toPath(), File(dir, plan.sharedLibraryFileName).toPath(), StandardCopyOption.REPLACE_EXISTING)
@@ -349,6 +386,9 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
             else -> {
                 cmd.add("-Wl,-soname,${plan.sharedLibraryFileName}")
                 cmd.add("-Wl,-rpath,\$ORIGIN")
+                if (plan.stem == JitDynamoNativeSharedLibraryCatalog.KLIB_STEM) {
+                    cmd.add("-Wl,--defsym=__cxa_demangle=Konan_cxa_demangle")
+                }
                 for (so in upstreamSharedLibs) {
                     cmd.add(so.absolutePath)
                 }
@@ -493,6 +533,62 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
     private fun cleanDirectory(dir: File) {
         if (dir.exists()) dir.deleteRecursively()
         dir.mkdirs()
+    }
+
+    private data class ExternalKlibContext(
+        val sharedLibFile: File,
+        val importLibFile: File?,
+        val facadeByKlibPath: Map<String, File>,
+        val facadeRootDir: File?
+    ) {
+        fun findFacadeDir(info: JitDynamoKlibManifestInfo): File? {
+            val normPath = info.klibFile.absoluteFile.normalize().path
+            facadeByKlibPath[normPath]?.takeIf { it.isDirectory }?.let { return it }
+            val stemDir = facadeRootDir?.let {
+                File(it, "${JitDynamoNativeSharedLibraryCatalog.cacheStem(info.uniqueName)}-cache")
+            }
+            return stemDir?.takeIf { it.isDirectory }
+        }
+    }
+
+    private fun resolveExternalKlibContext(target: String): ExternalKlibContext? {
+        val rawSharedDir = externalKlibSharedLibsDirPath.orNull?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val sharedDir = File(rawSharedDir)
+        if (!sharedDir.isDirectory) return null
+
+        val catalog = createCatalog()
+        val klibName = catalog.formatSharedLibraryFileName(JitDynamoNativeSharedLibraryCatalog.KLIB_STEM, target)
+        val klibShared = File(sharedDir, klibName)
+        if (!klibShared.isFile) return null
+
+        val klibImpName = catalog.formatImportLibraryFileName(JitDynamoNativeSharedLibraryCatalog.KLIB_STEM, target)
+        val klibImp = klibImpName?.let { File(sharedDir, it) }
+        if (klibImp != null && !klibImp.isFile) return null
+
+        val facadeByPath = LinkedHashMap<String, File>()
+        val manifestPath = externalKlibCachedLibrariesManifestPath.orNull?.trim()?.takeIf { it.isNotEmpty() }
+        val manifestFile = manifestPath?.let { File(it) }
+        if (manifestFile != null && manifestFile.isFile) {
+            for (line in manifestFile.readLines(Charsets.UTF_8)) {
+                val trimmed = line.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0 && eq < trimmed.lastIndex) {
+                    val klibPath = File(trimmed.substring(0, eq)).absoluteFile.normalize().path
+                    val facadeDir = File(trimmed.substring(eq + 1))
+                    if (facadeDir.isDirectory) {
+                        facadeByPath[klibPath] = facadeDir
+                    }
+                }
+            }
+        }
+        val facadeRoot = externalKlibFacadeCacheRootDirPath.orNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { File(it) }?.takeIf { it.isDirectory }
+        return ExternalKlibContext(
+            sharedLibFile = klibShared,
+            importLibFile = klibImp,
+            facadeByKlibPath = facadeByPath,
+            facadeRootDir = facadeRoot
+        )
     }
 
     private fun copyDirectory(src: File, dst: File) {

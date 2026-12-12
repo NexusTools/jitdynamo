@@ -48,18 +48,21 @@ internal class DynamoExecutionFrame(
     private val fpRegs = DoubleArray(fn.registerCount)
     private val objRegs = arrayOfNulls<Any?>(fn.registerCount)
     private val sortedTryRegions: List<DynamoTryRegion> =
-        fn.tryRegions.sortedBy { it.tryEndBlock - it.tryStartBlock }
-    private val hasFinallyRegions: Boolean = fn.tryRegions.any { it.finallyBlock >= 0 }
+        interpretedFunction?.sortedTryRegions ?: fn.tryRegions.sortedBy { it.tryEndBlock - it.tryStartBlock }
+    private val hasFinallyRegions: Boolean =
+        interpretedFunction?.hasFinallyRegions ?: fn.tryRegions.any { it.finallyBlock >= 0 }
 
-    private val nestedLookup: Map<String, DynamoFunctionDecl> = buildMap {
-        for (nested in fn.nestedFunctions) {
-            put(nested.id, nested)
-            put(nested.name, nested)
+    private val nestedLookup: Map<String, DynamoFunctionDecl> =
+        interpretedFunction?.nestedLookup ?: buildMap {
+            for (nested in fn.nestedFunctions) {
+                put(nested.id, nested)
+                put(nested.name, nested)
+            }
         }
-    }
 
     private var blockId: Int = 0
     private var ip: Int = 0
+    private var loopBackEdgeBudgetCounter: Int = 0
     private var pendingException: Any? = null
     private var yieldResultReg: Int = -1
     private var finallyStack: ArrayList<PendingFinally>? = null
@@ -77,6 +80,8 @@ internal class DynamoExecutionFrame(
     var isDone: Boolean = false
         private set
 
+    private var hasStarted: Boolean = false
+
     fun resetForCall(args: Array<Any?>, receiver: Any?, captures: Array<Any?>) {
         this.args = args
         this.receiver = receiver
@@ -86,11 +91,13 @@ internal class DynamoExecutionFrame(
         objRegs.fill(null)
         blockId = 0
         ip = 0
+        loopBackEdgeBudgetCounter = 0
         pendingException = null
         yieldResultReg = -1
         yieldedValue = null
         returnValue = Unit
         isDone = false
+        hasStarted = false
         finallyStack?.clear()
         completedFinallyRegions?.clear()
     }
@@ -109,6 +116,7 @@ internal class DynamoExecutionFrame(
 
     fun runUntilYieldOrReturn(sentValue: Any? = null): Boolean {
         if (isDone) return false
+        hasStarted = true
         if (yieldResultReg >= 0) {
             writeBoxed(yieldResultReg, sentValue)
             yieldResultReg = -1
@@ -483,17 +491,20 @@ internal class DynamoExecutionFrame(
                     }
 
                     DynamoOpcode.GET_FIELD -> {
+                        if (instr.line >= 0) interpreter.stackTrace.updateTopLine(instr.line)
                         val res = hooks.getProperty(readBoxed(instr.srcA), pool.symbols[instr.symbolIndex])
                         if (instr.dst >= 0) writeBoxed(instr.dst, res)
                         ip++
                     }
 
                     DynamoOpcode.SET_FIELD -> {
+                        if (instr.line >= 0) interpreter.stackTrace.updateTopLine(instr.line)
                         hooks.setProperty(readBoxed(instr.srcA), pool.symbols[instr.symbolIndex], readBoxed(instr.srcB))
                         ip++
                     }
 
                     DynamoOpcode.GET_PROP_IC -> {
+                        if (instr.line >= 0) interpreter.stackTrace.updateTopLine(instr.line)
                         val ic = icSlots[instr.icSlot]
                         val prevH = ic.hitCount
                         val prevM = ic.missCount
@@ -505,6 +516,7 @@ internal class DynamoExecutionFrame(
                     }
 
                     DynamoOpcode.SET_PROP_IC -> {
+                        if (instr.line >= 0) interpreter.stackTrace.updateTopLine(instr.line)
                         val ic = icSlots[instr.icSlot]
                         val prevH = ic.hitCount
                         val prevM = ic.missCount
@@ -515,12 +527,14 @@ internal class DynamoExecutionFrame(
                     }
 
                     DynamoOpcode.GET_INDEX -> {
+                        if (instr.line >= 0) interpreter.stackTrace.updateTopLine(instr.line)
                         val res = hooks.getIndex(readBoxed(instr.srcA), readBoxed(instr.srcB))
                         if (instr.dst >= 0) writeBoxed(instr.dst, res)
                         ip++
                     }
 
                     DynamoOpcode.SET_INDEX -> {
+                        if (instr.line >= 0) interpreter.stackTrace.updateTopLine(instr.line)
                         hooks.setIndex(readBoxed(instr.srcA), readBoxed(instr.srcB), readBoxed(instr.srcC))
                         ip++
                     }
@@ -624,7 +638,7 @@ internal class DynamoExecutionFrame(
 
                     DynamoOpcode.LOAD_ENV -> {
                         val name = pool.symbols[instr.symbolIndex]
-                        val capIdx = fn.captureNames.indexOf(name)
+                        val capIdx = resolveCaptureSlot(instr.symbolIndex, name)
                         val res = if (capIdx >= 0 && capIdx < captures.size) {
                             val isByRef = fn.captureIsByRef.getOrNull(capIdx) ?: false
                             if (isByRef) hooks.loadCell(captures[capIdx]) else captures[capIdx]
@@ -638,7 +652,7 @@ internal class DynamoExecutionFrame(
                     DynamoOpcode.STORE_ENV -> {
                         val name = pool.symbols[instr.symbolIndex]
                         val value = readBoxed(instr.srcA)
-                        val capIdx = fn.captureNames.indexOf(name)
+                        val capIdx = resolveCaptureSlot(instr.symbolIndex, name)
                         if (capIdx >= 0 && capIdx < captures.size) {
                             val isByRef = fn.captureIsByRef.getOrNull(capIdx) ?: false
                             if (isByRef) {
@@ -723,6 +737,8 @@ internal class DynamoExecutionFrame(
                         }
                         val throwable = hooks.toThrowable(thrownPayload)
                         if (!dispatchException(thrownPayload, throwable, searchFrom)) {
+                            isDone = true
+                            returnValue = Unit
                             throw attachStackTraceIfNeeded(throwable, instr.line)
                         }
                     }
@@ -768,10 +784,42 @@ internal class DynamoExecutionFrame(
                 }
                 val payload = hooks.wrapException(t)
                 if (!dispatchException(payload, t, searchFrom)) {
+                    isDone = true
+                    returnValue = Unit
                     throw attachStackTraceIfNeeded(t, instr.line)
                 }
             }
         }
+    }
+
+    fun resumeWithThrow(thrownPayload: Any?, throwable: Throwable): Boolean {
+        if (isDone || !hasStarted) {
+            isDone = true
+            returnValue = Unit
+            throw throwable
+        }
+        yieldResultReg = -1
+        stats.exceptionsThrown++
+        var searchFrom = blockId
+        if (hasFinallyRegions) {
+            val stack = finallyStack
+            if (stack != null && stack.isNotEmpty() && blockId == stack.last().region.finallyBlock) {
+                val pending = stack.removeAt(stack.lastIndex)
+                val completed = completedFinallyRegions ?: HashSet<DynamoTryRegion>(2).also {
+                    completedFinallyRegions = it
+                }
+                completed.add(pending.region)
+                searchFrom = pending.originBlock
+            } else if (stack == null || stack.isEmpty()) {
+                completedFinallyRegions?.clear()
+            }
+        }
+        if (!dispatchException(thrownPayload, throwable, searchFrom)) {
+            isDone = true
+            returnValue = Unit
+            throw throwable
+        }
+        return runUntilYieldOrReturn(null)
     }
 
     private fun performReturnWithFinally(retVal: Any?, isVoid: Boolean): Boolean {
@@ -1078,6 +1126,9 @@ internal class DynamoExecutionFrame(
     private fun transitionTo(nextBlock: Int) {
         if (nextBlock <= blockId) {
             interpretedFunction?.recordBackEdge() ?: run { stats.loopBackEdges++ }
+            if ((++loopBackEdgeBudgetCounter and 0xFF) == 0) {
+                hooks.onLoopBackEdge()
+            }
         }
         blockId = nextBlock
         ip = 0
@@ -1264,6 +1315,15 @@ internal class DynamoExecutionFrame(
         DynamoCmpPredicate.LE -> a <= b
         DynamoCmpPredicate.GT -> a > b
         DynamoCmpPredicate.GE -> a >= b
+    }
+
+    private fun resolveCaptureSlot(symbolIndex: Int, name: String): Int {
+        val capMap = interpretedFunction?.captureSlotBySymbolIndex
+        return if (capMap != null) {
+            if (symbolIndex in capMap.indices) capMap[symbolIndex] else -1
+        } else {
+            fn.captureNames.indexOf(name)
+        }
     }
 
     companion object {

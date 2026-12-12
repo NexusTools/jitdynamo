@@ -3,6 +3,9 @@ package com.nexustools.jitdynamo.gradle
 import org.gradle.api.Action
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.file.Directory
+import org.gradle.api.file.RegularFile
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.mpp.DisableCacheInKotlinVersion
@@ -17,10 +20,11 @@ import java.security.MessageDigest
 
 /**
  * Hooks desktop Kotlin/Native `EXECUTABLE` and `TEST` [KotlinNativeLink] tasks to build
- * `jitdynamo.dll`/`libjitdynamo.so`/`libjitdynamo.dylib` splits via [JitDynamoBuildNativeSharedLibsTask],
- * pass deduplicated direct link inputs / `-Xcached-library` flags in core-before-frontend order
- * without clobbering existing task actions, and stage runtime shared libraries (never `.dll.a`)
- * beside the linked executable.
+ * `klib.dll`+`jitdynamo.dll` (`libklib.so`+`libjitdynamo.so`, `libklib.dylib`+`libjitdynamo.dylib`)
+ * splits via [JitDynamoBuildNativeSharedLibsTask], share Tier 0 `klib` with sibling KNode/KPHP/GenericUI
+ * tasks when co-applied, pass deduplicated direct link inputs / `-Xcached-library` flags in
+ * `klib`-before-core-before-frontend order without clobbering existing task actions, and stage runtime
+ * shared libraries (never `.dll.a`) beside the linked executable.
  */
 internal class JitDynamoNativeSharedLinkHook {
     @OptIn(KotlinNativeCacheApi::class)
@@ -56,7 +60,7 @@ internal class JitDynamoNativeSharedLinkHook {
                 }
 
                 binary.disableNativeCache(
-                    DisableCacheInKotlinVersion.`2_4_20`,
+                    DisableCacheInKotlinVersion.`2_5_0`,
                     "JitDynamo links desktop native targets against modular jitdynamo shared libraries",
                     null
                 )
@@ -91,6 +95,29 @@ internal class JitDynamoNativeSharedLinkHook {
                 val sharedLibsDirProvider = sharedLibsTask.flatMap { it.outputSharedLibsDir }
                 val manifestFileProvider = sharedLibsTask.flatMap { it.cachedLibrariesManifestFile }
                 val extraStagingDirsProvider = sharedLibsTask.flatMap { it.stagingDirectories }
+
+                var wiredSiblingPriority = 0
+                project.tasks.configureEach {
+                    val sibling = this
+                    if (sibling.name == sharedTaskName) return@configureEach
+                    val priority = siblingKlibPriority(sibling.name, capLinkTaskName)
+                    if (priority > wiredSiblingPriority) {
+                        val extLibs = readDirectoryPropertyPath(sibling, "getOutputSharedLibsDir") ?: return@configureEach
+                        val extFacades = readDirectoryPropertyPath(sibling, "getFacadeCacheRootDir")
+                        val extManifest = readRegularFilePropertyPath(sibling, "getCachedLibrariesManifestFile")
+                        wiredSiblingPriority = priority
+                        sharedLibsTask.configure {
+                            dependsOn(sibling)
+                            externalKlibSharedLibsDirPath.set(extLibs)
+                            if (extFacades != null) {
+                                externalKlibFacadeCacheRootDirPath.set(extFacades)
+                            }
+                            if (extManifest != null) {
+                                externalKlibCachedLibrariesManifestPath.set(extManifest)
+                            }
+                        }
+                    }
+                }
 
                 linkTaskProvider.configure {
                     val linkTask = this
@@ -158,14 +185,16 @@ internal class JitDynamoNativeSharedLinkHook {
     }
 
     internal fun orderSplitLibrariesForLinking(files: List<File>, targetName: String): List<File> {
+        val klibFileName = expectedKlibLinkFileName(targetName)
         val coreFileName = expectedCoreLinkFileName(targetName)
         return files.sortedWith(
             compareBy<File>(
                 { file ->
                     when {
-                        file.name.equals(coreFileName, ignoreCase = true) -> 0
-                        file.name.contains("frontend", ignoreCase = true) -> 2
-                        else -> 1
+                        file.name.equals(klibFileName, ignoreCase = true) -> 0
+                        file.name.equals(coreFileName, ignoreCase = true) -> 1
+                        file.name.contains("frontend", ignoreCase = true) -> 3
+                        else -> 2
                     }
                 },
                 { it.name.lowercase() }
@@ -179,22 +208,28 @@ internal class JitDynamoNativeSharedLinkHook {
         linkFiles: List<File>
     ): List<String> {
         val seenCached = existingArgs.toHashSet()
+        val seenCachedKlibKeys = existingArgs.mapNotNullTo(HashSet()) { extractCachedKlibKey(it) }
         val existingLinkerOptions = HashSet<String>()
+        val existingLinkerFileNames = HashSet<String>()
         for (i in 0 until existingArgs.size - 1) {
             if (existingArgs[i] == "-linker-option") {
-                existingLinkerOptions.add(existingArgs[i + 1])
+                val opt = existingArgs[i + 1]
+                existingLinkerOptions.add(opt)
+                existingLinkerFileNames.add(File(opt).name.lowercase())
             }
         }
         val toAppend = ArrayList<String>()
         for (entry in cachedEntries) {
             val flag = "-Xcached-library=$entry"
-            if (seenCached.add(flag)) {
+            val key = extractCachedKlibKey(flag)
+            if (seenCached.add(flag) && (key == null || seenCachedKlibKeys.add(key))) {
                 toAppend.add(flag)
             }
         }
         for (libFile in linkFiles) {
             val path = libFile.absolutePath
-            if (existingLinkerOptions.add(path)) {
+            val fileKey = libFile.name.lowercase()
+            if (existingLinkerOptions.add(path) && existingLinkerFileNames.add(fileKey)) {
                 toAppend.add("-linker-option")
                 toAppend.add(path)
             }
@@ -202,10 +237,45 @@ internal class JitDynamoNativeSharedLinkHook {
         return toAppend
     }
 
+    internal fun siblingKlibPriority(taskName: String, capLinkTaskName: String): Int = when (taskName) {
+        "buildGenericUiSharedLibsFor$capLinkTaskName" -> 3
+        "buildKphpSharedLibsFor$capLinkTaskName" -> 2
+        "buildKNodeSharedLibsFor$capLinkTaskName" -> 1
+        else -> 0
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun readDirectoryPropertyPath(task: Task, getterName: String): Provider<String>? =
+        runCatching {
+            val prop = task.javaClass.getMethod(getterName).invoke(task) as? Provider<Directory> ?: return null
+            prop.map { it.asFile.absolutePath }
+        }.getOrNull()
+
+    @Suppress("UNCHECKED_CAST")
+    private fun readRegularFilePropertyPath(task: Task, getterName: String): Provider<String>? =
+        runCatching {
+            val prop = task.javaClass.getMethod(getterName).invoke(task) as? Provider<RegularFile> ?: return null
+            prop.map { it.asFile.absolutePath }
+        }.getOrNull()
+
+    private fun extractCachedKlibKey(arg: String): String? {
+        if (!arg.startsWith("-Xcached-library=")) return null
+        val payload = arg.removePrefix("-Xcached-library=")
+        val eq = payload.indexOf('=')
+        if (eq <= 0) return null
+        return File(payload.substring(0, eq)).absoluteFile.normalize().path
+    }
+
     internal fun isRuntimeSharedLibraryFile(file: File): Boolean =
         file.isFile &&
             !file.name.endsWith(".dll.a") &&
             (file.name.endsWith(".dll") || file.name.endsWith(".so") || file.name.endsWith(".dylib"))
+
+    private fun expectedKlibLinkFileName(targetName: String): String = when {
+        JitDynamoNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName) -> "klib.dll.a"
+        JitDynamoNativeSharedLibraryCatalog.isMacOsKonanTarget(targetName) -> "libklib.dylib"
+        else -> "libklib.so"
+    }
 
     private fun expectedCoreLinkFileName(targetName: String): String = when {
         JitDynamoNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName) -> "jitdynamo.dll.a"

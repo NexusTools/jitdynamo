@@ -1,8 +1,8 @@
 [versions]
-agp = "9.1.1"
+agp = "9.5.3"
 android-compileSdk = "37"
 android-minSdk = "24"
-kotlin = "2.4.20"
+kotlin = "2.5.0"
 kotlinx-coroutines = "1.11.0"
 
 [libraries]

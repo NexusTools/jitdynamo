@@ -79,6 +79,10 @@ interface DynamoRuntimeHooks {
 
     fun awaitValue(value: Any?): Any?
 
+    fun onLoopBackEdge() {}
+
+    fun onCallEnter(depth: Int) {}
+
     fun resolvePrecompiledRegex(descriptor: DynamoRegexDescriptor): Any = descriptor
 
     fun resolveFormatTemplate(descriptor: DynamoFormatTemplateDescriptor): Any = descriptor

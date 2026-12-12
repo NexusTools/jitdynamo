@@ -33,7 +33,10 @@ object JvmHooksContext {
         val isStatic: Boolean,
         val icSlots: List<DynamoPolymorphicIC>,
         val hasCapturesParam: Boolean = false
-    )
+    ) {
+        @Volatile
+        internal var cachedSpreaderHandle: java.lang.invoke.MethodHandle? = null
+    }
 
     class ModuleContext(
         val module: DynamoModule,
@@ -73,10 +76,17 @@ object JvmHooksContext {
         }
 
         fun clear() {
+            for (binding in functionsById.values) {
+                binding.cachedSpreaderHandle = null
+            }
+            for (binding in functionsByName.values) {
+                binding.cachedSpreaderHandle = null
+            }
             for (ref in loadedClassRefs.values) {
                 val cls = ref.get()
                 if (cls != null) {
                     JvmDynamoRuntimeSupport.clearClassCaches(cls)
+                    classContextCache.remove(cls)
                 }
             }
             loadedClassRefs.clear()
@@ -92,6 +102,10 @@ object JvmHooksContext {
     private val tokenRegistry = ConcurrentHashMap<Long, DynamoRuntimeHooks>()
     private val classLoaderRegistry: MutableMap<ClassLoader, ModuleContext> =
         Collections.synchronizedMap(WeakHashMap())
+    private val classContextCache = object : ClassValue<WeakReference<ModuleContext>?>() {
+        override fun computeValue(type: Class<*>): WeakReference<ModuleContext>? =
+            getModuleContext(type.classLoader)?.let { WeakReference(it) }
+    }
 
     private val threadHooksStack = ThreadLocal.withInitial { ArrayDeque<DynamoRuntimeHooks>() }
     private val threadReceiverStack = ThreadLocal.withInitial { ArrayDeque<Any?>() }
@@ -129,8 +143,10 @@ object JvmHooksContext {
         return classLoaderRegistry[classLoader]
     }
 
-    fun getModuleContext(callerClass: Class<*>): ModuleContext? =
-        getModuleContext(callerClass.classLoader)
+    fun getModuleContext(callerClass: Class<*>): ModuleContext? {
+        classContextCache.get(callerClass)?.get()?.let { return it }
+        return getModuleContext(callerClass.classLoader)
+    }
 
     fun currentHooksOrNull(): DynamoRuntimeHooks? = threadHooksStack.get().lastOrNull()
 

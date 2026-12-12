@@ -55,6 +55,40 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         val line: Int
     )
 
+    private sealed class ControlFlowItem(
+        val origOpcodePc: Int,
+        val origEnd: Int
+    ) {
+        var newOpcodePc: Int = origOpcodePc
+    }
+
+    private class JumpItem(
+        origOpcodePc: Int,
+        val opcode: Int,
+        val target: Label,
+        var widened: Boolean = false
+    ) : ControlFlowItem(origOpcodePc, origOpcodePc + 3)
+
+    private class TableSwitchItem(
+        origOpcodePc: Int,
+        origEnd: Int,
+        val defaultLabel: Label,
+        val low: Int,
+        val high: Int,
+        val caseLabels: List<Label>
+    ) : ControlFlowItem(origOpcodePc, origEnd) {
+        var newPad: Int = 0
+    }
+
+    private class LookupSwitchItem(
+        origOpcodePc: Int,
+        origEnd: Int,
+        val defaultLabel: Label,
+        val sortedPairs: List<Pair<Int, Label>>
+    ) : ControlFlowItem(origOpcodePc, origEnd) {
+        var newPad: Int = 0
+    }
+
     data class ModuleCompileContext(
         val classesByName: Map<String, DynamoClassDecl> = emptyMap(),
         val interfacesByName: Map<String, DynamoInterfaceDecl> = emptyMap(),
@@ -108,7 +142,9 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
     }
 
     private val code = ByteArrayOutputStream()
+    private val boundLabels = ArrayList<Label>()
     private val patches = ArrayList<BranchPatch>()
+    private val cfItems = ArrayList<ControlFlowItem>()
     private val exceptions = ArrayList<ExceptionEntry>()
     private val lineNumbers = ArrayList<LineNumberEntry>()
     private var lastRecordedLine = -1
@@ -122,6 +158,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
     fun mark(label: Label) {
         require(!label.isBound) { "Label already bound at pc=${label.pc}" }
         label.pc = code.size()
+        boundLabels.add(label)
     }
 
     fun recordLine(line: Int) {
@@ -255,6 +292,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         val opcodePc = code.size()
         emitOp(opcode)
         patches.add(BranchPatch(code.size(), opcodePc, target, isWide = false))
+        cfItems.add(JumpItem(opcodePc, opcode, target))
         writeU2(0)
     }
 
@@ -282,6 +320,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             patches.add(BranchPatch(code.size(), opcodePc, lbl, isWide = true))
             writeU4(0)
         }
+        cfItems.add(TableSwitchItem(opcodePc, code.size(), defaultLabel, low, high, caseLabels.toList()))
     }
 
     fun emitLookupSwitch(defaultLabel: Label, sortedPairs: List<Pair<Int, Label>>) {
@@ -297,6 +336,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             patches.add(BranchPatch(code.size(), opcodePc, lbl, isWide = true))
             writeU4(0)
         }
+        cfItems.add(LookupSwitchItem(opcodePc, code.size(), defaultLabel, sortedPairs.toList()))
     }
 
     fun emitGetStatic(ownerInternal: String, name: String, descriptor: String) {
@@ -437,9 +477,14 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         )
         nextSlot = allocatedSlots.nextFreeSlot
 
+        val reachableBlocks = computeReachableBlocks(fn)
+        val emittedBlockIds = fn.blocks.indices.filter { reachableBlocks[it] }
+        val backEdgeTargetBlocks = computeBackEdgeTargetBlocks(fn, emittedBlockIds)
+
         val alwaysThisRegs = computeAlwaysThisRegisters(fn)
-        val needsHooks = functionNeedsHooks(fn, moduleContext, alwaysThisRegs)
+        val needsHooks = backEdgeTargetBlocks.isNotEmpty() || functionNeedsHooks(fn, moduleContext, alwaysThisRegs)
         val hooksSlot = if (needsHooks) nextSlot++ else -1
+        val loopBackEdgeSlot = if (backEdgeTargetBlocks.isNotEmpty()) nextSlot++ else -1
         val pendingExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
         val tempExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
 
@@ -508,6 +553,10 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             )
             emitAstore(hooksSlot)
         }
+        if (loopBackEdgeSlot >= 0) {
+            emitIconst(0)
+            emitIstore(loopBackEdgeSlot)
+        }
         if (pendingExSlot >= 0) {
             emitAconstNull()
             emitAstore(pendingExSlot)
@@ -536,10 +585,8 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         }
 
         // 3. Determine reachable blocks and emit normal blocks
-        val reachableBlocks = computeReachableBlocks(fn)
         val blockLabels = Array(fn.blocks.size) { newLabel() }
         val blockEndLabels = Array(fn.blocks.size) { newLabel() }
-        val emittedBlockIds = fn.blocks.indices.filter { reachableBlocks[it] }
 
         fun findExitingFinally(fromBlock: Int, targetBlock: Int): FinallyRegionState? {
             for (state in finallyStates) {
@@ -624,6 +671,9 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             val blockThisRegs = HashSet(alwaysThisRegs)
             val owningFinally = finallyByBlockId[bId]
             mark(blockLabels[bId])
+            if (bId in backEdgeTargetBlocks) {
+                emitLoopBackEdgeCheck(loopBackEdgeSlot, hooksSlot)
+            }
             for (instr in block.instructions) {
                 if (instr.line > 0) recordLine(instr.line)
                 if (owningFinally != null && instr.opcode == DynamoOpcode.RETURN_VOID) {
@@ -1085,7 +1135,12 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             nextSlot += JvmTypeDescriptor.slotSize(effectiveRegTypes[r])
         }
 
+        val reachableBlocks = computeReachableBlocks(fn)
+        val emittedBlockIds = fn.blocks.indices.filter { reachableBlocks[it] }
+        val backEdgeTargetBlocks = computeBackEdgeTargetBlocks(fn, emittedBlockIds)
+
         val hooksSlot = nextSlot++
+        val loopBackEdgeSlot = if (backEdgeTargetBlocks.isNotEmpty()) nextSlot++ else -1
         val pendingExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
         val tempExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
         ensureMinLocals(nextSlot)
@@ -1097,6 +1152,10 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             "(Ljava/lang/Class;)Lcom/nexustools/jitdynamo/spi/DynamoRuntimeHooks;"
         )
         emitAstore(hooksSlot)
+        if (loopBackEdgeSlot >= 0) {
+            emitIconst(0)
+            emitIstore(loopBackEdgeSlot)
+        }
         if (pendingExSlot >= 0) {
             emitAconstNull()
             emitAstore(pendingExSlot)
@@ -1130,7 +1189,6 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             }
         }
 
-        val reachableBlocks = computeReachableBlocks(fn)
         val yieldIndices = HashMap<Pair<Int, Int>, Int>()
         val resumeLabels = ArrayList<Label>()
         val state0Label = newLabel()
@@ -1157,13 +1215,15 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         mark(state0Label)
         val blockLabels = Array(fn.blocks.size) { newLabel() }
         val blockEndLabels = Array(fn.blocks.size) { newLabel() }
-        val emittedBlockIds = fn.blocks.indices.filter { reachableBlocks[it] }
 
         for (idx in emittedBlockIds.indices) {
             val bId = emittedBlockIds[idx]
             val nextEmittedId = emittedBlockIds.getOrNull(idx + 1) ?: -1
             val block = fn.blocks[bId]
             mark(blockLabels[bId])
+            if (bId in backEdgeTargetBlocks) {
+                emitLoopBackEdgeCheck(loopBackEdgeSlot, hooksSlot)
+            }
             for (i in block.instructions.indices) {
                 val instr = block.instructions[i]
                 if (instr.line > 0) recordLine(instr.line)
@@ -3245,6 +3305,53 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         return false
     }
 
+    private fun computeBackEdgeTargetBlocks(fn: DynamoFunctionDecl, emittedBlockIds: List<Int>): Set<Int> {
+        val targets = HashSet<Int>()
+        for (bId in emittedBlockIds) {
+            val instrs = fn.blocks[bId].instructions
+            for (instr in instrs) {
+                when (instr.opcode) {
+                    DynamoOpcode.JUMP -> {
+                        if (instr.targetBlock in 0..bId) targets.add(instr.targetBlock)
+                    }
+                    DynamoOpcode.BRANCH_IF_TRUE,
+                    DynamoOpcode.BRANCH_IF_FALSE,
+                    DynamoOpcode.GUARD_TYPE -> {
+                        if (instr.targetBlock in 0..bId) targets.add(instr.targetBlock)
+                        if (instr.falseBlock in 0..bId) targets.add(instr.falseBlock)
+                    }
+                    DynamoOpcode.SWITCH_TABLE -> {
+                        if (instr.targetBlock in 0..bId) targets.add(instr.targetBlock)
+                        for (target in instr.switchTargets) {
+                            if (target in 0..bId) targets.add(target)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        if (targets.isEmpty()) return emptySet()
+        targets.removeAll { target ->
+            fn.blocks[target].instructions.firstOrNull()?.opcode == DynamoOpcode.CATCH_EXCEPTION
+        }
+        return targets
+    }
+
+    private fun emitLoopBackEdgeCheck(counterSlot: Int, hooksSlot: Int) {
+        emitIload(counterSlot)
+        emitIconst(1)
+        emitOp(0x60) // iadd
+        emitOp(0x59) // dup
+        emitIstore(counterSlot)
+        emitIconst(0xFF)
+        emitOp(0x7E) // iand
+        val skipLbl = newLabel()
+        emitIfne(skipLbl)
+        emitAload(hooksSlot)
+        emitInvokeInterface(HOOKS_INTERNAL, "onLoopBackEdge", "()V")
+        mark(skipLbl)
+    }
+
     private fun functionNeedsHooks(
         fn: DynamoFunctionDecl,
         moduleContext: ModuleCompileContext,
@@ -3386,24 +3493,211 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         return cleaned.ifEmpty { fallback }
     }
 
-    fun buildCodeAttributeBytes(): ByteArray {
-        val codeBytes = code.toByteArray()
+    private fun invertBranchOpcode(opcode: Int): Int = when (opcode) {
+        0x99 -> 0x9A
+        0x9A -> 0x99
+        0x9B -> 0x9C
+        0x9C -> 0x9B
+        0x9D -> 0x9E
+        0x9E -> 0x9D
+        0x9F -> 0xA0
+        0xA0 -> 0x9F
+        0xA1 -> 0xA2
+        0xA2 -> 0xA1
+        0xA3 -> 0xA4
+        0xA4 -> 0xA3
+        0xA5 -> 0xA6
+        0xA6 -> 0xA5
+        0xC6 -> 0xC7
+        0xC7 -> 0xC6
+        else -> error("Unsupported conditional branch opcode 0x${opcode.toString(16)} in $ownerInternalName.$methodName")
+    }
+
+    private fun layoutAndPatchCode(origCode: ByteArray): Pair<ByteArray, List<LineNumberEntry>> {
         for (p in patches) {
             require(p.label.isBound) { "Unbound branch label in $ownerInternalName.$methodName" }
-            val delta = p.label.pc - p.opcodePc
-            if (p.isWide) {
-                codeBytes[p.patchPos] = ((delta ushr 24) and 0xFF).toByte()
-                codeBytes[p.patchPos + 1] = ((delta ushr 16) and 0xFF).toByte()
-                codeBytes[p.patchPos + 2] = ((delta ushr 8) and 0xFF).toByte()
-                codeBytes[p.patchPos + 3] = (delta and 0xFF).toByte()
-            } else {
-                require(delta in Short.MIN_VALUE..Short.MAX_VALUE) {
-                    "Branch offset $delta out of 16-bit range in $ownerInternalName.$methodName"
+        }
+
+        if (origCode.size <= Short.MAX_VALUE) {
+            for (p in patches) {
+                val delta = p.label.pc - p.opcodePc
+                if (p.isWide) {
+                    origCode[p.patchPos] = ((delta ushr 24) and 0xFF).toByte()
+                    origCode[p.patchPos + 1] = ((delta ushr 16) and 0xFF).toByte()
+                    origCode[p.patchPos + 2] = ((delta ushr 8) and 0xFF).toByte()
+                    origCode[p.patchPos + 3] = (delta and 0xFF).toByte()
+                } else {
+                    require(delta in Short.MIN_VALUE..Short.MAX_VALUE) {
+                        "Branch offset $delta out of 16-bit range in $ownerInternalName.$methodName"
+                    }
+                    origCode[p.patchPos] = ((delta ushr 8) and 0xFF).toByte()
+                    origCode[p.patchPos + 1] = (delta and 0xFF).toByte()
                 }
-                codeBytes[p.patchPos] = ((delta ushr 8) and 0xFF).toByte()
-                codeBytes[p.patchPos + 1] = (delta and 0xFF).toByte()
+            }
+            return origCode to lineNumbers
+        }
+
+        for (item in cfItems) {
+            if (item is JumpItem) {
+                item.widened = false
             }
         }
+        val origLabelPcs = IntArray(boundLabels.size) { boundLabels[it].pc }
+        val origToNewPc = IntArray(origCode.size + 1)
+        var finalNewSize = origCode.size
+
+        while (true) {
+            var changed = false
+            var cursorOrig = 0
+            var cursorNew = 0
+
+            for (item in cfItems) {
+                for (p in cursorOrig until item.origOpcodePc) {
+                    origToNewPc[p] = cursorNew++
+                }
+                origToNewPc[item.origOpcodePc] = cursorNew
+                item.newOpcodePc = cursorNew
+                val newLen = when (item) {
+                    is JumpItem -> {
+                        if (!item.widened) {
+                            3
+                        } else if (item.opcode == 0xA7) {
+                            5
+                        } else {
+                            8
+                        }
+                    }
+                    is TableSwitchItem -> {
+                        val pad = (4 - ((cursorNew + 1) % 4)) % 4
+                        item.newPad = pad
+                        1 + pad + 12 + item.caseLabels.size * 4
+                    }
+                    is LookupSwitchItem -> {
+                        val pad = (4 - ((cursorNew + 1) % 4)) % 4
+                        item.newPad = pad
+                        1 + pad + 8 + item.sortedPairs.size * 8
+                    }
+                }
+                cursorNew += newLen
+                cursorOrig = item.origEnd
+            }
+
+            for (p in cursorOrig..origCode.size) {
+                origToNewPc[p] = cursorNew + (p - cursorOrig)
+            }
+            finalNewSize = cursorNew + (origCode.size - cursorOrig)
+
+            for (i in boundLabels.indices) {
+                boundLabels[i].pc = origToNewPc[origLabelPcs[i]]
+            }
+
+            for (item in cfItems) {
+                if (item is JumpItem && !item.widened) {
+                    val delta = item.target.pc - item.newOpcodePc
+                    if (delta < Short.MIN_VALUE || delta > Short.MAX_VALUE) {
+                        item.widened = true
+                        changed = true
+                    }
+                }
+            }
+
+            if (!changed) break
+        }
+
+        if (finalNewSize >= 65535) {
+            throw JvmMethodCodeTooLargeException(
+                "Method $ownerInternalName.$methodName$methodDescriptor bytecode size $finalNewSize exceeds JVMS 64KB limit"
+            )
+        }
+
+        val outBytes = ByteArray(finalNewSize)
+        var cursorOrig = 0
+        var outPos = 0
+
+        fun writeByte(v: Int) {
+            outBytes[outPos++] = (v and 0xFF).toByte()
+        }
+
+        fun writeS2(v: Int) {
+            outBytes[outPos++] = ((v ushr 8) and 0xFF).toByte()
+            outBytes[outPos++] = (v and 0xFF).toByte()
+        }
+
+        fun writeS4(v: Int) {
+            outBytes[outPos++] = ((v ushr 24) and 0xFF).toByte()
+            outBytes[outPos++] = ((v ushr 16) and 0xFF).toByte()
+            outBytes[outPos++] = ((v ushr 8) and 0xFF).toByte()
+            outBytes[outPos++] = (v and 0xFF).toByte()
+        }
+
+        for (item in cfItems) {
+            val litLen = item.origOpcodePc - cursorOrig
+            if (litLen > 0) {
+                origCode.copyInto(outBytes, destinationOffset = outPos, startIndex = cursorOrig, endIndex = item.origOpcodePc)
+                outPos += litLen
+            }
+            when (item) {
+                is JumpItem -> {
+                    if (!item.widened) {
+                        val delta = item.target.pc - item.newOpcodePc
+                        require(delta in Short.MIN_VALUE..Short.MAX_VALUE) {
+                            "Branch offset $delta out of 16-bit range in $ownerInternalName.$methodName"
+                        }
+                        writeByte(item.opcode)
+                        writeS2(delta)
+                    } else if (item.opcode == 0xA7) {
+                        val delta = item.target.pc - item.newOpcodePc
+                        writeByte(0xC8) // goto_w
+                        writeS4(delta)
+                    } else {
+                        writeByte(invertBranchOpcode(item.opcode))
+                        writeS2(8) // skip the 5-byte goto_w
+                        val gotoOpcodePc = item.newOpcodePc + 3
+                        val delta = item.target.pc - gotoOpcodePc
+                        writeByte(0xC8) // goto_w
+                        writeS4(delta)
+                    }
+                }
+                is TableSwitchItem -> {
+                    writeByte(0xAA)
+                    repeat(item.newPad) { writeByte(0) }
+                    writeS4(item.defaultLabel.pc - item.newOpcodePc)
+                    writeS4(item.low)
+                    writeS4(item.high)
+                    for (lbl in item.caseLabels) {
+                        writeS4(lbl.pc - item.newOpcodePc)
+                    }
+                }
+                is LookupSwitchItem -> {
+                    writeByte(0xAB)
+                    repeat(item.newPad) { writeByte(0) }
+                    writeS4(item.defaultLabel.pc - item.newOpcodePc)
+                    writeS4(item.sortedPairs.size)
+                    for ((key, lbl) in item.sortedPairs) {
+                        writeS4(key)
+                        writeS4(lbl.pc - item.newOpcodePc)
+                    }
+                }
+            }
+            cursorOrig = item.origEnd
+        }
+
+        val tailLen = origCode.size - cursorOrig
+        if (tailLen > 0) {
+            origCode.copyInto(outBytes, destinationOffset = outPos, startIndex = cursorOrig, endIndex = origCode.size)
+            outPos += tailLen
+        }
+        check(outPos == finalNewSize) { "Emitted code size mismatch ($outPos != $finalNewSize) in $ownerInternalName.$methodName" }
+
+        val resolvedLines = lineNumbers.map { ln ->
+            val mappedPc = if (ln.pc in origToNewPc.indices) origToNewPc[ln.pc] else ln.pc
+            LineNumberEntry(mappedPc, ln.line)
+        }
+        return outBytes to resolvedLines
+    }
+
+    fun buildCodeAttributeBytes(): ByteArray {
+        val (codeBytes, resolvedLineNumbers) = layoutAndPatchCode(code.toByteArray())
 
         val exceptionRanges = exceptions.map { ex ->
             require(ex.startLabel.isBound && ex.endLabel.isBound && ex.handlerLabel.isBound) {
@@ -3430,11 +3724,11 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         val stackMapBytes = analysis.encodeStackMapTable(constantPool)
 
         val subAttrs = ArrayList<Pair<Int, ByteArray>>()
-        if (lineNumbers.isNotEmpty()) {
+        if (resolvedLineNumbers.isNotEmpty()) {
             val lntBaos = ByteArrayOutputStream()
             val lntOut = DataOutputStream(lntBaos)
-            lntOut.writeShort(lineNumbers.size)
-            for (ln in lineNumbers) {
+            lntOut.writeShort(resolvedLineNumbers.size)
+            for (ln in resolvedLineNumbers) {
                 lntOut.writeShort(ln.pc)
                 lntOut.writeShort(ln.line)
             }

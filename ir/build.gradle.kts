@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
+    id("com.nexustools.knode.jest")
     jacoco
 }
 
@@ -19,7 +20,12 @@ kotlin {
         namespace = "com.nexustools.jitdynamo.ir"
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = false
+            isReturnDefaultValues = true
+        }
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_11)
         }
@@ -32,7 +38,6 @@ kotlin {
     linuxX64()
     linuxArm64()
     macosArm64()
-    macosX64()
 
     js {
         browser()
@@ -49,15 +54,15 @@ kotlin {
     applyDefaultHierarchyTemplate()
 
     sourceSets {
-        commonTest.dependencies {
-            implementation(kotlin("test"))
-        }
-        jvmTest.dependencies {
-            implementation(kotlin("test-junit5"))
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")
+            }
         }
     }
 }
 
-tasks.named<Test>("jvmTest") {
-    useJUnitPlatform()
+kjest {
+    autoDiscoverSuites.set(true)
+    allowLegacyTestSourceSets.set(false)
 }

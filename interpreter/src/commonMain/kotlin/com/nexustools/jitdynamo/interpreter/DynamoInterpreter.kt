@@ -110,6 +110,7 @@ class DynamoInterpreter(
         functionLookup: Map<String, DynamoInterpretedFunction>
     ): Any? {
         val decl = compiled.declaration
+        hooks.onCallEnter(stackTrace.depth())
         if (decl.isGenerator) {
             val genFrame = DynamoExecutionFrame(
                 fn = decl,
@@ -148,6 +149,7 @@ class DynamoInterpreter(
         if (compiled != null && (compiled.sourceDeclaration === fn || compiled.declaration === fn)) {
             return compiled.invokeWithCaptures(args, receiver, captures)
         }
+        hooks.onCallEnter(stackTrace.depth())
         val icSlots = fn.icSlotNames.map { DynamoPolymorphicIC(it) }
         val frame = DynamoExecutionFrame(
             fn = fn,
