@@ -374,9 +374,11 @@ val classWrapperJvmSuite = jestSuite("ClassWrapperJvmTest") {
             expect(bytes[3]).toBe(0xBE.toByte())
         }
 
+        val moduleBeforeFail = controller.compiledModule as com.nexustools.jitdynamo.jvm.JvmCompiledModule
         expect {
             controller.switchTier(DynamoExecutionTier.NATIVE_JIT)
         }.toThrow(UnsupportedOperationException::class)
+        expect(moduleBeforeFail.isClosed).toBe(false)
 
         val factory = JvmClassWrapperFactory()
         val clsDecl = v1Module.classes.single()
@@ -401,10 +403,27 @@ val classWrapperJvmSuite = jestSuite("ClassWrapperJvmTest") {
         expect(ifaceProxy.compute(10L)).toBe(51L)
 
         val beforeRef = ifaceProxy
+        val prevModule = controller.compiledModule as com.nexustools.jitdynamo.jvm.JvmCompiledModule
+        expect(prevModule.isClosed).toBe(false)
         controller.hotReload(v2Module)
+        expect(prevModule.isClosed).toBe(true)
         expect(ifaceProxy).toBe(beforeRef)
         expect(ifaceProxy.compute(10L)).toBe(100L)
         expect(ifaceProxy.label("hi")).toBe("hi [v2]")
         expect(openProxy.compute(10L)).toBe(110L)
+
+        // Hot-loop direct MethodHandle dispatch & deterministic AutoCloseable cleanup
+        for (i in 0 until 20) {
+            expect(ifaceProxy.compute(i.toLong())).toBe(i.toLong() * 5L + 50L)
+        }
+        val activeBeforeClose = controller.compiledModule as com.nexustools.jitdynamo.jvm.JvmCompiledModule
+        controller.close()
+        expect(activeBeforeClose.isClosed).toBe(true)
+        expect { ifaceProxy.compute(1L) }.toThrow(IllegalStateException::class)
+
+        factory.close()
+        expect {
+            factory.getOrGenerateWrapperClass(RuntimeCalculatorProxy::class.java)
+        }.toThrow(IllegalStateException::class)
     }
 }

@@ -1,6 +1,10 @@
+@file:OptIn(ExperimentalAtomicApi::class)
+
 package com.nexustools.jitdynamo.ir.opt
 
-import kotlin.concurrent.Volatile
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -26,22 +30,35 @@ private data class IntrinsicRegistration(
  * compile-time constant evaluators.
  */
 class DynamoPureIntrinsicRegistry private constructor(
-    initialEntries: Map<String, IntrinsicRegistration>
+    initialEntries: Map<String, IntrinsicRegistration>,
+    private val isImmutable: Boolean = false
 ) {
     constructor(includeBuiltins: Boolean = true) : this(
-        if (includeBuiltins) DEFAULT_ENTRIES else emptyMap()
+        initialEntries = if (includeBuiltins) DEFAULT_ENTRIES else emptyMap(),
+        isImmutable = false
     )
 
-    @Volatile
-    private var entries: Map<String, IntrinsicRegistration> = initialEntries
+    private val entriesRef: AtomicReference<Map<String, IntrinsicRegistration>> =
+        AtomicReference(initialEntries)
 
     fun register(
         functionName: String,
         isPure: Boolean = true,
         evaluator: DynamoPureIntrinsicEvaluator
     ): DynamoPureIntrinsicRegistry {
-        entries = entries + (functionName to IntrinsicRegistration(isPure = isPure, evaluator = evaluator))
-        return this
+        if (isImmutable) {
+            throw UnsupportedOperationException(
+                "DynamoPureIntrinsicRegistry.DEFAULT is immutable; use withIntrinsic(...) or a new DynamoPureIntrinsicRegistry()"
+            )
+        }
+        val registration = IntrinsicRegistration(isPure = isPure, evaluator = evaluator)
+        while (true) {
+            val current = entriesRef.load()
+            val next = current + (functionName to registration)
+            if (entriesRef.compareAndSet(current, next)) {
+                return this
+            }
+        }
     }
 
     fun registerPure(
@@ -49,20 +66,39 @@ class DynamoPureIntrinsicRegistry private constructor(
         evaluator: DynamoPureIntrinsicEvaluator
     ): DynamoPureIntrinsicRegistry = register(functionName, isPure = true, evaluator = evaluator)
 
+    fun unregister(functionName: String): Boolean {
+        if (isImmutable) {
+            throw UnsupportedOperationException(
+                "DynamoPureIntrinsicRegistry.DEFAULT is immutable; use withIntrinsic(...) or a new DynamoPureIntrinsicRegistry()"
+            )
+        }
+        while (true) {
+            val current = entriesRef.load()
+            if (!current.containsKey(functionName)) {
+                return false
+            }
+            val next = current - functionName
+            if (entriesRef.compareAndSet(current, next)) {
+                return true
+            }
+        }
+    }
+
     fun withIntrinsic(
         functionName: String,
         isPure: Boolean = true,
         evaluator: DynamoPureIntrinsicEvaluator
     ): DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry(
-        entries + (functionName to IntrinsicRegistration(isPure = isPure, evaluator = evaluator))
+        initialEntries = entriesRef.load() + (functionName to IntrinsicRegistration(isPure = isPure, evaluator = evaluator)),
+        isImmutable = false
     )
 
-    fun isPure(functionName: String): Boolean = entries[functionName]?.isPure == true
+    fun isPure(functionName: String): Boolean = entriesRef.load()[functionName]?.isPure == true
 
-    fun hasEvaluator(functionName: String): Boolean = entries.containsKey(functionName)
+    fun hasEvaluator(functionName: String): Boolean = entriesRef.load().containsKey(functionName)
 
     fun evaluate(functionName: String, args: List<Any?>): DynamoConstantEvalResult {
-        val entry = entries[functionName] ?: return DynamoConstantEvalResult.Leave
+        val entry = entriesRef.load()[functionName] ?: return DynamoConstantEvalResult.Leave
         if (!entry.isPure) return DynamoConstantEvalResult.Leave
         return entry.evaluator.evaluate(functionName, args)
     }
@@ -70,7 +106,10 @@ class DynamoPureIntrinsicRegistry private constructor(
     companion object {
         private val DEFAULT_ENTRIES: Map<String, IntrinsicRegistration> = buildDefaultEntries()
 
-        val DEFAULT: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry(DEFAULT_ENTRIES)
+        val DEFAULT: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry(
+            initialEntries = DEFAULT_ENTRIES,
+            isImmutable = true
+        )
 
         private fun buildDefaultEntries(): Map<String, IntrinsicRegistration> {
             val map = LinkedHashMap<String, IntrinsicRegistration>()
@@ -84,11 +123,11 @@ class DynamoPureIntrinsicRegistry private constructor(
 
             pure("math.abs") { args ->
                 if (args.size != 1) return@pure DynamoConstantEvalResult.Leave
-                when (val x = args[0]) {
-                    is Int -> DynamoConstantEvalResult.Value(if (x == Int.MIN_VALUE) return@pure DynamoConstantEvalResult.Leave else abs(x))
-                    is Long -> DynamoConstantEvalResult.Value(if (x == Long.MIN_VALUE) return@pure DynamoConstantEvalResult.Leave else abs(x))
-                    is Double -> DynamoConstantEvalResult.Value(abs(x))
-                    is Float -> DynamoConstantEvalResult.Value(abs(x.toDouble()))
+                val x = args[0]
+                when {
+                    DynamoPlatformNumbers.isFloatingPoint(x) -> DynamoConstantEvalResult.Value(abs((x as Number).toDouble()))
+                    x is Long -> DynamoConstantEvalResult.Value(if (x == Long.MIN_VALUE) return@pure DynamoConstantEvalResult.Leave else abs(x))
+                    x is Int -> DynamoConstantEvalResult.Value(if (x == Int.MIN_VALUE) return@pure DynamoConstantEvalResult.Leave else abs(x))
                     else -> DynamoConstantEvalResult.Leave
                 }
             }
@@ -98,14 +137,10 @@ class DynamoPureIntrinsicRegistry private constructor(
                 val b = args[1]
                 when {
                     a is Long && b is Long -> DynamoConstantEvalResult.Value(min(a, b))
+                    a is Number && b is Number && (DynamoPlatformNumbers.isFloatingPoint(a) || DynamoPlatformNumbers.isFloatingPoint(b)) ->
+                        DynamoConstantEvalResult.Value(min(a.toDouble(), b.toDouble()))
                     a is Int && b is Int -> DynamoConstantEvalResult.Value(min(a, b))
-                    a is Number && b is Number -> {
-                        if (a is Double || a is Float || b is Double || b is Float) {
-                            DynamoConstantEvalResult.Value(min(a.toDouble(), b.toDouble()))
-                        } else {
-                            DynamoConstantEvalResult.Value(min(a.toLong(), b.toLong()))
-                        }
-                    }
+                    a is Number && b is Number -> DynamoConstantEvalResult.Value(min(a.toLong(), b.toLong()))
                     else -> DynamoConstantEvalResult.Leave
                 }
             }
@@ -115,14 +150,10 @@ class DynamoPureIntrinsicRegistry private constructor(
                 val b = args[1]
                 when {
                     a is Long && b is Long -> DynamoConstantEvalResult.Value(max(a, b))
+                    a is Number && b is Number && (DynamoPlatformNumbers.isFloatingPoint(a) || DynamoPlatformNumbers.isFloatingPoint(b)) ->
+                        DynamoConstantEvalResult.Value(max(a.toDouble(), b.toDouble()))
                     a is Int && b is Int -> DynamoConstantEvalResult.Value(max(a, b))
-                    a is Number && b is Number -> {
-                        if (a is Double || a is Float || b is Double || b is Float) {
-                            DynamoConstantEvalResult.Value(max(a.toDouble(), b.toDouble()))
-                        } else {
-                            DynamoConstantEvalResult.Value(max(a.toLong(), b.toLong()))
-                        }
-                    }
+                    a is Number && b is Number -> DynamoConstantEvalResult.Value(max(a.toLong(), b.toLong()))
                     else -> DynamoConstantEvalResult.Leave
                 }
             }
@@ -203,10 +234,11 @@ class DynamoPureIntrinsicRegistry private constructor(
             pure("str.concat") { args ->
                 val sb = StringBuilder()
                 for (arg in args) {
-                    when (arg) {
-                        is String -> sb.append(arg)
-                        is Int, is Long, is Double, is Boolean -> sb.append(arg.toString())
-                        null -> sb.append("null")
+                    when {
+                        arg is String -> sb.append(arg)
+                        DynamoPlatformNumbers.isFloatingPoint(arg) -> sb.append(DynamoPlatformNumbers.formatF64Canonical((arg as Number).toDouble()))
+                        arg is Int || arg is Long || arg is Boolean -> sb.append(arg.toString())
+                        arg == null -> sb.append("null")
                         else -> return@pure DynamoConstantEvalResult.Leave
                     }
                 }

@@ -16,6 +16,7 @@ import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoParamDecl
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.DynamoVisibility
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoTieringPolicy
@@ -371,7 +372,7 @@ val jvmMetadataAndCacheSuite = jestSuite("JvmMetadataAndCacheTest") {
         expect(JvmHooksContext.unregisterToken(token)).toBe(hooksA)
         expect(JvmHooksContext.unregisterToken(999999L)).toBe(hooksB)
         expect(JvmHooksContext.getHooksByToken(token)).toBeNull()
-        expect { JvmHooksContext.requireHooksByToken(token) }.toThrow(IllegalStateException::class)
+        expect { JvmHooksContext.requireHooksByToken(token) }.toThrow(DynamoException::class)
 
         expect(JvmHooksContext.getModuleContext(null as ClassLoader?)).toBeNull()
         expect(JvmHooksContext.currentReceiver()).toBeNull()
@@ -389,7 +390,7 @@ val jvmMetadataAndCacheSuite = jestSuite("JvmMetadataAndCacheTest") {
         }
         expect {
             JvmHooksContext.resolveHooks(MinimalMetadataHooks::class.java)
-        }.toThrow(IllegalStateException::class)
+        }.toThrow(DynamoException::class)
 
         val engine = JvmDynamoEngine(DynamoTieringPolicy(allowInterpreterFallback = false, forceTier = DynamoExecutionTier.JVM_BYTECODE))
         val fn = DynamoIrBuilder("singleAdd", "singleAdd", listOf(DynamoParamDecl("x", DynamoType.I64)), DynamoType.I64).apply {

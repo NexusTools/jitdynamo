@@ -15,16 +15,19 @@ import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
 import com.nexustools.jitdynamo.ir.DynamoRegexDescriptor
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
-import java.io.ByteArrayOutputStream
+import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import java.io.DataOutputStream
+import java.io.OutputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Thread-safe SHA-256 content-addressed cache of emitted JVM `.class` byte maps.
+ * Thread-safe bounded SHA-256 content-addressed cache of emitted JVM `.class` byte maps.
  */
-class JvmBytecodeCache {
+class JvmBytecodeCache @JvmOverloads constructor(
+    val maxEntries: Int = DEFAULT_MAX_ENTRIES
+) {
     data class CacheEntry(
         val classBytes: Map<String, ByteArray>,
         val bindingsSnapshot: List<JvmHooksContext.FunctionBinding>,
@@ -32,16 +35,24 @@ class JvmBytecodeCache {
         val optimizedModule: DynamoModule? = null
     )
 
-    private val entries = ConcurrentHashMap<String, CacheEntry>()
+    private val cacheLock = Any()
+    private val entries = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
+            size > maxEntries
+    }
     private val hitCounter = AtomicLong(0L)
     private val missCounter = AtomicLong(0L)
 
-    val size: Int get() = entries.size
+    init {
+        require(maxEntries >= 0) { "maxEntries must be >= 0, got $maxEntries" }
+    }
+
+    val size: Int get() = synchronized(cacheLock) { entries.size }
     val hitCount: Long get() = hitCounter.get()
     val missCount: Long get() = missCounter.get()
 
     fun get(sha256Key: String): CacheEntry? {
-        val hit = entries[sha256Key]
+        val hit = synchronized(cacheLock) { entries[sha256Key] }
         if (hit != null) {
             hitCounter.incrementAndGet()
         } else {
@@ -53,17 +64,22 @@ class JvmBytecodeCache {
     fun getClassBytes(sha256Key: String): Map<String, ByteArray>? = get(sha256Key)?.classBytes
 
     fun put(sha256Key: String, entry: CacheEntry) {
-        entries[sha256Key] = entry
+        if (maxEntries <= 0) return
+        synchronized(cacheLock) {
+            entries[sha256Key] = entry
+        }
     }
 
     fun putClassBytes(sha256Key: String, classBytes: Map<String, ByteArray>) {
-        entries[sha256Key] = CacheEntry(classBytes, emptyList(), null)
+        put(sha256Key, CacheEntry(classBytes, emptyList(), null))
     }
 
-    fun evict(sha256Key: String): Boolean = entries.remove(sha256Key) != null
+    fun evict(sha256Key: String): Boolean = synchronized(cacheLock) { entries.remove(sha256Key) != null }
 
     fun clear() {
-        entries.clear()
+        synchronized(cacheLock) {
+            entries.clear()
+        }
         hitCounter.set(0L)
         missCounter.set(0L)
     }
@@ -73,14 +89,18 @@ class JvmBytecodeCache {
         module: DynamoModule,
         optimizationLevel: DynamoOptimizationLevel = DynamoOptimizationLevel.O3,
         customPassIds: List<String> = emptyList(),
-        dexCompatible: Boolean = false
+        dexCompatible: Boolean = false,
+        intrinsicRegistryFingerprint: String = "",
+        tier: DynamoExecutionTier = DynamoExecutionTier.JVM_BYTECODE
     ): String {
-        val baos = ByteArrayOutputStream()
-        val out = DataOutputStream(baos)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val out = DataOutputStream(DigestOutputStream(OutputStream.nullOutputStream(), digest))
         out.writeInt(FORMAT_VERSION)
+        out.writeInt(tier.ordinal)
         out.writeInt(optimizationLevel.ordinal)
         writeStringList(out, customPassIds)
         out.writeBoolean(dexCompatible)
+        writeString(out, intrinsicRegistryFingerprint)
 
         writeString(out, module.name)
         writeString(out, module.packageName)
@@ -123,16 +143,16 @@ class JvmBytecodeCache {
         for (art in module.precompiledArtifactPool) writePrecompiledArtifact(out, art)
 
         out.flush()
-        return sha256Hex(baos.toByteArray())
+        return digestBytesToHex(digest.digest())
     }
 
     fun computeFunctionKey(fn: DynamoFunctionDecl): String {
-        val baos = ByteArrayOutputStream()
-        val out = DataOutputStream(baos)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val out = DataOutputStream(DigestOutputStream(OutputStream.nullOutputStream(), digest))
         out.writeInt(FORMAT_VERSION)
         writeFunction(out, fn)
         out.flush()
-        return sha256Hex(baos.toByteArray())
+        return digestBytesToHex(digest.digest())
     }
 
     private fun writeNamespace(out: DataOutputStream, ns: DynamoNamespaceDecl) {
@@ -501,10 +521,13 @@ class JvmBytecodeCache {
     }
 
     companion object {
-        private const val FORMAT_VERSION = 2
+        const val DEFAULT_MAX_ENTRIES = 1024
+        private const val FORMAT_VERSION = 3
 
-        fun sha256Hex(bytes: ByteArray): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        fun sha256Hex(bytes: ByteArray): String =
+            digestBytesToHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+        private fun digestBytesToHex(digest: ByteArray): String {
             val chars = CharArray(digest.size * 2)
             val hex = "0123456789abcdef"
             for (i in digest.indices) {

@@ -4,7 +4,7 @@ package com.nexustools.jitdynamo.native
  * AArch64 64-bit general-purpose registers (X0..X30), stack pointer (SP), and zero register (XZR).
  * Both [SP] and [XZR] encode as hardware register 31; instructions select the intended meaning.
  */
-enum class AArch64Register(val code: Int) {
+internal enum class AArch64Register(val code: Int) {
     X0(0),
     X1(1),
     X2(2),

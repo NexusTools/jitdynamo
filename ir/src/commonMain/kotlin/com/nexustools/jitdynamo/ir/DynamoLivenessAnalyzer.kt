@@ -8,6 +8,7 @@ class DynamoLivenessAnalyzer {
         if (fn.blocks.isEmpty() || fn.registerCount == 0) return emptyList()
 
         val blockCount = fn.blocks.size
+        val regCount = fn.registerCount
         val blockStart = IntArray(blockCount)
         val blockEnd = IntArray(blockCount)
         var cursor = 0
@@ -18,13 +19,13 @@ class DynamoLivenessAnalyzer {
             cursor += size
         }
 
-        val (liveIn, liveOut) = computeBlockLivenessInternal(fn)
+        val (liveIn, liveOut) = computeBlockLivenessBitsets(fn)
 
-        val minStart = IntArray(fn.registerCount) { Int.MAX_VALUE }
-        val maxEnd = IntArray(fn.registerCount) { Int.MIN_VALUE }
+        val minStart = IntArray(regCount) { Int.MAX_VALUE }
+        val maxEnd = IntArray(regCount) { Int.MIN_VALUE }
 
         fun record(reg: Int, pos: Int) {
-            if (reg !in 0 until fn.registerCount) return
+            if (reg !in 0 until regCount) return
             if (pos < minStart[reg]) minStart[reg] = pos
             if (pos > maxEnd[reg]) maxEnd[reg] = pos
         }
@@ -33,14 +34,14 @@ class DynamoLivenessAnalyzer {
             val block = fn.blocks[b]
             val start = blockStart[b]
             val end = blockEnd[b]
-            for (r in liveIn[b]) record(r, start)
-            for (r in liveOut[b]) record(r, end)
+            forEachBit(liveIn[b]) { r -> record(r, start) }
+            forEachBit(liveOut[b]) { r -> record(r, end) }
 
             for (i in block.instructions.indices) {
                 val pos = start + i
                 val instr = block.instructions[i]
-                for (r in instr.readRegisters()) record(r, pos)
-                for (r in instr.writtenRegisters()) record(r, pos)
+                instr.forEachReadReg { r -> record(r, pos) }
+                if (instr.dst >= 0) record(instr.dst, pos)
             }
         }
 
@@ -51,7 +52,7 @@ class DynamoLivenessAnalyzer {
         }
 
         return buildList {
-            for (r in 0 until fn.registerCount) {
+            for (r in 0 until regCount) {
                 if (minStart[r] <= maxEnd[r]) {
                     add(
                         DynamoLiveInterval(
@@ -67,16 +68,22 @@ class DynamoLivenessAnalyzer {
     }
 
     fun computeBlockLiveIn(fn: DynamoFunctionDecl): List<Set<Int>> =
-        computeBlockLivenessInternal(fn).first.map { it.toSet() }
+        computeBlockLivenessBitsets(fn).first.map { bitsetToSet(it) }
 
     fun computeBlockLiveOut(fn: DynamoFunctionDecl): List<Set<Int>> =
-        computeBlockLivenessInternal(fn).second.map { it.toSet() }
+        computeBlockLivenessBitsets(fn).second.map { bitsetToSet(it) }
 
-    private fun computeBlockLivenessInternal(fn: DynamoFunctionDecl): Pair<Array<HashSet<Int>>, Array<HashSet<Int>>> {
+    internal fun computeBlockLivenessBitsets(fn: DynamoFunctionDecl): Pair<Array<LongArray>, Array<LongArray>> {
         val blockCount = fn.blocks.size
-        val useSets = Array(blockCount) { HashSet<Int>() }
-        val defSets = Array(blockCount) { HashSet<Int>() }
-        val successors = Array(blockCount) { ArrayList<Int>() }
+        val regCount = fn.registerCount
+        val words = (regCount + 63) ushr 6
+        if (blockCount == 0 || words == 0) {
+            return Array(blockCount) { LongArray(0) } to Array(blockCount) { LongArray(0) }
+        }
+
+        val useSets = Array(blockCount) { LongArray(words) }
+        val defSets = Array(blockCount) { LongArray(words) }
+        val successors = Array(blockCount) { ArrayList<Int>(4) }
 
         for (b in fn.blocks.indices) {
             val block = fn.blocks[b]
@@ -84,24 +91,26 @@ class DynamoLivenessAnalyzer {
             val def = defSets[b]
 
             for (region in fn.tryRegions) {
-                if (region.catchReg >= 0 && b == region.catchBlock) {
-                    def.add(region.catchReg)
+                val cReg = region.catchReg
+                if (cReg in 0 until regCount && b == region.catchBlock) {
+                    setBit(def, cReg)
                 }
             }
 
             for (instr in block.instructions) {
-                for (r in instr.readRegisters()) {
-                    if (r !in def) {
-                        use.add(r)
+                instr.forEachReadReg { r ->
+                    if (r in 0 until regCount && !testBit(def, r)) {
+                        setBit(use, r)
                     }
                 }
-                for (r in instr.writtenRegisters()) {
-                    def.add(r)
+                val dst = instr.dst
+                if (dst in 0 until regCount) {
+                    setBit(def, dst)
                 }
             }
 
             val succ = successors[b]
-            for (s in block.successorIds()) {
+            block.terminatorOrNull()?.forEachSuccessor { s ->
                 if (s in 0 until blockCount && s !in succ) {
                     succ.add(s)
                 }
@@ -118,26 +127,39 @@ class DynamoLivenessAnalyzer {
             }
         }
 
-        val liveIn = Array(blockCount) { HashSet<Int>() }
-        val liveOut = Array(blockCount) { HashSet<Int>() }
+        val liveIn = Array(blockCount) { LongArray(words) }
+        val liveOut = Array(blockCount) { LongArray(words) }
+        val scratchOut = LongArray(words)
+        val scratchIn = LongArray(words)
 
         var changed = true
         while (changed) {
             changed = false
             for (b in blockCount - 1 downTo 0) {
-                val newOut = HashSet<Int>()
+                scratchOut.fill(0L)
                 for (s in successors[b]) {
-                    newOut.addAll(liveIn[s])
-                }
-                val newIn = HashSet<Int>(useSets[b])
-                for (r in newOut) {
-                    if (r !in defSets[b]) {
-                        newIn.add(r)
+                    val sIn = liveIn[s]
+                    for (w in 0 until words) {
+                        scratchOut[w] = scratchOut[w] or sIn[w]
                     }
                 }
-                if (newOut != liveOut[b] || newIn != liveIn[b]) {
-                    liveOut[b] = newOut
-                    liveIn[b] = newIn
+                val useB = useSets[b]
+                val defB = defSets[b]
+                for (w in 0 until words) {
+                    scratchIn[w] = useB[w] or (scratchOut[w] and defB[w].inv())
+                }
+                val curOut = liveOut[b]
+                val curIn = liveIn[b]
+                var diff = false
+                for (w in 0 until words) {
+                    if (scratchOut[w] != curOut[w] || scratchIn[w] != curIn[w]) {
+                        diff = true
+                        break
+                    }
+                }
+                if (diff) {
+                    scratchOut.copyInto(curOut)
+                    scratchIn.copyInto(curIn)
                     changed = true
                 }
             }
@@ -145,4 +167,30 @@ class DynamoLivenessAnalyzer {
 
         return liveIn to liveOut
     }
+
+    private fun bitsetToSet(bitset: LongArray): Set<Int> {
+        if (bitset.isEmpty()) return emptySet()
+        val out = HashSet<Int>()
+        forEachBit(bitset) { out.add(it) }
+        return out
+    }
+
+    private inline fun forEachBit(bitset: LongArray, action: (Int) -> Unit) {
+        for (w in bitset.indices) {
+            var word = bitset[w]
+            val base = w shl 6
+            while (word != 0L) {
+                val bit = word.countTrailingZeroBits()
+                action(base + bit)
+                word = word and (word - 1L)
+            }
+        }
+    }
+
+    private fun setBit(bitset: LongArray, index: Int) {
+        bitset[index ushr 6] = bitset[index ushr 6] or (1L shl (index and 63))
+    }
+
+    private fun testBit(bitset: LongArray, index: Int): Boolean =
+        (bitset[index ushr 6] and (1L shl (index and 63))) != 0L
 }

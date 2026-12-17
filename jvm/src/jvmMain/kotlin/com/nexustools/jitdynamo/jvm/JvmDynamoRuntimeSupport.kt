@@ -13,6 +13,7 @@ import java.lang.invoke.MethodType
 import java.lang.reflect.Field
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Runtime support helpers invoked directly by JVM bytecode emitted by [JvmMethodCodeEmitter].
@@ -32,7 +33,9 @@ object JvmDynamoRuntimeSupport {
         override fun computeValue(type: Class<*>): ConcurrentHashMap<String, MethodHandle> = ConcurrentHashMap()
     }
 
+    private const val MAX_TYPE_SPEC_CACHE_ENTRIES = 4096
     private val typeSpecCache = ConcurrentHashMap<String, DynamoType>()
+    private val typeSpecQueue = ConcurrentLinkedQueue<String>()
 
     fun clearClassCaches(cls: Class<*>) {
         declaredFieldCache.remove(cls)
@@ -102,7 +105,12 @@ object JvmDynamoRuntimeSupport {
 
     @JvmStatic
     fun getFieldOrProperty(hooks: DynamoRuntimeHooks, target: Any?, name: String): Any? {
-        if (target != null && target !is DynamoShapeObject && target !is Map<*, *>) {
+        if (target is DynamoShapeObject) {
+            val slot = target.resolveDynamoSlot(name)
+            if (slot >= 0) {
+                return target.readDynamoSlot(slot)
+            }
+        } else if (target != null && target !is Map<*, *>) {
             val field = findDeclaredInstanceField(target.javaClass, name)
             if (field != null) {
                 return field.get(target)
@@ -113,7 +121,13 @@ object JvmDynamoRuntimeSupport {
 
     @JvmStatic
     fun setFieldOrProperty(hooks: DynamoRuntimeHooks, target: Any?, name: String, value: Any?) {
-        if (target != null && target !is DynamoShapeObject && target !is Map<*, *>) {
+        if (target is DynamoShapeObject) {
+            val slot = target.resolveDynamoSlot(name)
+            if (slot >= 0) {
+                target.writeDynamoSlot(slot, value)
+                return
+            }
+        } else if (target != null && target !is Map<*, *>) {
             val field = findDeclaredInstanceField(target.javaClass, name)
             if (field != null) {
                 field.set(target, coerceJavaArg(value, field.type))
@@ -130,9 +144,6 @@ object JvmDynamoRuntimeSupport {
         functionName: String,
         args: Array<Any?>
     ): Any? {
-        if (functionName.startsWith("wasm_") && !functionName.startsWith("wasm_fn_")) {
-            return hooks.callDirect(functionName, args)
-        }
         val context = JvmHooksContext.getModuleContext(callerClass)
         val binding = context?.findBinding(functionName)
         if (binding != null) {
@@ -149,9 +160,9 @@ object JvmDynamoRuntimeSupport {
         captures: Array<Any?>
     ): Any {
         val context = JvmHooksContext.getModuleContext(callerClass)
-            ?: throw IllegalStateException("No module context bound for ${callerClass.name}")
+            ?: throw DynamoException(callerClass, "No module context bound for ${callerClass.name}")
         val binding = context.findBinding(fnId)
-            ?: throw IllegalStateException("Closure target function '$fnId' not found in module '${context.module.name}'")
+            ?: throw DynamoException(fnId, "Closure target function '$fnId' not found in module '${context.module.name}'")
         val executor: (Array<Any?>) -> Any? = { callArgs ->
             JvmHooksContext.withHooks(hooks) {
                 invokeBinding(binding, context, callArgs, receiver = null, captures = captures)
@@ -232,9 +243,9 @@ object JvmDynamoRuntimeSupport {
     @JvmStatic
     fun loadPrecompiledRegex(callerClass: Class<*>, fnId: String, constIndex: Int): Any {
         val context = JvmHooksContext.getModuleContext(callerClass)
-            ?: throw IllegalStateException("No module context bound for ${callerClass.name}")
+            ?: throw DynamoException(callerClass, "No module context bound for ${callerClass.name}")
         val pool = context.constantPoolFor(fnId)
-            ?: throw IllegalStateException("No constant pool bound for function '$fnId'")
+            ?: throw DynamoException(fnId, "No constant pool bound for function '$fnId'")
         val descriptor = pool.regexDescriptors[constIndex]
         context.regexCache[descriptor]?.let { return it }
         val resolved = JvmHooksContext.resolveHooks(callerClass).resolvePrecompiledRegex(descriptor)
@@ -245,9 +256,9 @@ object JvmDynamoRuntimeSupport {
     @JvmStatic
     fun loadFormatTemplate(callerClass: Class<*>, fnId: String, constIndex: Int): Any {
         val context = JvmHooksContext.getModuleContext(callerClass)
-            ?: throw IllegalStateException("No module context bound for ${callerClass.name}")
+            ?: throw DynamoException(callerClass, "No module context bound for ${callerClass.name}")
         val pool = context.constantPoolFor(fnId)
-            ?: throw IllegalStateException("No constant pool bound for function '$fnId'")
+            ?: throw DynamoException(fnId, "No constant pool bound for function '$fnId'")
         val descriptor = pool.formatTemplates[constIndex]
         context.formatTemplateCache[descriptor]?.let { return it }
         val resolved = JvmHooksContext.resolveHooks(callerClass).resolveFormatTemplate(descriptor)
@@ -258,9 +269,9 @@ object JvmDynamoRuntimeSupport {
     @JvmStatic
     fun loadPrecompiledObject(callerClass: Class<*>, fnId: String, constIndex: Int): Any {
         val context = JvmHooksContext.getModuleContext(callerClass)
-            ?: throw IllegalStateException("No module context bound for ${callerClass.name}")
+            ?: throw DynamoException(callerClass, "No module context bound for ${callerClass.name}")
         val pool = context.constantPoolFor(fnId)
-            ?: throw IllegalStateException("No constant pool bound for function '$fnId'")
+            ?: throw DynamoException(fnId, "No constant pool bound for function '$fnId'")
         val descriptor = pool.precompiledArtifacts[constIndex]
         context.precompiledArtifactCache[descriptor]?.let { return it }
         val resolved = JvmHooksContext.resolveHooks(callerClass).resolvePrecompiledArtifact(descriptor)
@@ -271,9 +282,9 @@ object JvmDynamoRuntimeSupport {
     @JvmStatic
     fun copyByteBlob(callerClass: Class<*>, fnId: String, constIndex: Int): ByteArray {
         val context = JvmHooksContext.getModuleContext(callerClass)
-            ?: throw IllegalStateException("No module context bound for ${callerClass.name}")
+            ?: throw DynamoException(callerClass, "No module context bound for ${callerClass.name}")
         val pool = context.constantPoolFor(fnId)
-            ?: throw IllegalStateException("No constant pool bound for function '$fnId'")
+            ?: throw DynamoException(fnId, "No constant pool bound for function '$fnId'")
         return pool.byteBlobs[constIndex].copyOf()
     }
 
@@ -300,14 +311,28 @@ object JvmDynamoRuntimeSupport {
         val ctx = JvmHooksContext.getModuleContext(callerClass)
         val ic = ctx?.findBinding(fnId)?.icSlots?.getOrNull(icSlotIndex)
         val stats = ctx?.stats
-        val hooks = JvmHooksContext.resolveHooks(callerClass)
         if (ic != null && target is DynamoShapeObject && ic.state != DynamoPolymorphicIC.State.MEGAMORPHIC) {
+            val shapeId = target.dynamoShapeId
+            if (shapeId != -1) {
+                val hitSlot = ic.lookupSlot(shapeId)
+                if (hitSlot >= 0) {
+                    if (JvmHooksContext.trackIcHitStats) {
+                        synchronized(ic) {
+                            ic.hitCount++
+                            stats?.let { it.icHits++ }
+                        }
+                    }
+                    return target.readDynamoSlot(hitSlot)
+                }
+            }
+            val hooks = JvmHooksContext.resolveHooks(callerClass)
             synchronized(ic) {
-                val shapeId = target.dynamoShapeId
                 val existing = ic.lookupSlot(shapeId)
                 if (existing >= 0) {
-                    ic.hitCount++
-                    stats?.let { it.icHits++ }
+                    if (JvmHooksContext.trackIcHitStats) {
+                        ic.hitCount++
+                        stats?.let { it.icHits++ }
+                    }
                     return target.readDynamoSlot(existing)
                 }
                 ic.missCount++
@@ -324,7 +349,8 @@ object JvmDynamoRuntimeSupport {
             }
             return hooks.getProperty(target, propName)
         }
-        ic?.let { it.missCount++ }
+        val hooks = JvmHooksContext.resolveHooks(callerClass)
+        ic?.let { synchronized(it) { it.missCount++ } }
         stats?.let { it.icMisses++ }
         return hooks.getProperty(target, propName)
     }
@@ -341,14 +367,29 @@ object JvmDynamoRuntimeSupport {
         val ctx = JvmHooksContext.getModuleContext(callerClass)
         val ic = ctx?.findBinding(fnId)?.icSlots?.getOrNull(icSlotIndex)
         val stats = ctx?.stats
-        val hooks = JvmHooksContext.resolveHooks(callerClass)
         if (ic != null && target is DynamoShapeObject && ic.state != DynamoPolymorphicIC.State.MEGAMORPHIC) {
+            val shapeId = target.dynamoShapeId
+            if (shapeId != -1) {
+                val hitSlot = ic.lookupSlot(shapeId)
+                if (hitSlot >= 0) {
+                    if (JvmHooksContext.trackIcHitStats) {
+                        synchronized(ic) {
+                            ic.hitCount++
+                            stats?.let { it.icHits++ }
+                        }
+                    }
+                    target.writeDynamoSlot(hitSlot, value)
+                    return
+                }
+            }
+            val hooks = JvmHooksContext.resolveHooks(callerClass)
             synchronized(ic) {
-                val shapeId = target.dynamoShapeId
                 val existing = ic.lookupSlot(shapeId)
                 if (existing >= 0) {
-                    ic.hitCount++
-                    stats?.let { it.icHits++ }
+                    if (JvmHooksContext.trackIcHitStats) {
+                        ic.hitCount++
+                        stats?.let { it.icHits++ }
+                    }
                     target.writeDynamoSlot(existing, value)
                     return
                 }
@@ -369,7 +410,8 @@ object JvmDynamoRuntimeSupport {
             hooks.setProperty(target, propName, value)
             return
         }
-        ic?.let { it.missCount++ }
+        val hooks = JvmHooksContext.resolveHooks(callerClass)
+        ic?.let { synchronized(it) { it.missCount++ } }
         stats?.let { it.icMisses++ }
         hooks.setProperty(target, propName, value)
     }
@@ -388,12 +430,31 @@ object JvmDynamoRuntimeSupport {
         val stats = ctx?.stats
         val hooks = JvmHooksContext.resolveHooks(callerClass)
         if (ic != null && receiver is DynamoShapeObject && ic.state != DynamoPolymorphicIC.State.MEGAMORPHIC) {
+            val shapeId = receiver.dynamoShapeId
+            if (shapeId != -1) {
+                val hitSlot = ic.lookupSlot(shapeId)
+                if (hitSlot >= 0) {
+                    if (JvmHooksContext.trackIcHitStats) {
+                        synchronized(ic) {
+                            ic.hitCount++
+                            stats?.let { it.icHits++ }
+                        }
+                    }
+                    val member = receiver.readDynamoSlot(hitSlot)
+                    return if (member != null) {
+                        hooks.callDynamic(member, receiver, args)
+                    } else {
+                        hooks.callMethod(receiver, methodName, args)
+                    }
+                }
+            }
             synchronized(ic) {
-                val shapeId = receiver.dynamoShapeId
                 val existing = ic.lookupSlot(shapeId)
                 if (existing >= 0) {
-                    ic.hitCount++
-                    stats?.let { it.icHits++ }
+                    if (JvmHooksContext.trackIcHitStats) {
+                        ic.hitCount++
+                        stats?.let { it.icHits++ }
+                    }
                     val member = receiver.readDynamoSlot(existing)
                     return if (member != null) {
                         hooks.callDynamic(member, receiver, args)
@@ -418,7 +479,7 @@ object JvmDynamoRuntimeSupport {
             }
             return hooks.callMethod(receiver, methodName, args)
         }
-        ic?.let { it.missCount++ }
+        ic?.let { synchronized(it) { it.missCount++ } }
         stats?.let { it.icMisses++ }
         return hooks.callMethod(receiver, methodName, args)
     }
@@ -536,17 +597,30 @@ object JvmDynamoRuntimeSupport {
         val loader = context.classLoaderOrNull()
         val ownerClass = context.getLoadedClass(binding.ownerBinaryName)
             ?: loader?.loadClass(binding.ownerBinaryName)
-            ?: throw IllegalStateException("Class '${binding.ownerBinaryName}' unavailable (module may be closed)")
+            ?: throw DynamoException(binding, "Class '${binding.ownerBinaryName}' unavailable (module may be closed)")
         val cacheMap = methodHandleCache.get(ownerClass)
         val cacheKey = "${binding.jvmMethodName}${binding.descriptor}"
         cacheMap[cacheKey]?.let { return it }
 
         val methodType = MethodType.fromMethodDescriptorString(binding.descriptor, ownerClass.classLoader)
-        val lookup = MethodHandles.publicLookup()
-        val resolved = if (binding.isStatic) {
-            lookup.findStatic(ownerClass, binding.jvmMethodName, methodType)
-        } else {
-            lookup.findVirtual(ownerClass, binding.jvmMethodName, methodType)
+        val publicLookup = MethodHandles.publicLookup()
+        val resolved = try {
+            if (binding.isStatic) {
+                publicLookup.findStatic(ownerClass, binding.jvmMethodName, methodType)
+            } else {
+                publicLookup.findVirtual(ownerClass, binding.jvmMethodName, methodType)
+            }
+        } catch (iae: IllegalAccessException) {
+            val cause = iae.cause
+            if (cause is VerifyError || cause is ClassFormatError || cause is NoClassDefFoundError) {
+                throw cause
+            }
+            val privateLookup = MethodHandles.privateLookupIn(ownerClass, MethodHandles.lookup())
+            if (binding.isStatic) {
+                privateLookup.findStatic(ownerClass, binding.jvmMethodName, methodType)
+            } else {
+                privateLookup.findVirtual(ownerClass, binding.jvmMethodName, methodType)
+            }
         }
         val prev = cacheMap.putIfAbsent(cacheKey, resolved)
         return prev ?: resolved
@@ -624,8 +698,18 @@ object JvmDynamoRuntimeSupport {
         return readSerializedType(spec, pos)
     }
 
-    private fun parseTypeSpecCached(spec: String): DynamoType =
-        typeSpecCache[spec] ?: deserializeType(spec).also { typeSpecCache.putIfAbsent(spec, it) }
+    private fun parseTypeSpecCached(spec: String): DynamoType {
+        typeSpecCache[spec]?.let { return it }
+        val parsed = deserializeType(spec)
+        if (typeSpecCache.putIfAbsent(spec, parsed) == null) {
+            typeSpecQueue.add(spec)
+            while (typeSpecCache.size > MAX_TYPE_SPEC_CACHE_ENTRIES) {
+                val evicted = typeSpecQueue.poll() ?: break
+                typeSpecCache.remove(evicted)
+            }
+        }
+        return typeSpecCache[spec] ?: parsed
+    }
 
     private fun readLenString(spec: String, pos: IntArray): String {
         val colon = spec.indexOf(':', pos[0])
@@ -718,11 +802,12 @@ object JvmDynamoRuntimeSupport {
             try {
                 val field = cls.getDeclaredField(name)
                 if (!Modifier.isStatic(field.modifiers)) {
-                    if (!Modifier.isPublic(field.modifiers) || !Modifier.isPublic(cls.modifiers)) {
+                    val accessible = (Modifier.isPublic(field.modifiers) && Modifier.isPublic(cls.modifiers)) ||
                         field.trySetAccessible()
+                    if (accessible) {
+                        cache.putIfAbsent(name, field)
+                        return field
                     }
-                    cache.putIfAbsent(name, field)
-                    return field
                 }
             } catch (_: NoSuchFieldException) {
                 // Continue searching superclass chain.

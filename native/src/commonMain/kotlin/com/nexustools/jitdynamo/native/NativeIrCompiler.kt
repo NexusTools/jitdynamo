@@ -16,6 +16,7 @@ import com.nexustools.jitdynamo.ir.opt.DynamoIrOptimizationPass
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.jitdynamo.ir.opt.DynamoPureIntrinsicRegistry
+import com.nexustools.jitdynamo.spi.DynamoException
 
 /**
  * Compiles verified & optimized [DynamoFunctionDecl] / [DynamoModule] IR into relocated
@@ -490,36 +491,6 @@ class NativeIrCompiler(
         private val finallyPadLabels = HashMap<Int, NativeLabel>()
         private val epilogueLabel = asm.createLabel("epilogue")
 
-        // Win64 stack layout: [0..31] shadow, [32..47] args 5..6, [48..111] 8 XMM save slots,
-        // [112..] calleeArgs + calleeFrame, + 8 alignment pad so stackReserveBytes % 16 == 8.
-        // SysV stack layout: [0..] calleeArgs + calleeFrame + 8 alignment pad.
-        private val win64XmmSaveBaseOffset = 48
-        private val calleeArgsOffset = if (abi is NativeCallingConvention.Win64Abi) 112 else 0
-        private val calleeFrameOffset = calleeArgsOffset + maxDirectCalleeArgsBytes
-        private val stackReserveBytes =
-            (if (abi is NativeCallingConvention.Win64Abi) 120 else 8) +
-                maxDirectCalleeArgsBytes + maxDirectCalleeFrameBytes
-
-        private val pushedCalleeGprs: List<X86_64Register> = if (abi is NativeCallingConvention.Win64Abi) {
-            listOf(
-                X86_64Register.RBX,
-                X86_64Register.RSI,
-                X86_64Register.RDI,
-                X86_64Register.R12,
-                X86_64Register.R13,
-                X86_64Register.R14,
-                X86_64Register.R15
-            )
-        } else {
-            listOf(
-                X86_64Register.RBX,
-                X86_64Register.R12,
-                X86_64Register.R13,
-                X86_64Register.R14,
-                X86_64Register.R15
-            )
-        }
-
         private val win64CalleeSavedXmmsToSave: List<X86_64XmmRegister> =
             if (abi is NativeCallingConvention.Win64Abi) {
                 val used = HashSet<X86_64XmmRegister>()
@@ -535,6 +506,62 @@ class NativeIrCompiler(
             } else {
                 emptyList()
             }
+
+        private val pushedCalleeGprs: List<X86_64Register> = run {
+            val used = LinkedHashSet<X86_64Register>()
+            used.add(frameReg)
+            used.add(argsReg)
+            for ((vReg, physIdx) in allocation.virtualToPhysical) {
+                if (isIntClass(vReg)) {
+                    val reg = intPool[physIdx]
+                    if (reg in abi.calleeSavedGprs) {
+                        used.add(reg)
+                    }
+                }
+            }
+            val canonicalOrder = if (abi is NativeCallingConvention.Win64Abi) {
+                listOf(
+                    X86_64Register.RBX,
+                    X86_64Register.RSI,
+                    X86_64Register.RDI,
+                    X86_64Register.R12,
+                    X86_64Register.R13,
+                    X86_64Register.R14,
+                    X86_64Register.R15
+                )
+            } else {
+                listOf(
+                    X86_64Register.RBX,
+                    X86_64Register.R12,
+                    X86_64Register.R13,
+                    X86_64Register.R14,
+                    X86_64Register.R15
+                )
+            }
+            canonicalOrder.filter { it in used }
+        }
+
+        private val win64FixedCallAreaBytes: Int = if (abi is NativeCallingConvention.Win64Abi &&
+            (hasAnyTrampolineOrCall || hasAnyObjRefReg || hasFinallyRegions || maxDirectCalleeFrameBytes > 0 ||
+                fn.blocks.any { b ->
+                    b.instructions.any {
+                        it.opcode == DynamoOpcode.REM_F64 ||
+                            it.opcode == DynamoOpcode.BOX ||
+                            it.opcode == DynamoOpcode.UNBOX ||
+                            it.opcode == DynamoOpcode.DIV_I64 ||
+                            it.opcode == DynamoOpcode.REM_I64
+                    }
+                })
+        ) 48 else 0
+
+        private val win64XmmSaveBaseOffset = win64FixedCallAreaBytes
+        private val win64XmmSaveBytes = if (abi is NativeCallingConvention.Win64Abi) {
+            alignUp16(win64CalleeSavedXmmsToSave.size * 8)
+        } else 0
+        private val calleeArgsOffset = win64FixedCallAreaBytes + win64XmmSaveBytes
+        private val calleeFrameOffset = calleeArgsOffset + maxDirectCalleeArgsBytes
+        private val stackAlignmentPad = if (pushedCalleeGprs.size % 2 == 1) 8 else 0
+        private val stackReserveBytes = calleeFrameOffset + maxDirectCalleeFrameBytes + stackAlignmentPad
 
         fun emit(): ByteArray {
             emitPrologue()
@@ -586,16 +613,21 @@ class NativeIrCompiler(
                 asm.push(reg)
             }
             // Probe stack pages on Windows if frame reserve >= 4096 bytes.
-            if (abi is NativeCallingConvention.Win64Abi && stackReserveBytes >= 4096) {
-                var remaining = stackReserveBytes
-                while (remaining > 4096) {
-                    asm.subRegImm32(X86_64Register.RSP, 4096)
-                    asm.movStoreDisp(X86_64Register.RSP, 0, X86_64Register.R11)
-                    remaining -= 4096
+            if (stackReserveBytes > 0) {
+                if (abi is NativeCallingConvention.Win64Abi && stackReserveBytes >= 4096) {
+                    var remaining = stackReserveBytes
+                    while (remaining >= 4096) {
+                        asm.subRegImm32(X86_64Register.RSP, 4096)
+                        asm.movStoreDisp(X86_64Register.RSP, 0, X86_64Register.R11)
+                        remaining -= 4096
+                    }
+                    if (remaining > 0) {
+                        asm.subRegImm32(X86_64Register.RSP, remaining)
+                        asm.movStoreDisp(X86_64Register.RSP, 0, X86_64Register.R11)
+                    }
+                } else {
+                    asm.subRegImm32(X86_64Register.RSP, stackReserveBytes)
                 }
-                asm.subRegImm32(X86_64Register.RSP, remaining)
-            } else {
-                asm.subRegImm32(X86_64Register.RSP, stackReserveBytes)
             }
             for ((idx, xmm) in win64CalleeSavedXmmsToSave.withIndex()) {
                 asm.movsdStoreDisp(X86_64Register.RSP, win64XmmSaveBaseOffset + idx * 8, xmm)
@@ -608,7 +640,9 @@ class NativeIrCompiler(
             for ((idx, xmm) in win64CalleeSavedXmmsToSave.withIndex()) {
                 asm.movsdLoadDisp(xmm, X86_64Register.RSP, win64XmmSaveBaseOffset + idx * 8)
             }
-            asm.addRegImm32(X86_64Register.RSP, stackReserveBytes)
+            if (stackReserveBytes > 0) {
+                asm.addRegImm32(X86_64Register.RSP, stackReserveBytes)
+            }
             for (reg in pushedCalleeGprs.asReversed()) {
                 asm.pop(reg)
             }
@@ -658,15 +692,9 @@ class NativeIrCompiler(
         private fun normalizeIntInGpr(type: DynamoType, reg: X86_64Register) {
             when (type) {
                 DynamoType.Bool -> {
-                    val zeroLabel = asm.createLabel("bool_norm_zero")
-                    val doneLabel = asm.createLabel("bool_norm_done")
                     asm.testRegReg(reg, reg)
-                    asm.jcc(X86_64Condition.Z, zeroLabel)
-                    asm.movImm32(reg, 1)
-                    asm.jmp(doneLabel)
-                    asm.bind(zeroLabel)
-                    asm.xorRegReg(reg, reg)
-                    asm.bind(doneLabel)
+                    asm.setcc(X86_64Condition.NZ, reg)
+                    asm.movzxByteToReg(reg, reg)
                 }
                 DynamoType.I8 -> asm.movsxByteToReg(reg, reg)
                 DynamoType.U8 -> asm.andRegImm32(reg, 0xFF)
@@ -2003,7 +2031,7 @@ class NativeIrCompiler(
         }
 
         private fun emitGuardType(blockId: Int, pos: Int, instr: DynamoInstruction) {
-            val targetType = instr.typeArg ?: throw IllegalStateException("GUARD_TYPE requires typeArg")
+            val targetType = instr.typeArg ?: throw DynamoException(null, "GUARD_TYPE requires typeArg")
             val srcType = fn.registerTypes[instr.srcA]
             val passTarget = instr.targetBlock
             val failTarget = instr.falseBlock
@@ -2085,11 +2113,31 @@ class NativeIrCompiler(
 
             // Record PC & block for lazy stack trace / try unwinding.
             val pcOffset = asm.buffer.size
-            recordPcEntry(pcOffset, blockId, instr.line)
-            asm.movStoreImm32Disp(frameReg, NativeFrameLayout.SLOT_CUR_PC * 8, pcOffset)
-            if (fn.tryRegions.isNotEmpty()) {
-                asm.movStoreImm32Disp(frameReg, NativeFrameLayout.SLOT_CUR_BLOCK * 8, blockId)
+            if (!callee.isLeafNoThrowNoAlloc) {
+                recordPcEntry(pcOffset, blockId, instr.line)
+                asm.movStoreImm32Disp(frameReg, NativeFrameLayout.SLOT_CUR_PC * 8, pcOffset)
+                if (fn.tryRegions.isNotEmpty()) {
+                    asm.movStoreImm32Disp(frameReg, NativeFrameLayout.SLOT_CUR_BLOCK * 8, blockId)
+                }
             }
+
+            // Guard against unbounded native recursion via SLOT_CALL_DEPTH.
+            val depthOkLabel = asm.createLabel("direct_depth_ok")
+            asm.movLoadDisp(X86_64Register.RAX, frameReg, NativeFrameLayout.SLOT_CALL_DEPTH * 8)
+            asm.addRegImm32(X86_64Register.RAX, 1)
+            asm.cmpRegImm32(X86_64Register.RAX, NativeFrameLayout.MAX_NATIVE_CALL_DEPTH)
+            asm.jcc(X86_64Condition.LE, depthOkLabel)
+            if (callee.isLeafNoThrowNoAlloc) {
+                emitRecordPcAndBlock(blockId, instr.line)
+            }
+            asm.movRegReg(abi.argGprs[0], frameReg)
+            asm.movLoadDisp(X86_64Register.R11, frameReg, NativeFrameLayout.SLOT_CALL_TABLE * 8)
+            asm.movLoadDisp(X86_64Register.R11, X86_64Register.R11, NativeFrameLayout.FN_THROW_STACK_OVERFLOW * 8)
+            asm.callReg(X86_64Register.R11)
+            emitExceptionCheck(blockId)
+            asm.jmp(epilogueLabel)
+            asm.bind(depthOkLabel)
+            asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_CALL_DEPTH * 8, X86_64Register.RAX)
 
             // Marshal unboxed/handle arguments directly onto stack [RSP + calleeArgsOffset + i*8].
             var clobberedCallerSavedInMarshal = false
@@ -2198,40 +2246,51 @@ class NativeIrCompiler(
             asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_DIRECT_CALL_TABLE * 8, X86_64Register.RAX)
             asm.movLoadDisp(X86_64Register.RCX, frameReg, NativeFrameLayout.SLOT_STATS_PTR * 8)
             asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_STATS_PTR * 8, X86_64Register.RCX)
-            asm.movLoadDisp(X86_64Register.RDX, frameReg, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8)
-            asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8, X86_64Register.RDX)
-
             asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_EXC_FLAG * 8, 0)
-            asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_CATCH_BLOCK * 8, -1)
-            asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_BLOCK * 8, 0)
-            asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_RECEIVER_HANDLE * 8, 0)
-            asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_RETURN_KIND * 8, 0)
-            asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_PC * 8, 0)
 
-            // Propagate handle watermark from [handleCountPtr] (or 1).
-            val zeroWatermarkLbl = asm.createLabel("zero_wm")
-            val setWatermarkDoneLbl = asm.createLabel("done_wm")
-            asm.testRegReg(X86_64Register.RDX, X86_64Register.RDX)
-            asm.jcc(X86_64Condition.Z, zeroWatermarkLbl)
-            asm.movLoadDisp(X86_64Register.RDX, X86_64Register.RDX, 0)
-            asm.jmp(setWatermarkDoneLbl)
-            asm.bind(zeroWatermarkLbl)
-            asm.movImm32(X86_64Register.RDX, 1)
-            asm.bind(setWatermarkDoneLbl)
-            asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8, X86_64Register.RDX)
-            asm.addRegImm32(X86_64Register.RDX, 16)
-            asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_LIMIT * 8, X86_64Register.RDX)
+            if (!callee.isLeafNoThrowNoAlloc) {
+                asm.movLoadDisp(X86_64Register.RDX, frameReg, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8)
+                asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8, X86_64Register.RDX)
+                asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_CATCH_BLOCK * 8, -1)
+                asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_BLOCK * 8, 0)
+                asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_RECEIVER_HANDLE * 8, 0)
+                asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_RETURN_KIND * 8, 0)
+                asm.movStoreImm32Disp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_PC * 8, 0)
 
-            // Zero frame register slots in callee frame if callee uses OBJ_REF slots.
-            if (callee.function.registerTypes.any { DynamoRegisterClass.fromType(it) == DynamoRegisterClass.OBJ_REF }) {
-                for (slot in 0 until callee.frameRegSlotCount) {
-                    asm.movStoreImm32Disp(
-                        X86_64Register.RSP,
-                        calleeFrameOffset + NativeFrameLayout.registerSlotOffsetBytes(slot),
-                        0
-                    )
+                // Propagate handle watermark from [handleCountPtr] (or 1).
+                val zeroWatermarkLbl = asm.createLabel("zero_wm")
+                val setWatermarkDoneLbl = asm.createLabel("done_wm")
+                asm.testRegReg(X86_64Register.RDX, X86_64Register.RDX)
+                asm.jcc(X86_64Condition.Z, zeroWatermarkLbl)
+                asm.movLoadDisp(X86_64Register.RDX, X86_64Register.RDX, 0)
+                asm.jmp(setWatermarkDoneLbl)
+                asm.bind(zeroWatermarkLbl)
+                asm.movImm32(X86_64Register.RDX, 1)
+                asm.bind(setWatermarkDoneLbl)
+                asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8, X86_64Register.RDX)
+                asm.addRegImm32(X86_64Register.RDX, 16)
+                asm.movStoreDisp(X86_64Register.RSP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_LIMIT * 8, X86_64Register.RDX)
+
+                // Zero frame register slots in callee frame if callee uses OBJ_REF slots.
+                if (callee.function.registerTypes.any { DynamoRegisterClass.fromType(it) == DynamoRegisterClass.OBJ_REF }) {
+                    for (slot in 0 until callee.frameRegSlotCount) {
+                        asm.movStoreImm32Disp(
+                            X86_64Register.RSP,
+                            calleeFrameOffset + NativeFrameLayout.registerSlotOffsetBytes(slot),
+                            0
+                        )
+                    }
                 }
             }
+
+            // Load fnPtr into R11 and verify still non-zero, then load metaPtr and call directly.
+            asm.movLoadDisp(
+                X86_64Register.R11,
+                X86_64Register.RAX,
+                callee.slot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_BYTES
+            )
+            asm.testRegReg(X86_64Register.R11, X86_64Register.R11)
+            asm.jcc(X86_64Condition.Z, fallbackLabel)
 
             // Store callee metaPtr from directCallTable[slot * 16 + 8] into calleeFrame[SLOT_FN_META].
             asm.movLoadDisp(
@@ -2248,83 +2307,79 @@ class NativeIrCompiler(
             asm.incMemDisp(X86_64Register.RCX, 0)
             asm.bind(skipStatsInc)
 
-            // Load fnPtr into R11, set arg0 = calleeFramePtr, arg1 = calleeArgsPtr, and call directly!
-            asm.movLoadDisp(
-                X86_64Register.R11,
-                X86_64Register.RAX,
-                callee.slot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_BYTES
-            )
             asm.leaDisp(abi.argGprs[0], X86_64Register.RSP, calleeFrameOffset)
             asm.leaDisp(abi.argGprs[1], X86_64Register.RSP, calleeArgsOffset)
             asm.callReg(X86_64Register.R11)
 
             // Preserve raw return value in R10 and check callee exception flag.
             asm.movRegReg(X86_64Register.R10, X86_64Register.RAX)
-            val noCalleeExc = asm.createLabel("no_callee_exc")
-            asm.movLoadDisp(
-                X86_64Register.R11,
-                X86_64Register.RSP,
-                calleeFrameOffset + NativeFrameLayout.SLOT_EXC_FLAG * 8
-            )
-            asm.testRegReg(X86_64Register.R11, X86_64Register.R11)
-            asm.jcc(X86_64Condition.Z, noCalleeExc)
-
-            // Unwind frame: record stack trace entry & dispatch catch/finally in caller if present.
-            emitSetAbiCallArgs(
-                listOf(
-                    ArgValue.FramePtr,
-                    ArgValue.Imm(blockId.toLong()),
-                    ArgValue.Imm(pcOffset.toLong())
-                )
-            )
-            asm.movLoadDisp(X86_64Register.R11, frameReg, NativeFrameLayout.SLOT_CALL_TABLE * 8)
-            asm.movLoadDisp(X86_64Register.R11, X86_64Register.R11, NativeFrameLayout.FN_UNWIND_FRAME * 8)
-            asm.callReg(X86_64Register.R11)
-            emitExceptionCheck(blockId)
-            asm.jmp(epilogueLabel)
-
-            asm.bind(noCalleeExc)
-
-            // Clean up any temporary object handles allocated inside callee if return is non-object.
             val calleeRetType = callee.function.returnType
             val calleeRetCls = DynamoRegisterClass.fromType(calleeRetType)
-            if (calleeRetCls != DynamoRegisterClass.OBJ_REF) {
-                val skipHandleClean = asm.createLabel("skip_callee_clean")
-                asm.movLoadDisp(X86_64Register.R11, frameReg, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8)
-                asm.testRegReg(X86_64Register.R11, X86_64Register.R11)
-                asm.jcc(X86_64Condition.Z, skipHandleClean)
-                asm.movLoadDisp(X86_64Register.R11, X86_64Register.R11, 0)
+            if (!callee.isLeafNoThrowNoAlloc) {
+                val noCalleeExc = asm.createLabel("no_callee_exc")
                 asm.movLoadDisp(
-                    X86_64Register.RAX,
+                    X86_64Register.R11,
                     X86_64Register.RSP,
-                    calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8
+                    calleeFrameOffset + NativeFrameLayout.SLOT_EXC_FLAG * 8
                 )
-                asm.cmpRegReg(X86_64Register.R11, X86_64Register.RAX)
-                asm.jcc(X86_64Condition.LE, skipHandleClean)
-                asm.movStoreDisp(frameReg, NativeFrameLayout.SLOT_RESERVED * 8, X86_64Register.R10)
-                asm.movRegReg(abi.argGprs[0], frameReg)
-                if (abi.argGprs[1] != X86_64Register.RAX) asm.movRegReg(abi.argGprs[1], X86_64Register.RAX)
-                asm.movLoadDisp(X86_64Register.R11, frameReg, NativeFrameLayout.SLOT_CALL_TABLE * 8)
-                asm.movLoadDisp(X86_64Register.R11, X86_64Register.R11, NativeFrameLayout.FN_CLEANUP_DIRECT_RETURN * 8)
-                asm.callReg(X86_64Register.R11)
-                asm.movLoadDisp(X86_64Register.R10, frameReg, NativeFrameLayout.SLOT_RESERVED * 8)
-                asm.bind(skipHandleClean)
-            }
+                asm.testRegReg(X86_64Register.R11, X86_64Register.R11)
+                asm.jcc(X86_64Condition.Z, noCalleeExc)
 
-            // Reload caller-saved live regs (skipping instr.dst).
-            reloadLiveRegs(liveRegs, skipReg = instr.dst, callerSavedOnly = true)
+                // Unwind frame: record stack trace entry & dispatch catch/finally in caller if present.
+                emitSetAbiCallArgs(
+                    listOf(
+                        ArgValue.FramePtr,
+                        ArgValue.Imm(blockId.toLong()),
+                        ArgValue.Imm(pcOffset.toLong())
+                    )
+                )
+                asm.movLoadDisp(X86_64Register.R11, frameReg, NativeFrameLayout.SLOT_CALL_TABLE * 8)
+                asm.movLoadDisp(X86_64Register.R11, X86_64Register.R11, NativeFrameLayout.FN_UNWIND_FRAME * 8)
+                asm.callReg(X86_64Register.R11)
+                emitExceptionCheck(blockId)
+                asm.jmp(epilogueLabel)
+
+                asm.bind(noCalleeExc)
+
+                // Clean up any temporary object handles allocated inside callee if return is non-object.
+                if (calleeRetCls != DynamoRegisterClass.OBJ_REF) {
+                    val skipHandleClean = asm.createLabel("skip_callee_clean")
+                    asm.movLoadDisp(X86_64Register.R11, frameReg, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8)
+                    asm.testRegReg(X86_64Register.R11, X86_64Register.R11)
+                    asm.jcc(X86_64Condition.Z, skipHandleClean)
+                    asm.movLoadDisp(X86_64Register.R11, X86_64Register.R11, 0)
+                    asm.movLoadDisp(
+                        X86_64Register.RAX,
+                        X86_64Register.RSP,
+                        calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8
+                    )
+                    asm.cmpRegReg(X86_64Register.R11, X86_64Register.RAX)
+                    asm.jcc(X86_64Condition.LE, skipHandleClean)
+                    asm.movStoreDisp(frameReg, NativeFrameLayout.SLOT_RESERVED * 8, X86_64Register.R10)
+                    asm.movRegReg(abi.argGprs[0], frameReg)
+                    if (abi.argGprs[1] != X86_64Register.RAX) asm.movRegReg(abi.argGprs[1], X86_64Register.RAX)
+                    asm.movLoadDisp(X86_64Register.R11, frameReg, NativeFrameLayout.SLOT_CALL_TABLE * 8)
+                    asm.movLoadDisp(X86_64Register.R11, X86_64Register.R11, NativeFrameLayout.FN_CLEANUP_DIRECT_RETURN * 8)
+                    asm.callReg(X86_64Register.R11)
+                    asm.movLoadDisp(X86_64Register.R10, frameReg, NativeFrameLayout.SLOT_RESERVED * 8)
+                    asm.bind(skipHandleClean)
+                }
+            }
 
             if (instr.dst >= 0) {
                 val dstType = fn.registerTypes[instr.dst]
                 val dstCls = DynamoRegisterClass.fromType(dstType)
                 when {
-                    calleeRetCls == dstCls -> when (dstCls) {
-                        DynamoRegisterClass.INT_GPR -> storeInt(instr.dst, X86_64Register.R10)
-                        DynamoRegisterClass.FP_REG -> {
-                            asm.movqGprToXmm(X86_64XmmRegister.XMM0, X86_64Register.R10)
-                            storeFp(instr.dst, X86_64XmmRegister.XMM0)
+                    calleeRetCls == dstCls -> {
+                        reloadLiveRegs(liveRegs, skipReg = instr.dst, callerSavedOnly = true)
+                        when (dstCls) {
+                            DynamoRegisterClass.INT_GPR -> storeInt(instr.dst, X86_64Register.R10)
+                            DynamoRegisterClass.FP_REG -> {
+                                asm.movqGprToXmm(X86_64XmmRegister.XMM0, X86_64Register.R10)
+                                storeFp(instr.dst, X86_64XmmRegister.XMM0)
+                            }
+                            DynamoRegisterClass.OBJ_REF -> storeFrameRaw(instr.dst, X86_64Register.R10)
                         }
-                        DynamoRegisterClass.OBJ_REF -> storeFrameRaw(instr.dst, X86_64Register.R10)
                     }
                     dstCls == DynamoRegisterClass.OBJ_REF -> {
                         val boxKind = if (calleeRetType == DynamoType.Void) {
@@ -2332,13 +2387,24 @@ class NativeIrCompiler(
                         } else {
                             encodeBoxKind(calleeRetType)
                         }
-                        boxValueRegisterResult(blockId, pos, boxKind, X86_64Register.R10, instr.dst, instr.line, noThrow = true)
+                        boxValueRegisterResult(
+                            blockId,
+                            pos,
+                            boxKind,
+                            X86_64Register.R10,
+                            instr.dst,
+                            instr.line,
+                            noThrow = true,
+                            skipFlush = true
+                        )
                     }
                     calleeRetCls == DynamoRegisterClass.INT_GPR && dstCls == DynamoRegisterClass.FP_REG -> {
+                        reloadLiveRegs(liveRegs, skipReg = instr.dst, callerSavedOnly = true)
                         asm.cvtsi2sd(X86_64XmmRegister.XMM0, X86_64Register.R10)
                         storeFp(instr.dst, X86_64XmmRegister.XMM0)
                     }
                     calleeRetCls == DynamoRegisterClass.FP_REG && dstCls == DynamoRegisterClass.INT_GPR -> {
+                        reloadLiveRegs(liveRegs, skipReg = instr.dst, callerSavedOnly = true)
                         asm.movqGprToXmm(X86_64XmmRegister.XMM0, X86_64Register.R10)
                         asm.cvttsd2si(X86_64Register.RAX, X86_64XmmRegister.XMM0)
                         storeInt(instr.dst, X86_64Register.RAX)
@@ -2353,6 +2419,7 @@ class NativeIrCompiler(
                         asm.callReg(X86_64Register.R11)
                         asm.movRegReg(X86_64Register.R10, X86_64Register.RAX)
                         emitExceptionCheck(blockId)
+                        reloadLiveRegs(liveRegs, skipReg = instr.dst, callerSavedOnly = true)
                         if (dstCls == DynamoRegisterClass.INT_GPR) {
                             storeInt(instr.dst, X86_64Register.R10)
                         } else {
@@ -2361,6 +2428,8 @@ class NativeIrCompiler(
                         }
                     }
                 }
+            } else {
+                reloadLiveRegs(liveRegs, skipReg = -1, callerSavedOnly = true)
             }
             asm.jmp(afterCallLabel)
 
@@ -2743,14 +2812,17 @@ class NativeIrCompiler(
             valGpr: X86_64Register,
             dstReg: Int,
             line: Int,
-            noThrow: Boolean = false
+            noThrow: Boolean = false,
+            skipFlush: Boolean = false
         ) {
             val liveRegs = liveAllocatedRegsAt(pos)
-            val mayCatchHere = !noThrow && regionsByBlock[blockId].isNotEmpty()
-            if (mayCatchHere) {
-                flushRegList(liveRegs)
-            } else {
-                flushRegList(liveRegs.filter { isCallerSavedReg(it) })
+            if (!skipFlush) {
+                val mayCatchHere = !noThrow && regionsByBlock[blockId].isNotEmpty()
+                if (mayCatchHere) {
+                    flushRegList(liveRegs)
+                } else {
+                    flushRegList(liveRegs.filter { isCallerSavedReg(it) })
+                }
             }
             if (!noThrow) {
                 emitRecordPcAndBlock(blockId, line)
@@ -2854,6 +2926,29 @@ class NativeIrCompiler(
         private val finallyPadLabels = HashMap<Int, NativeLabel>()
         private val epilogueLabel = asm.createLabel("epilogue")
 
+        private val calleeSavedGprPairsToSave: List<Pair<AArch64Register, AArch64Register>> = run {
+            val used = HashSet<AArch64Register>()
+            for ((vReg, physIdx) in allocation.virtualToPhysical) {
+                if (isIntClass(vReg)) {
+                    used.add(intPool[physIdx])
+                }
+            }
+            val pairs = ArrayList<Pair<AArch64Register, AArch64Register>>(5)
+            pairs.add(AArch64Register.X19 to AArch64Register.X20)
+            val optionalPairs = listOf(
+                AArch64Register.X21 to AArch64Register.X22,
+                AArch64Register.X23 to AArch64Register.X24,
+                AArch64Register.X25 to AArch64Register.X26,
+                AArch64Register.X27 to AArch64Register.X28
+            )
+            for (pair in optionalPairs) {
+                if (pair.first in used || pair.second in used) {
+                    pairs.add(pair)
+                }
+            }
+            pairs
+        }
+
         private val calleeSavedFpsUsed: List<AArch64FpRegister> = run {
             val used = HashSet<AArch64FpRegister>()
             for ((vReg, physIdx) in allocation.virtualToPhysical) {
@@ -2934,11 +3029,9 @@ class NativeIrCompiler(
         private fun emitPrologue() {
             asm.stpPreIndex(AArch64Register.X29, AArch64Register.X30, AArch64Register.SP, -16)
             asm.movSp(AArch64Register.X29, AArch64Register.SP)
-            asm.stpPreIndex(AArch64Register.X19, AArch64Register.X20, AArch64Register.SP, -16)
-            asm.stpPreIndex(AArch64Register.X21, AArch64Register.X22, AArch64Register.SP, -16)
-            asm.stpPreIndex(AArch64Register.X23, AArch64Register.X24, AArch64Register.SP, -16)
-            asm.stpPreIndex(AArch64Register.X25, AArch64Register.X26, AArch64Register.SP, -16)
-            asm.stpPreIndex(AArch64Register.X27, AArch64Register.X28, AArch64Register.SP, -16)
+            for ((r1, r2) in calleeSavedGprPairsToSave) {
+                asm.stpPreIndex(r1, r2, AArch64Register.SP, -16)
+            }
             if (spReserveBytes > 0) {
                 adjustSpSub(spReserveBytes)
                 for ((idx, fp) in calleeSavedFpsUsed.withIndex()) {
@@ -2956,11 +3049,9 @@ class NativeIrCompiler(
                 }
                 adjustSpAdd(spReserveBytes)
             }
-            asm.ldpPostIndex(AArch64Register.X27, AArch64Register.X28, AArch64Register.SP, 16)
-            asm.ldpPostIndex(AArch64Register.X25, AArch64Register.X26, AArch64Register.SP, 16)
-            asm.ldpPostIndex(AArch64Register.X23, AArch64Register.X24, AArch64Register.SP, 16)
-            asm.ldpPostIndex(AArch64Register.X21, AArch64Register.X22, AArch64Register.SP, 16)
-            asm.ldpPostIndex(AArch64Register.X19, AArch64Register.X20, AArch64Register.SP, 16)
+            for ((r1, r2) in calleeSavedGprPairsToSave.asReversed()) {
+                asm.ldpPostIndex(r1, r2, AArch64Register.SP, 16)
+            }
             asm.ldpPostIndex(AArch64Register.X29, AArch64Register.X30, AArch64Register.SP, 16)
             asm.ret()
         }
@@ -3038,6 +3129,17 @@ class NativeIrCompiler(
                     asm.addReg(AArch64Register.X17, base, AArch64Register.X17)
                 }
                 asm.strFp(src, AArch64Register.X17, 0)
+            }
+        }
+
+        private fun leaGprOffset(dst: AArch64Register, base: AArch64Register, offsetBytes: Int) {
+            when {
+                offsetBytes == 0 -> if (dst != base) asm.movReg(dst, base)
+                offsetBytes in 0..4095 -> asm.addImm(dst, base, offsetBytes)
+                else -> {
+                    asm.movImm64(AArch64Register.X15, offsetBytes.toLong())
+                    asm.addReg(dst, base, AArch64Register.X15)
+                }
             }
         }
 
@@ -4368,7 +4470,7 @@ class NativeIrCompiler(
         }
 
         private fun emitGuardType(blockId: Int, pos: Int, instr: DynamoInstruction) {
-            val targetType = instr.typeArg ?: throw IllegalStateException("GUARD_TYPE requires typeArg")
+            val targetType = instr.typeArg ?: throw DynamoException(null, "GUARD_TYPE requires typeArg")
             val srcType = fn.registerTypes[instr.srcA]
             val passTarget = instr.targetBlock
             val failTarget = instr.falseBlock
@@ -4427,11 +4529,12 @@ class NativeIrCompiler(
 
             loadFrameHeaderSlot(AArch64Register.X16, NativeFrameLayout.SLOT_DIRECT_CALL_TABLE)
             asm.cbz(AArch64Register.X16, fallbackLabel)
-            loadGprOffset(
-                AArch64Register.X16,
+            leaGprOffset(
+                AArch64Register.X17,
                 AArch64Register.X16,
                 callee.slot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_BYTES
             )
+            asm.ldar(AArch64Register.X16, AArch64Register.X17)
             asm.cbz(AArch64Register.X16, fallbackLabel)
 
             val liveRegs = liveAllocatedRegsAt(pos)
@@ -4440,13 +4543,34 @@ class NativeIrCompiler(
             }
 
             val pcOffset = asm.buffer.size
-            recordPcEntry(pcOffset, blockId, instr.line)
-            asm.movImm64(AArch64Register.X9, pcOffset.toLong())
-            storeFrameHeaderSlot(NativeFrameLayout.SLOT_CUR_PC, AArch64Register.X9)
-            if (fn.tryRegions.isNotEmpty()) {
-                asm.movImm64(AArch64Register.X9, blockId.toLong())
-                storeFrameHeaderSlot(NativeFrameLayout.SLOT_CUR_BLOCK, AArch64Register.X9)
+            if (!callee.isLeafNoThrowNoAlloc) {
+                recordPcEntry(pcOffset, blockId, instr.line)
+                asm.movImm64(AArch64Register.X9, pcOffset.toLong())
+                storeFrameHeaderSlot(NativeFrameLayout.SLOT_CUR_PC, AArch64Register.X9)
+                if (fn.tryRegions.isNotEmpty()) {
+                    asm.movImm64(AArch64Register.X9, blockId.toLong())
+                    storeFrameHeaderSlot(NativeFrameLayout.SLOT_CUR_BLOCK, AArch64Register.X9)
+                }
             }
+
+            // Guard against unbounded native recursion via SLOT_CALL_DEPTH.
+            val depthOkLabel = asm.createLabel("direct_depth_ok")
+            loadFrameHeaderSlot(AArch64Register.X9, NativeFrameLayout.SLOT_CALL_DEPTH)
+            asm.addImm(AArch64Register.X9, AArch64Register.X9, 1)
+            asm.movImm64(AArch64Register.X10, NativeFrameLayout.MAX_NATIVE_CALL_DEPTH.toLong())
+            asm.cmpReg(AArch64Register.X9, AArch64Register.X10)
+            asm.bCond(AArch64Condition.LE, depthOkLabel)
+            if (callee.isLeafNoThrowNoAlloc) {
+                emitRecordPcAndBlock(blockId, instr.line)
+            }
+            asm.movReg(abi.argGprs[0], frameReg)
+            loadFrameHeaderSlot(AArch64Register.X16, NativeFrameLayout.SLOT_CALL_TABLE)
+            asm.ldrImm(AArch64Register.X16, AArch64Register.X16, NativeFrameLayout.FN_THROW_STACK_OVERFLOW * 8)
+            asm.blr(AArch64Register.X16)
+            emitExceptionCheck(blockId)
+            asm.b(epilogueLabel)
+            asm.bind(depthOkLabel)
+            storeGprOffset(AArch64Register.X9, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_CALL_DEPTH * 8)
 
             // Marshal arguments into [SP + calleeArgsOffset + i*8].
             for (i in instr.argRegs.indices) {
@@ -4531,45 +4655,50 @@ class NativeIrCompiler(
             storeGprOffset(AArch64Register.X11, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_DIRECT_CALL_TABLE * 8)
             loadFrameHeaderSlot(AArch64Register.X12, NativeFrameLayout.SLOT_STATS_PTR)
             storeGprOffset(AArch64Register.X12, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_STATS_PTR * 8)
-            loadFrameHeaderSlot(AArch64Register.X13, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR)
-            storeGprOffset(AArch64Register.X13, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8)
-
             storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_EXC_FLAG * 8)
-            asm.movImm64(AArch64Register.X9, -1L)
-            storeGprOffset(AArch64Register.X9, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_CATCH_BLOCK * 8)
-            storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_BLOCK * 8)
-            storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_RECEIVER_HANDLE * 8)
-            storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_RETURN_KIND * 8)
-            storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_PC * 8)
 
-            val zeroWmLbl = asm.createLabel("zero_wm")
-            val doneWmLbl = asm.createLabel("done_wm")
-            asm.cbz(AArch64Register.X13, zeroWmLbl)
-            asm.ldrImm(AArch64Register.X13, AArch64Register.X13, 0)
-            asm.b(doneWmLbl)
-            asm.bind(zeroWmLbl)
-            asm.movImm64(AArch64Register.X13, 1L)
-            asm.bind(doneWmLbl)
-            storeGprOffset(AArch64Register.X13, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8)
-            asm.addImm(AArch64Register.X13, AArch64Register.X13, 16)
-            storeGprOffset(AArch64Register.X13, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_LIMIT * 8)
+            if (!callee.isLeafNoThrowNoAlloc) {
+                loadFrameHeaderSlot(AArch64Register.X13, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR)
+                storeGprOffset(AArch64Register.X13, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_COUNT_PTR * 8)
+                asm.movImm64(AArch64Register.X9, -1L)
+                storeGprOffset(AArch64Register.X9, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_CATCH_BLOCK * 8)
+                storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_BLOCK * 8)
+                storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_RECEIVER_HANDLE * 8)
+                storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_RETURN_KIND * 8)
+                storeGprOffset(AArch64Register.XZR, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_CUR_PC * 8)
 
-            if (callee.function.registerTypes.any { DynamoRegisterClass.fromType(it) == DynamoRegisterClass.OBJ_REF }) {
-                for (slot in 0 until callee.frameRegSlotCount) {
-                    storeGprOffset(
-                        AArch64Register.XZR,
-                        AArch64Register.SP,
-                        calleeFrameOffset + NativeFrameLayout.registerSlotOffsetBytes(slot)
-                    )
+                val zeroWmLbl = asm.createLabel("zero_wm")
+                val doneWmLbl = asm.createLabel("done_wm")
+                asm.cbz(AArch64Register.X13, zeroWmLbl)
+                asm.ldrImm(AArch64Register.X13, AArch64Register.X13, 0)
+                asm.b(doneWmLbl)
+                asm.bind(zeroWmLbl)
+                asm.movImm64(AArch64Register.X13, 1L)
+                asm.bind(doneWmLbl)
+                storeGprOffset(AArch64Register.X13, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8)
+                asm.addImm(AArch64Register.X13, AArch64Register.X13, 16)
+                storeGprOffset(AArch64Register.X13, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_LIMIT * 8)
+
+                if (callee.function.registerTypes.any { DynamoRegisterClass.fromType(it) == DynamoRegisterClass.OBJ_REF }) {
+                    for (slot in 0 until callee.frameRegSlotCount) {
+                        storeGprOffset(
+                            AArch64Register.XZR,
+                            AArch64Register.SP,
+                            calleeFrameOffset + NativeFrameLayout.registerSlotOffsetBytes(slot)
+                        )
+                    }
                 }
             }
 
-            // Store callee metaPtr and increment stats counter.
-            loadGprOffset(
-                AArch64Register.X9,
+            // Load-acquire fnPtr (LDAR) before reading metaPtr so lazy promotion publication is ordered!
+            leaGprOffset(
+                AArch64Register.X17,
                 AArch64Register.X11,
-                callee.slot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_BYTES + 8
+                callee.slot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_BYTES
             )
+            asm.ldar(AArch64Register.X16, AArch64Register.X17)
+            asm.cbz(AArch64Register.X16, fallbackLabel)
+            asm.ldrImm(AArch64Register.X9, AArch64Register.X17, 8)
             storeGprOffset(AArch64Register.X9, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_FN_META * 8)
 
             val skipStatsInc = asm.createLabel("skip_stats_inc")
@@ -4579,49 +4708,46 @@ class NativeIrCompiler(
             asm.strImm(AArch64Register.X9, AArch64Register.X12, 0)
             asm.bind(skipStatsInc)
 
-            loadGprOffset(
-                AArch64Register.X16,
-                AArch64Register.X11,
-                callee.slot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_BYTES
-            )
             leaSpOffset(abi.argGprs[0], calleeFrameOffset)
             leaSpOffset(abi.argGprs[1], calleeArgsOffset)
             asm.blr(AArch64Register.X16)
 
             asm.movReg(AArch64Register.X10, AArch64Register.X0)
-            val noCalleeExc = asm.createLabel("no_callee_exc")
-            loadGprOffset(AArch64Register.X9, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_EXC_FLAG * 8)
-            asm.cbz(AArch64Register.X9, noCalleeExc)
-
-            asm.movReg(abi.argGprs[0], frameReg)
-            asm.movImm64(abi.argGprs[1], blockId.toLong())
-            asm.movImm64(abi.argGprs[2], pcOffset.toLong())
-            loadFrameHeaderSlot(AArch64Register.X16, NativeFrameLayout.SLOT_CALL_TABLE)
-            asm.ldrImm(AArch64Register.X16, AArch64Register.X16, NativeFrameLayout.FN_UNWIND_FRAME * 8)
-            asm.blr(AArch64Register.X16)
-            emitExceptionCheck(blockId)
-            asm.b(epilogueLabel)
-
-            asm.bind(noCalleeExc)
-
             val calleeRetType = callee.function.returnType
             val calleeRetCls = DynamoRegisterClass.fromType(calleeRetType)
-            if (calleeRetCls != DynamoRegisterClass.OBJ_REF) {
-                val skipHandleClean = asm.createLabel("skip_callee_clean")
-                loadFrameHeaderSlot(AArch64Register.X11, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR)
-                asm.cbz(AArch64Register.X11, skipHandleClean)
-                asm.ldrImm(AArch64Register.X11, AArch64Register.X11, 0)
-                loadGprOffset(AArch64Register.X12, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8)
-                asm.cmpReg(AArch64Register.X11, AArch64Register.X12)
-                asm.bCond(AArch64Condition.LE, skipHandleClean)
-                storeFrameHeaderSlot(NativeFrameLayout.SLOT_RESERVED, AArch64Register.X10)
+            if (!callee.isLeafNoThrowNoAlloc) {
+                val noCalleeExc = asm.createLabel("no_callee_exc")
+                loadGprOffset(AArch64Register.X9, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_EXC_FLAG * 8)
+                asm.cbz(AArch64Register.X9, noCalleeExc)
+
                 asm.movReg(abi.argGprs[0], frameReg)
-                asm.movReg(abi.argGprs[1], AArch64Register.X12)
+                asm.movImm64(abi.argGprs[1], blockId.toLong())
+                asm.movImm64(abi.argGprs[2], pcOffset.toLong())
                 loadFrameHeaderSlot(AArch64Register.X16, NativeFrameLayout.SLOT_CALL_TABLE)
-                asm.ldrImm(AArch64Register.X16, AArch64Register.X16, NativeFrameLayout.FN_CLEANUP_DIRECT_RETURN * 8)
+                asm.ldrImm(AArch64Register.X16, AArch64Register.X16, NativeFrameLayout.FN_UNWIND_FRAME * 8)
                 asm.blr(AArch64Register.X16)
-                loadFrameHeaderSlot(AArch64Register.X10, NativeFrameLayout.SLOT_RESERVED)
-                asm.bind(skipHandleClean)
+                emitExceptionCheck(blockId)
+                asm.b(epilogueLabel)
+
+                asm.bind(noCalleeExc)
+
+                if (calleeRetCls != DynamoRegisterClass.OBJ_REF) {
+                    val skipHandleClean = asm.createLabel("skip_callee_clean")
+                    loadFrameHeaderSlot(AArch64Register.X11, NativeFrameLayout.SLOT_HANDLE_COUNT_PTR)
+                    asm.cbz(AArch64Register.X11, skipHandleClean)
+                    asm.ldrImm(AArch64Register.X11, AArch64Register.X11, 0)
+                    loadGprOffset(AArch64Register.X12, AArch64Register.SP, calleeFrameOffset + NativeFrameLayout.SLOT_HANDLE_WATERMARK * 8)
+                    asm.cmpReg(AArch64Register.X11, AArch64Register.X12)
+                    asm.bCond(AArch64Condition.LE, skipHandleClean)
+                    storeFrameHeaderSlot(NativeFrameLayout.SLOT_RESERVED, AArch64Register.X10)
+                    asm.movReg(abi.argGprs[0], frameReg)
+                    asm.movReg(abi.argGprs[1], AArch64Register.X12)
+                    loadFrameHeaderSlot(AArch64Register.X16, NativeFrameLayout.SLOT_CALL_TABLE)
+                    asm.ldrImm(AArch64Register.X16, AArch64Register.X16, NativeFrameLayout.FN_CLEANUP_DIRECT_RETURN * 8)
+                    asm.blr(AArch64Register.X16)
+                    loadFrameHeaderSlot(AArch64Register.X10, NativeFrameLayout.SLOT_RESERVED)
+                    asm.bind(skipHandleClean)
+                }
             }
 
             if (instr.dst >= 0) {

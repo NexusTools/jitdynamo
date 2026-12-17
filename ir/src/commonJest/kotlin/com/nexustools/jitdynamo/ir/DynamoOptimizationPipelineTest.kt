@@ -667,8 +667,7 @@ val dynamoOptimizationPipelineSuite = jestSuite("DynamoOptimizationPipelineTest"
         expect(o2.functions[0].blocks[0].instructions.any { it.opcode == DynamoOpcode.SHL_I64 }).toBe(true)
         expect(pipeO2.lastStats.roundsExecuted >= 1).toBe(true)
 
-        val optimizer = DynamoIrOptimizer()
-        val o3 = optimizer.optimizeModule(module, DynamoOptimizationLevel.O3)
+        val o3 = DynamoOptimizationPipeline(DynamoOptimizationLevel.O3).optimizeModule(module)
         verifier.verifyModule(o3)
     }
 
@@ -800,10 +799,9 @@ val dynamoOptimizationPipelineSuite = jestSuite("DynamoOptimizationPipelineTest"
             exports = listOf("run_loop")
         )
 
-        val optimized = DynamoIrOptimizer().optimizeModule(
-            module,
+        val optimized = DynamoOptimizationPipeline(
             customPasses = listOf(postIpsccpSecond, precompileSpecPass, postIpsccpFirst)
-        )
+        ).optimizeModule(module)
         verifier.verifyModule(optimized)
 
         val firstIdxA = phaseOrderLog.indexOf("test.ipsccp_a")

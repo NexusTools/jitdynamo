@@ -4,8 +4,8 @@ import com.nexustools.jitdynamo.interpreter.DynamoInterpreter
 import com.nexustools.jitdynamo.ir.DynamoClassDecl
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.native.NativeArchitecture
+import com.nexustools.jitdynamo.native.NativeCompiledFunction
 import com.nexustools.jitdynamo.native.NativeCompiledModule
-import com.nexustools.jitdynamo.native.NativeIrCompiler
 import com.nexustools.jitdynamo.native.NativeJitEngine
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
@@ -18,21 +18,51 @@ internal actual object DynamoBackendBridge {
     actual fun supportedTiers(): Set<DynamoExecutionTier> =
         setOf(DynamoExecutionTier.INTERPRETER, DynamoExecutionTier.NATIVE_JIT)
 
-    actual fun compileModule(
-        module: DynamoModule,
-        hooks: DynamoRuntimeHooks,
+    actual fun createBackendSession(
         tier: DynamoExecutionTier,
         tieringPolicy: DynamoTieringPolicy
-    ): DynamoCompiledModule = when (tier) {
-        DynamoExecutionTier.INTERPRETER -> {
-            DynamoInterpreter(hooks = hooks, tieringPolicy = tieringPolicy).compileModule(module)
-        }
+    ): Any? = when (tier) {
+        DynamoExecutionTier.INTERPRETER -> null
         DynamoExecutionTier.NATIVE_JIT -> {
             val policy = tieringPolicy.copy(
                 forceTier = DynamoExecutionTier.NATIVE_JIT,
                 allowInterpreterFallback = false
             )
-            NativeJitEngine(policy = policy).compileModule(module, hooks)
+            NativeJitEngine(policy = policy)
+        }
+        DynamoExecutionTier.JVM_BYTECODE,
+        DynamoExecutionTier.JVM_JAVAC -> {
+            throw UnsupportedOperationException("Execution tier $tier is not available on Desktop Native")
+        }
+    }
+
+    actual fun closeBackendSession(session: Any?) {
+        (session as? AutoCloseable)?.close()
+    }
+
+    actual fun createDispatchToken(): Any? = null
+
+    actual fun invalidateDispatchToken(token: Any?) = Unit
+
+    actual fun compileModule(
+        module: DynamoModule,
+        hooks: DynamoRuntimeHooks,
+        tier: DynamoExecutionTier,
+        tieringPolicy: DynamoTieringPolicy,
+        session: Any?
+    ): DynamoCompiledModule = when (tier) {
+        DynamoExecutionTier.INTERPRETER -> {
+            DynamoInterpreter(hooks = hooks, tieringPolicy = tieringPolicy).compileModule(module)
+        }
+        DynamoExecutionTier.NATIVE_JIT -> {
+            val engine = (session as? NativeJitEngine) ?: run {
+                val policy = tieringPolicy.copy(
+                    forceTier = DynamoExecutionTier.NATIVE_JIT,
+                    allowInterpreterFallback = false
+                )
+                NativeJitEngine(policy = policy)
+            }
+            engine.compileModule(module, hooks)
         }
         DynamoExecutionTier.JVM_BYTECODE,
         DynamoExecutionTier.JVM_JAVAC -> {
@@ -49,9 +79,8 @@ internal actual object DynamoBackendBridge {
         val isNative = compiledModule is NativeCompiledModule && compiledModule.tier == DynamoExecutionTier.NATIVE_JIT
         val sizes = LinkedHashMap<String, Int>()
         if (isNative) {
-            val compiler = NativeIrCompiler(abi)
             for ((name, fn) in compiledModule.functions) {
-                sizes[name] = runCatching { compiler.compile(fn.declaration).machineCode.size }.getOrElse { 0 }
+                sizes[name] = (fn as? NativeCompiledFunction)?.compiledCodeSizeBytes ?: 0
             }
         }
         return DynamoNativeCodeInfo(
@@ -75,7 +104,7 @@ internal actual object DynamoBackendBridge {
     ): Any? {
         handle.ctorArgsSnapshot = args.copyOf()
         if (classDecl != null && classDecl.constructors.isNotEmpty()) {
-            val ctor = classDecl.constructors.firstOrNull { it.function.params.size == args.size }
+            val ctor = DynamoClassController.selectBestConstructor(classDecl.constructors, args)
                 ?: classDecl.constructors.first()
             compiledModule.invokeFunction(ctor.function.id, args, handle)
         }

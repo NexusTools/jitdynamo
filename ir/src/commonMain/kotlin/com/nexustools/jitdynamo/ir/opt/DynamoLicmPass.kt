@@ -16,7 +16,13 @@ import com.nexustools.jitdynamo.ir.DynamoOpcode
 class DynamoLicmPass {
     private val livenessAnalyzer = DynamoLivenessAnalyzer()
 
-    fun runModule(module: DynamoModule): DynamoModule {
+    fun runModule(module: DynamoModule): DynamoModule =
+        runModuleTracked(module, null).first
+
+    internal fun runModuleTracked(
+        module: DynamoModule,
+        analysisCache: FunctionAnalysisCache? = null
+    ): Pair<DynamoModule, Int> {
         val allFns = module.allFunctions()
         val byId = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
         val byUniqueName = HashMap<String, DynamoFunctionDecl>()
@@ -30,25 +36,35 @@ class DynamoLicmPass {
         }
         fun resolveCallee(sym: String): DynamoFunctionDecl? = byId[sym] ?: byUniqueName[sym]
 
-        return module.rewriteAllFunctions { fn ->
-            run(fn, ::resolveCallee)
+        var hoistedTotal = 0
+        val updated = module.rewriteAllFunctions { fn ->
+            val (nextFn, hoisted) = runTracked(fn, ::resolveCallee, analysisCache)
+            hoistedTotal += hoisted
+            nextFn
         }
+        return updated to hoistedTotal
     }
 
     fun run(
         fn: DynamoFunctionDecl,
         resolveCallee: (String) -> DynamoFunctionDecl? = { null }
-    ): DynamoFunctionDecl {
-        if (fn.blocks.size < 2) return fn
+    ): DynamoFunctionDecl = runTracked(fn, resolveCallee, null).first
 
-        var current = fn
-        val dom = DynamoCfgDomTree(current)
-        val loops = dom.computeNaturalLoops(current)
-        if (loops.isEmpty()) return current
+    private fun runTracked(
+        fn: DynamoFunctionDecl,
+        resolveCallee: (String) -> DynamoFunctionDecl?,
+        analysisCache: FunctionAnalysisCache?
+    ): Pair<DynamoFunctionDecl, Int> {
+        if (fn.blocks.size < 2) return fn to 0
+
+        val current = fn
+        val loops = analysisCache?.naturalLoops(current) ?: DynamoCfgDomTree(current).computeNaturalLoops(current)
+        if (loops.isEmpty()) return current to 0
 
         val blocks = current.blocks.toMutableList()
-        var tryRegions = current.tryRegions.toMutableList()
+        val tryRegions = current.tryRegions.toMutableList()
         var changed = false
+        var hoistedCount = 0
 
         for (loop in loops) {
             val header = loop.header
@@ -56,7 +72,11 @@ class DynamoLicmPass {
             val body = loop.body
 
             // Find all outside predecessors of header.
-            val currentDom = DynamoCfgDomTree(current.copy(blocks = blocks, tryRegions = tryRegions))
+            val currentDom = if (!changed && analysisCache != null) {
+                analysisCache.domTree(current)
+            } else {
+                DynamoCfgDomTree(current.copy(blocks = blocks, tryRegions = tryRegions))
+            }
             val outsidePreds = currentDom.preds[header].filter { it !in body }
             if (outsidePreds.isEmpty()) continue
 
@@ -120,7 +140,9 @@ class DynamoLicmPass {
                 }
             }
 
-            val liveInHeader = livenessAnalyzer.computeBlockLiveIn(current.copy(blocks = blocks, tryRegions = tryRegions))[header]
+            val liveInHeaderBits = livenessAnalyzer.computeBlockLivenessBitsets(
+                current.copy(blocks = blocks, tryRegions = tryRegions)
+            ).first[header]
 
             // Find exit blocks inside the loop (blocks in body that jump to a block outside body).
             val exitDomBlocks = body.filter { b -> blocks[b].allSuccessorIds().any { it !in body } }
@@ -141,10 +163,16 @@ class DynamoLicmPass {
                         if (ins.dst < 0) continue
                         if (ins.dst in invariantRegs) continue // already scheduled for hoisting
                         if ((loopDefCounts[ins.dst] ?: 0) != 1) continue
-                        if (ins.dst in liveInHeader) continue
+                        val dstWord = ins.dst ushr 6
+                        if (dstWord in liveInHeaderBits.indices &&
+                            (liveInHeaderBits[dstWord] and (1L shl (ins.dst and 63))) != 0L
+                        ) continue
 
-                        val inputsInvariant = ins.readRegisters().all { r ->
-                            (loopDefCounts[r] ?: 0) == 0 || r in invariantRegs
+                        var inputsInvariant = true
+                        ins.forEachReadReg { r ->
+                            if ((loopDefCounts[r] ?: 0) != 0 && r !in invariantRegs) {
+                                inputsInvariant = false
+                            }
                         }
                         if (!inputsInvariant) continue
 
@@ -216,9 +244,10 @@ class DynamoLicmPass {
                 blocks[b] = blocks[b].copy(instructions = replaced)
             }
             changed = true
+            hoistedCount += toHoist.size
         }
 
-        return if (!changed) fn else current.copy(blocks = blocks, tryRegions = tryRegions)
+        return if (!changed) fn to 0 else current.copy(blocks = blocks, tryRegions = tryRegions) to hoistedCount
     }
 
     private fun isSafeToHoist(

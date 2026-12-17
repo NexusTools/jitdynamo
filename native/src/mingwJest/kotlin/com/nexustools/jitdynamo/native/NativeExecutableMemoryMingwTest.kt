@@ -2,6 +2,7 @@
 
 package com.nexustools.jitdynamo.native
 
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.it
@@ -25,7 +26,7 @@ val nativeExecutableMemoryMingwTestSuite = jestSuite("NativeExecutableMemoryMing
         mem.close() // idempotent close
         expect {
             mem.invoke0()
-        }.toThrow(IllegalStateException::class)
+        }.toThrow(DynamoException::class)
     }
 
     it("executesSumLoopWithConditionalBranchOverArgs") {

@@ -2,6 +2,7 @@ package com.nexustools.jitdynamo.jvm
 
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.spi.DynamoDefaultRuntimeHooks
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoShapeObject
@@ -53,11 +54,44 @@ object JvmDynamoBootstrapMethods {
         )
     )
 
+    private val FAST_LONG_BINARY_PRIM_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoBootstrapMethods::class.java,
+        "fastLongBinaryPrim",
+        MethodType.methodType(
+            Long::class.javaPrimitiveType,
+            DynamoOpcode::class.java,
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType
+        )
+    )
+
+    private val FAST_LONG_BINARY_DOUBLE_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoBootstrapMethods::class.java,
+        "fastLongBinaryDouble",
+        MethodType.methodType(
+            Double::class.javaPrimitiveType,
+            DynamoOpcode::class.java,
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType
+        )
+    )
+
     private val FAST_DOUBLE_BINARY_MH: MethodHandle = lookup.findStatic(
         JvmDynamoBootstrapMethods::class.java,
         "fastDoubleBinary",
         MethodType.methodType(
             Any::class.java,
+            DynamoOpcode::class.java,
+            Double::class.javaPrimitiveType,
+            Double::class.javaPrimitiveType
+        )
+    )
+
+    private val FAST_DOUBLE_BINARY_PRIM_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoBootstrapMethods::class.java,
+        "fastDoubleBinaryPrim",
+        MethodType.methodType(
+            Double::class.javaPrimitiveType,
             DynamoOpcode::class.java,
             Double::class.javaPrimitiveType,
             Double::class.javaPrimitiveType
@@ -75,6 +109,17 @@ object JvmDynamoBootstrapMethods {
         )
     )
 
+    private val FAST_LONG_COMPARE_PRIM_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoBootstrapMethods::class.java,
+        "fastLongComparePrim",
+        MethodType.methodType(
+            Boolean::class.javaPrimitiveType,
+            DynamoOpcode::class.java,
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType
+        )
+    )
+
     private val FAST_DOUBLE_COMPARE_MH: MethodHandle = lookup.findStatic(
         JvmDynamoBootstrapMethods::class.java,
         "fastDoubleCompare",
@@ -84,6 +129,35 @@ object JvmDynamoBootstrapMethods {
             Double::class.javaPrimitiveType,
             Double::class.javaPrimitiveType
         )
+    )
+
+    private val FAST_DOUBLE_COMPARE_PRIM_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoBootstrapMethods::class.java,
+        "fastDoubleComparePrim",
+        MethodType.methodType(
+            Boolean::class.javaPrimitiveType,
+            DynamoOpcode::class.java,
+            Double::class.javaPrimitiveType,
+            Double::class.javaPrimitiveType
+        )
+    )
+
+    private val UNBOX_I64_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoRuntimeSupport::class.java,
+        "unboxI64",
+        MethodType.methodType(Long::class.javaPrimitiveType, Any::class.java)
+    )
+
+    private val UNBOX_F64_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoRuntimeSupport::class.java,
+        "unboxF64",
+        MethodType.methodType(Double::class.javaPrimitiveType, Any::class.java)
+    )
+
+    private val UNBOX_BOOL_MH: MethodHandle = lookup.findStatic(
+        JvmDynamoRuntimeSupport::class.java,
+        "unboxBool",
+        MethodType.methodType(Boolean::class.javaPrimitiveType, Any::class.java)
     )
 
     private val FAST_GET_PROP_MH: MethodHandle = lookup.findStatic(
@@ -215,10 +289,15 @@ object JvmDynamoBootstrapMethods {
         type: MethodType,
         opcodeName: String
     ): CallSite {
-        val opcode = DynamoOpcode.valueOf(opcodeName)
+        val opcode = try {
+            DynamoOpcode.valueOf(opcodeName)
+        } catch (e: IllegalArgumentException) {
+            throw DynamoException(opcodeName, "Unsupported dynamic opcode name: $opcodeName", e)
+        }
         val callerClass = callerLookup.lookupClass()
         val callerRef = WeakReference(callerClass)
         val ctx = JvmHooksContext.getModuleContext(callerClass)
+        val ctxRef = ctx?.let { WeakReference(it) }
 
         when (opcode) {
             DynamoOpcode.DYN_ADD,
@@ -235,55 +314,69 @@ object JvmDynamoBootstrapMethods {
             DynamoOpcode.DYN_USHR -> {
                 val slowRaw = lookup.findStatic(
                     JvmDynamoBootstrapMethods::class.java,
-                    "execDynBinaryRef",
+                    "execDynBinaryCtx",
                     MethodType.methodType(
                         Any::class.java,
+                        WeakReference::class.java,
                         WeakReference::class.java,
                         DynamoOpcode::class.java,
                         Any::class.java,
                         Any::class.java
                     )
                 )
-                val slow = MethodHandles.insertArguments(slowRaw, 0, callerRef, opcode)
+                val slow = MethodHandles.insertArguments(slowRaw, 0, callerRef, ctxRef, opcode)
+                val slowTarget = adaptReturnAndArgs(slow, type)
                 if (canUseDefaultBinaryFastPath(callerClass)) {
-                    val longTarget = MethodHandles.insertArguments(FAST_LONG_BINARY_MH, 0, opcode)
+                    val switchPoint = JvmHooksContext.hooksOverrideSwitchPoint
                     val doubleSupported = opcode in FLOAT_BINARY_OPCODES
+                    if (type.parameterCount() == 2 &&
+                        type.parameterType(0) == Long::class.javaPrimitiveType &&
+                        type.parameterType(1) == Long::class.javaPrimitiveType
+                    ) {
+                        val longBase = when {
+                            type.returnType() == Long::class.javaPrimitiveType -> FAST_LONG_BINARY_PRIM_MH
+                            opcode == DynamoOpcode.DYN_POW && type.returnType() == Double::class.javaPrimitiveType ->
+                                FAST_LONG_BINARY_DOUBLE_MH
+                            else -> FAST_LONG_BINARY_MH
+                        }
+                        val fastTarget = MethodHandles.insertArguments(longBase, 0, opcode).asType(type)
+                        return ConstantCallSite(switchPoint.guardWithTest(fastTarget, slowTarget))
+                    }
+                    if (doubleSupported &&
+                        type.parameterCount() == 2 &&
+                        type.parameterType(0) == Double::class.javaPrimitiveType &&
+                        type.parameterType(1) == Double::class.javaPrimitiveType
+                    ) {
+                        val doubleBase = if (type.returnType() == Double::class.javaPrimitiveType) {
+                            FAST_DOUBLE_BINARY_PRIM_MH
+                        } else {
+                            FAST_DOUBLE_BINARY_MH
+                        }
+                        val fastTarget = MethodHandles.insertArguments(doubleBase, 0, opcode).asType(type)
+                        return ConstantCallSite(switchPoint.guardWithTest(fastTarget, slowTarget))
+                    }
+                    val longTarget = MethodHandles.insertArguments(FAST_LONG_BINARY_MH, 0, opcode)
                     val doubleTarget = if (doubleSupported) {
                         MethodHandles.insertArguments(FAST_DOUBLE_BINARY_MH, 0, opcode)
                     } else {
                         null
                     }
-                    if (type.parameterCount() == 2 &&
-                        type.parameterType(0) == Long::class.javaPrimitiveType &&
-                        type.parameterType(1) == Long::class.javaPrimitiveType
-                    ) {
-                        return ConstantCallSite(longTarget.asType(type))
-                    }
-                    if (doubleTarget != null &&
-                        type.parameterCount() == 2 &&
-                        type.parameterType(0) == Double::class.javaPrimitiveType &&
-                        type.parameterType(1) == Double::class.javaPrimitiveType
-                    ) {
-                        return ConstantCallSite(doubleTarget.asType(type))
-                    }
-                    var chain = slow.asType(type)
+                    var chain = slowTarget
                     if (doubleTarget != null) {
                         chain = MethodHandles.guardWithTest(
                             TEST_DOUBLE_PAIR_MH.asType(type.changeReturnType(Boolean::class.javaPrimitiveType)),
-                            doubleTarget.asType(type),
+                            adaptReturnAndArgs(doubleTarget, type),
                             chain
                         )
                     }
                     chain = MethodHandles.guardWithTest(
                         TEST_LONG_PAIR_MH.asType(type.changeReturnType(Boolean::class.javaPrimitiveType)),
-                        longTarget.asType(type),
+                        adaptReturnAndArgs(longTarget, type),
                         chain
                     )
-                    val site = MutableCallSite(chain)
-                    ctx?.registerCallSite(site)
-                    return site
+                    return ConstantCallSite(switchPoint.guardWithTest(chain, slowTarget))
                 }
-                return ConstantCallSite(slow.asType(type))
+                return ConstantCallSite(slowTarget)
             }
             DynamoOpcode.DYN_EQ,
             DynamoOpcode.DYN_NE,
@@ -296,55 +389,68 @@ object JvmDynamoBootstrapMethods {
             DynamoOpcode.DYN_SPACESHIP -> {
                 val slowRaw = lookup.findStatic(
                     JvmDynamoBootstrapMethods::class.java,
-                    "execDynCompareRef",
+                    "execDynCompareCtx",
                     MethodType.methodType(
                         Any::class.java,
+                        WeakReference::class.java,
                         WeakReference::class.java,
                         DynamoOpcode::class.java,
                         Any::class.java,
                         Any::class.java
                     )
                 )
-                val slow = MethodHandles.insertArguments(slowRaw, 0, callerRef, opcode)
+                val slow = MethodHandles.insertArguments(slowRaw, 0, callerRef, ctxRef, opcode)
+                val slowTarget = adaptReturnAndArgs(slow, type)
                 if (canUseDefaultCompareFastPath(callerClass)) {
-                    val longTarget = MethodHandles.insertArguments(FAST_LONG_COMPARE_MH, 0, opcode)
-                    val doubleTarget = MethodHandles.insertArguments(FAST_DOUBLE_COMPARE_MH, 0, opcode)
+                    val switchPoint = JvmHooksContext.hooksOverrideSwitchPoint
+                    val isBoolRet = type.returnType() == Boolean::class.javaPrimitiveType &&
+                        opcode != DynamoOpcode.DYN_SPACESHIP
                     if (type.parameterCount() == 2 &&
                         type.parameterType(0) == Long::class.javaPrimitiveType &&
                         type.parameterType(1) == Long::class.javaPrimitiveType
                     ) {
-                        return ConstantCallSite(longTarget.asType(type))
+                        val longBase = if (isBoolRet) FAST_LONG_COMPARE_PRIM_MH else FAST_LONG_COMPARE_MH
+                        val fastTarget = MethodHandles.insertArguments(longBase, 0, opcode).asType(type)
+                        return ConstantCallSite(switchPoint.guardWithTest(fastTarget, slowTarget))
                     }
                     if (type.parameterCount() == 2 &&
                         type.parameterType(0) == Double::class.javaPrimitiveType &&
                         type.parameterType(1) == Double::class.javaPrimitiveType
                     ) {
-                        return ConstantCallSite(doubleTarget.asType(type))
+                        val doubleBase = if (isBoolRet) FAST_DOUBLE_COMPARE_PRIM_MH else FAST_DOUBLE_COMPARE_MH
+                        val fastTarget = MethodHandles.insertArguments(doubleBase, 0, opcode).asType(type)
+                        return ConstantCallSite(switchPoint.guardWithTest(fastTarget, slowTarget))
                     }
-                    var chain = slow.asType(type)
+                    val longTarget = MethodHandles.insertArguments(FAST_LONG_COMPARE_MH, 0, opcode)
+                    val doubleTarget = MethodHandles.insertArguments(FAST_DOUBLE_COMPARE_MH, 0, opcode)
+                    var chain = slowTarget
                     chain = MethodHandles.guardWithTest(
                         TEST_DOUBLE_PAIR_MH.asType(type.changeReturnType(Boolean::class.javaPrimitiveType)),
-                        doubleTarget.asType(type),
+                        adaptReturnAndArgs(doubleTarget, type),
                         chain
                     )
                     chain = MethodHandles.guardWithTest(
                         TEST_LONG_PAIR_MH.asType(type.changeReturnType(Boolean::class.javaPrimitiveType)),
-                        longTarget.asType(type),
+                        adaptReturnAndArgs(longTarget, type),
                         chain
                     )
-                    val site = MutableCallSite(chain)
-                    ctx?.registerCallSite(site)
-                    return site
+                    return ConstantCallSite(switchPoint.guardWithTest(chain, slowTarget))
                 }
-                return ConstantCallSite(slow.asType(type))
+                return ConstantCallSite(slowTarget)
             }
             DynamoOpcode.DYN_CONCAT -> {
                 val raw = lookup.findStatic(
                     JvmDynamoBootstrapMethods::class.java,
-                    "execDynConcatRef",
-                    MethodType.methodType(Any::class.java, WeakReference::class.java, Any::class.java, Any::class.java)
+                    "execDynConcatCtx",
+                    MethodType.methodType(
+                        Any::class.java,
+                        WeakReference::class.java,
+                        WeakReference::class.java,
+                        Any::class.java,
+                        Any::class.java
+                    )
                 )
-                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef).asType(type))
+                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef, ctxRef).asType(type))
             }
             DynamoOpcode.DYN_NEG,
             DynamoOpcode.DYN_POS,
@@ -352,48 +458,70 @@ object JvmDynamoBootstrapMethods {
             DynamoOpcode.DYN_NOT -> {
                 val raw = lookup.findStatic(
                     JvmDynamoBootstrapMethods::class.java,
-                    "execDynUnaryRef",
+                    "execDynUnaryCtx",
                     MethodType.methodType(
                         Any::class.java,
+                        WeakReference::class.java,
                         WeakReference::class.java,
                         DynamoOpcode::class.java,
                         Any::class.java
                     )
                 )
-                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef, opcode).asType(type))
+                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef, ctxRef, opcode).asType(type))
             }
             DynamoOpcode.DYN_TO_BOOL -> {
                 val raw = lookup.findStatic(
                     JvmDynamoBootstrapMethods::class.java,
-                    "execDynToBoolRef",
-                    MethodType.methodType(Boolean::class.javaPrimitiveType, WeakReference::class.java, Any::class.java)
+                    "execDynToBoolCtx",
+                    MethodType.methodType(
+                        Boolean::class.javaPrimitiveType,
+                        WeakReference::class.java,
+                        WeakReference::class.java,
+                        Any::class.java
+                    )
                 )
-                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef).asType(type))
+                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef, ctxRef).asType(type))
             }
             DynamoOpcode.DYN_TYPEOF -> {
                 val raw = lookup.findStatic(
                     JvmDynamoBootstrapMethods::class.java,
-                    "execDynTypeOfRef",
-                    MethodType.methodType(String::class.java, WeakReference::class.java, Any::class.java)
+                    "execDynTypeOfCtx",
+                    MethodType.methodType(
+                        String::class.java,
+                        WeakReference::class.java,
+                        WeakReference::class.java,
+                        Any::class.java
+                    )
                 )
-                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef).asType(type))
+                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef, ctxRef).asType(type))
             }
             DynamoOpcode.DYN_INSTANCEOF -> {
                 val raw = lookup.findStatic(
                     JvmDynamoBootstrapMethods::class.java,
-                    "execDynInstanceOfRef",
+                    "execDynInstanceOfCtx",
                     MethodType.methodType(
                         Boolean::class.javaPrimitiveType,
+                        WeakReference::class.java,
                         WeakReference::class.java,
                         Any::class.java,
                         Any::class.java,
                         String::class.java
                     )
                 )
-                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef).asType(type))
+                return ConstantCallSite(MethodHandles.insertArguments(raw, 0, callerRef, ctxRef).asType(type))
             }
-            else -> throw IllegalArgumentException("Unsupported dynamic opcode for invokedynamic: $opcode")
+            else -> throw DynamoException(opcode, "Unsupported dynamic opcode for invokedynamic: $opcode")
         }
+    }
+
+    private fun adaptReturnAndArgs(mh: MethodHandle, targetType: MethodType): MethodHandle {
+        val adapted = when (targetType.returnType()) {
+            Long::class.javaPrimitiveType -> MethodHandles.filterReturnValue(mh, UNBOX_I64_MH)
+            Double::class.javaPrimitiveType -> MethodHandles.filterReturnValue(mh, UNBOX_F64_MH)
+            Boolean::class.javaPrimitiveType -> MethodHandles.filterReturnValue(mh, UNBOX_BOOL_MH)
+            else -> mh
+        }
+        return adapted.asType(targetType)
     }
 
     private fun canUseDefaultBinaryFastPath(callerClass: Class<*>): Boolean {
@@ -482,7 +610,7 @@ object JvmDynamoBootstrapMethods {
     }
 
     private fun requireCallerClass(ref: WeakReference<Class<*>>): Class<*> =
-        ref.get() ?: throw IllegalStateException("Compiled caller class has been unloaded")
+        ref.get() ?: throw DynamoException(ref, "Compiled caller class has been unloaded")
 
     private class GetPropPicSite(
         private val callerClassRef: WeakReference<Class<*>>,
@@ -516,8 +644,10 @@ object JvmDynamoBootstrapMethods {
                     val shapeId = target.dynamoShapeId
                     val existing = ic.lookupSlot(shapeId)
                     if (existing >= 0) {
-                        ic.hitCount++
-                        stats?.let { it.icHits++ }
+                        if (JvmHooksContext.trackIcHitStats) {
+                            ic.hitCount++
+                            stats?.let { it.icHits++ }
+                        }
                         return target.readDynamoSlot(existing)
                     }
                     ic.missCount++
@@ -527,7 +657,6 @@ object JvmDynamoBootstrapMethods {
                     ) {
                         ic.recordShape(shapeId, 0)
                         setTarget(megamorphicHandle)
-                        syncAll(arrayOf(this))
                         return hooks.getProperty(target, propName)
                     }
                     val resolved = target.resolveDynamoSlot(propName)
@@ -555,7 +684,6 @@ object JvmDynamoBootstrapMethods {
                 chain = MethodHandles.guardWithTest(test, fast, chain)
             }
             setTarget(chain)
-            syncAll(arrayOf(this))
         }
     }
 
@@ -591,8 +719,10 @@ object JvmDynamoBootstrapMethods {
                     val shapeId = target.dynamoShapeId
                     val existing = ic.lookupSlot(shapeId)
                     if (existing >= 0) {
-                        ic.hitCount++
-                        stats?.let { it.icHits++ }
+                        if (JvmHooksContext.trackIcHitStats) {
+                            ic.hitCount++
+                            stats?.let { it.icHits++ }
+                        }
                         target.writeDynamoSlot(existing, value)
                         return
                     }
@@ -603,7 +733,6 @@ object JvmDynamoBootstrapMethods {
                     ) {
                         ic.recordShape(shapeId, 0)
                         setTarget(megamorphicHandle)
-                        syncAll(arrayOf(this))
                         hooks.setProperty(target, propName, value)
                         return
                     }
@@ -634,7 +763,6 @@ object JvmDynamoBootstrapMethods {
                 chain = MethodHandles.guardWithTest(test, fast, chain)
             }
             setTarget(chain)
-            syncAll(arrayOf(this))
         }
     }
 
@@ -670,8 +798,10 @@ object JvmDynamoBootstrapMethods {
                     val shapeId = receiver.dynamoShapeId
                     val existing = ic.lookupSlot(shapeId)
                     if (existing >= 0) {
-                        ic.hitCount++
-                        stats?.let { it.icHits++ }
+                        if (JvmHooksContext.trackIcHitStats) {
+                            ic.hitCount++
+                            stats?.let { it.icHits++ }
+                        }
                         val member = receiver.readDynamoSlot(existing)
                         return if (member != null) {
                             hooks.callDynamic(member, receiver, args)
@@ -686,7 +816,6 @@ object JvmDynamoBootstrapMethods {
                     ) {
                         ic.recordShape(shapeId, 0)
                         setTarget(megamorphicHandle)
-                        syncAll(arrayOf(this))
                         return hooks.callMethod(receiver, methodName, args)
                     }
                     val resolved = receiver.resolveDynamoSlot(methodName)
@@ -724,7 +853,6 @@ object JvmDynamoBootstrapMethods {
                 chain = MethodHandles.guardWithTest(test, fast, chain)
             }
             setTarget(chain)
-            syncAll(arrayOf(this))
         }
     }
 
@@ -740,54 +868,80 @@ object JvmDynamoBootstrapMethods {
 
     @JvmStatic
     fun fastLongBinary(opcode: DynamoOpcode, a: Long, b: Long): Any = when (opcode) {
+        DynamoOpcode.DYN_POW -> a.toDouble().pow(b.toDouble())
+        else -> fastLongBinaryPrim(opcode, a, b)
+    }
+
+    @JvmStatic
+    fun fastLongBinaryPrim(opcode: DynamoOpcode, a: Long, b: Long): Long = when (opcode) {
         DynamoOpcode.DYN_ADD -> a + b
         DynamoOpcode.DYN_SUB -> a - b
         DynamoOpcode.DYN_MUL -> a * b
         DynamoOpcode.DYN_DIV -> a / b
         DynamoOpcode.DYN_MOD -> a % b
-        DynamoOpcode.DYN_POW -> a.toDouble().pow(b.toDouble())
+        DynamoOpcode.DYN_POW -> a.toDouble().pow(b.toDouble()).toLong()
         DynamoOpcode.DYN_BIT_AND -> a and b
         DynamoOpcode.DYN_BIT_OR -> a or b
         DynamoOpcode.DYN_BIT_XOR -> a xor b
         DynamoOpcode.DYN_SHL -> a shl b.toInt()
         DynamoOpcode.DYN_SHR -> a shr b.toInt()
         DynamoOpcode.DYN_USHR -> a ushr b.toInt()
-        else -> throw UnsupportedOperationException("Unsupported binary opcode: $opcode")
+        else -> throw DynamoException(opcode, "Unsupported binary opcode: $opcode")
     }
 
     @JvmStatic
-    fun fastDoubleBinary(opcode: DynamoOpcode, a: Double, b: Double): Any = when (opcode) {
+    fun fastLongBinaryDouble(opcode: DynamoOpcode, a: Long, b: Long): Double = when (opcode) {
+        DynamoOpcode.DYN_POW -> a.toDouble().pow(b.toDouble())
+        else -> throw DynamoException(opcode, "Unsupported floating-return long opcode: $opcode")
+    }
+
+    @JvmStatic
+    fun fastDoubleBinary(opcode: DynamoOpcode, a: Double, b: Double): Any =
+        fastDoubleBinaryPrim(opcode, a, b)
+
+    @JvmStatic
+    fun fastDoubleBinaryPrim(opcode: DynamoOpcode, a: Double, b: Double): Double = when (opcode) {
         DynamoOpcode.DYN_ADD -> a + b
         DynamoOpcode.DYN_SUB -> a - b
         DynamoOpcode.DYN_MUL -> a * b
         DynamoOpcode.DYN_DIV -> a / b
         DynamoOpcode.DYN_MOD -> a % b
         DynamoOpcode.DYN_POW -> a.pow(b)
-        else -> throw UnsupportedOperationException("Unsupported floating binary opcode: $opcode")
+        else -> throw DynamoException(opcode, "Unsupported floating binary opcode: $opcode")
     }
 
     @JvmStatic
     fun fastLongCompare(opcode: DynamoOpcode, a: Long, b: Long): Any = when (opcode) {
+        DynamoOpcode.DYN_SPACESHIP -> a.compareTo(b)
+        else -> fastLongComparePrim(opcode, a, b)
+    }
+
+    @JvmStatic
+    fun fastLongComparePrim(opcode: DynamoOpcode, a: Long, b: Long): Boolean = when (opcode) {
         DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_STRICT_EQ -> a == b
         DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_NE -> a != b
-        DynamoOpcode.DYN_LT -> a.toDouble() < b.toDouble()
-        DynamoOpcode.DYN_LE -> a.toDouble() <= b.toDouble()
-        DynamoOpcode.DYN_GT -> a.toDouble() > b.toDouble()
-        DynamoOpcode.DYN_GE -> a.toDouble() >= b.toDouble()
-        DynamoOpcode.DYN_SPACESHIP -> a.toDouble().compareTo(b.toDouble())
-        else -> throw UnsupportedOperationException("Unsupported compare opcode: $opcode")
+        DynamoOpcode.DYN_LT -> a < b
+        DynamoOpcode.DYN_LE -> a <= b
+        DynamoOpcode.DYN_GT -> a > b
+        DynamoOpcode.DYN_GE -> a >= b
+        else -> throw DynamoException(opcode, "Unsupported compare opcode: $opcode")
     }
 
     @JvmStatic
     fun fastDoubleCompare(opcode: DynamoOpcode, a: Double, b: Double): Any = when (opcode) {
+        DynamoOpcode.DYN_SPACESHIP -> a.compareTo(b)
+        else -> fastDoubleComparePrim(opcode, a, b)
+    }
+
+    @JvmStatic
+    fun fastDoubleComparePrim(opcode: DynamoOpcode, a: Double, b: Double): Boolean = when (opcode) {
         DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_STRICT_EQ -> java.lang.Double.compare(a, b) == 0
         DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_NE -> java.lang.Double.compare(a, b) != 0
         DynamoOpcode.DYN_LT -> a < b
         DynamoOpcode.DYN_LE -> a <= b
         DynamoOpcode.DYN_GT -> a > b
         DynamoOpcode.DYN_GE -> a >= b
-        DynamoOpcode.DYN_SPACESHIP -> a.compareTo(b)
-        else -> throw UnsupportedOperationException("Unsupported compare opcode: $opcode")
+        else -> throw DynamoException(opcode, "Unsupported compare opcode: $opcode")
     }
 
     @JvmStatic
@@ -797,8 +951,12 @@ object JvmDynamoBootstrapMethods {
         stats: DynamoExecutionStats?,
         target: Any?
     ): Any? {
-        ic.hitCount++
-        stats?.let { it.icHits++ }
+        if (JvmHooksContext.trackIcHitStats) {
+            synchronized(ic) {
+                ic.hitCount++
+                stats?.let { it.icHits++ }
+            }
+        }
         return (target as DynamoShapeObject).readDynamoSlot(slotIndex)
     }
 
@@ -810,8 +968,12 @@ object JvmDynamoBootstrapMethods {
         target: Any?,
         value: Any?
     ) {
-        ic.hitCount++
-        stats?.let { it.icHits++ }
+        if (JvmHooksContext.trackIcHitStats) {
+            synchronized(ic) {
+                ic.hitCount++
+                stats?.let { it.icHits++ }
+            }
+        }
         (target as DynamoShapeObject).writeDynamoSlot(slotIndex, value)
     }
 
@@ -825,8 +987,12 @@ object JvmDynamoBootstrapMethods {
         target: Any?,
         args: Array<Any?>
     ): Any? {
-        ic.hitCount++
-        stats?.let { it.icHits++ }
+        if (JvmHooksContext.trackIcHitStats) {
+            synchronized(ic) {
+                ic.hitCount++
+                stats?.let { it.icHits++ }
+            }
+        }
         val shapeObj = target as DynamoShapeObject
         val member = shapeObj.readDynamoSlot(slotIndex)
         val hooks = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef))
@@ -836,6 +1002,70 @@ object JvmDynamoBootstrapMethods {
             hooks.callMethod(shapeObj, methodName, args)
         }
     }
+
+    @JvmStatic
+    private fun execDynBinaryCtx(
+        callerClassRef: WeakReference<Class<*>>,
+        ctxRef: WeakReference<JvmHooksContext.ModuleContext>?,
+        opcode: DynamoOpcode,
+        left: Any?,
+        right: Any?
+    ): Any? = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef), ctxRef)
+        .dynamicBinary(opcode, left, right)
+
+    @JvmStatic
+    private fun execDynConcatCtx(
+        callerClassRef: WeakReference<Class<*>>,
+        ctxRef: WeakReference<JvmHooksContext.ModuleContext>?,
+        left: Any?,
+        right: Any?
+    ): Any? = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef), ctxRef)
+        .dynamicConcat(left, right)
+
+    @JvmStatic
+    private fun execDynCompareCtx(
+        callerClassRef: WeakReference<Class<*>>,
+        ctxRef: WeakReference<JvmHooksContext.ModuleContext>?,
+        opcode: DynamoOpcode,
+        left: Any?,
+        right: Any?
+    ): Any? = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef), ctxRef)
+        .dynamicCompare(opcode, left, right)
+
+    @JvmStatic
+    private fun execDynUnaryCtx(
+        callerClassRef: WeakReference<Class<*>>,
+        ctxRef: WeakReference<JvmHooksContext.ModuleContext>?,
+        opcode: DynamoOpcode,
+        value: Any?
+    ): Any? = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef), ctxRef)
+        .dynamicUnary(opcode, value)
+
+    @JvmStatic
+    private fun execDynToBoolCtx(
+        callerClassRef: WeakReference<Class<*>>,
+        ctxRef: WeakReference<JvmHooksContext.ModuleContext>?,
+        value: Any?
+    ): Boolean = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef), ctxRef)
+        .isTruthy(value)
+
+    @JvmStatic
+    private fun execDynTypeOfCtx(
+        callerClassRef: WeakReference<Class<*>>,
+        ctxRef: WeakReference<JvmHooksContext.ModuleContext>?,
+        value: Any?
+    ): String = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef), ctxRef)
+        .typeOf(value)
+
+    @JvmStatic
+    private fun execDynInstanceOfCtx(
+        callerClassRef: WeakReference<Class<*>>,
+        ctxRef: WeakReference<JvmHooksContext.ModuleContext>?,
+        value: Any?,
+        target: Any?,
+        typeName: String?
+    ): Boolean = JvmHooksContext.resolveHooks(requireCallerClass(callerClassRef), ctxRef)
+        .instanceOf(value, target, typeName)
 
     @JvmStatic
     fun execDynBinaryRef(

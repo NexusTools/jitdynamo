@@ -196,6 +196,59 @@ val classWrapperCommonSuite = jestSuite("ClassWrapperCommonTest") {
         expect(nativeInfo.tier).toBe(DynamoExecutionTier.INTERPRETER)
     }
 
+    it("instanceHandleUsesCollisionFreeTransitionShapesPassesThisToHooksAndControllerCloses") {
+        val observedTargets = ArrayList<Any?>()
+        val hooks = object : DynamoDefaultRuntimeHooks() {
+            override fun getProperty(target: Any?, name: String): Any? {
+                observedTargets.add(target)
+                return super.getProperty(target, name)
+            }
+        }
+
+        // Hash-colliding class names ("Aa".hashCode() == "BB".hashCode() == 2112) must get distinct root shapes
+        val collideA = DynamoInstanceHandle("Aa", hooks)
+        val collideB = DynamoInstanceHandle("BB", hooks)
+        expect(collideA.dynamoShapeId == collideB.dynamoShapeId).toBe(false)
+
+        // Same class + same property insertion sequence share the same shapeId;
+        // different insertion order yields a distinct shapeId
+        val h1 = DynamoInstanceHandle("ShapeBox", hooks)
+        val h2 = DynamoInstanceHandle("ShapeBox", hooks)
+        val h3 = DynamoInstanceHandle("ShapeBox", hooks)
+        expect(h1.dynamoShapeId).toBe(h2.dynamoShapeId)
+
+        h1.writeProperty("x", 1)
+        h1.writeProperty("y", 2)
+        h2.writeProperty("x", 10)
+        h2.writeProperty("y", 20)
+        expect(h1.dynamoShapeId).toBe(h2.dynamoShapeId)
+
+        h3.writeProperty("y", 2)
+        h3.writeProperty("x", 1)
+        expect(h3.dynamoShapeId == h1.dynamoShapeId).toBe(false)
+
+        // M10: readProperty miss passes handle (this), never internal slotValues list
+        val probe = DynamoInstanceHandle("ProbeBox", hooks)
+        probe.readProperty("missing")
+        expect(observedTargets.size).toBe(1)
+        expect(observedTargets[0] === probe).toBe(true)
+
+        // AutoCloseable controller cleans up and rejects subsequent calls
+        val fn = DynamoIrBuilder("ping", "ping", returnType = DynamoType.I32).apply {
+            createBlock("entry")
+            val r = allocReg(DynamoType.I32)
+            constI32(r, 7)
+            ret(r)
+        }.build()
+        val mod = DynamoModule("CloseKit", "com.example.close", functions = listOf(fn))
+        val ctrl = DynamoClassController(mod, hooks, DynamoExecutionTier.INTERPRETER)
+        expect(ctrl.invokeFunction("ping")).toBe(7)
+        ctrl.close()
+        ctrl.close() // idempotent
+        expect(ctrl.isClosed).toBe(true)
+        expect { ctrl.invokeFunction("ping") }.toThrow(IllegalStateException::class)
+    }
+
     it("generatorsEmitCompiledBackedKotlinAndJavaForAllModifiersAndConstructs") {
         val iface = DynamoInterfaceDecl(
             name = "WorkerApi",

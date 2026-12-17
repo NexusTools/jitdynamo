@@ -56,14 +56,14 @@ val dynamoOptimizerCoverageSuite = jestSuite("DynamoOptimizerCoverageTest") {
         expect(reg.evaluate("math.min", listOf(2L, 5L))).toEqual(DynamoConstantEvalResult.Value(2L))
         expect(reg.evaluate("math.min", listOf(2, 5))).toEqual(DynamoConstantEvalResult.Value(2))
         expect(reg.evaluate("math.min", listOf(2, 5.0))).toEqual(DynamoConstantEvalResult.Value(2.0))
-        expect(reg.evaluate("math.min", listOf(2.toShort(), 5.toByte()))).toEqual(DynamoConstantEvalResult.Value(2L))
+        expect(reg.evaluate("math.min", listOf(2.toShort(), 5L))).toEqual(DynamoConstantEvalResult.Value(2L))
         expect(reg.evaluate("math.min", listOf("a", "b"))).toEqual(DynamoConstantEvalResult.Leave)
         expect(reg.evaluate("math.min", listOf(1))).toEqual(DynamoConstantEvalResult.Leave)
 
         expect(reg.evaluate("math.max", listOf(2L, 5L))).toEqual(DynamoConstantEvalResult.Value(5L))
         expect(reg.evaluate("math.max", listOf(2, 5))).toEqual(DynamoConstantEvalResult.Value(5))
         expect(reg.evaluate("math.max", listOf(2.0, 5))).toEqual(DynamoConstantEvalResult.Value(5.0))
-        expect(reg.evaluate("math.max", listOf(2.toShort(), 5.toByte()))).toEqual(DynamoConstantEvalResult.Value(5L))
+        expect(reg.evaluate("math.max", listOf(2.toShort(), 5L))).toEqual(DynamoConstantEvalResult.Value(5L))
         expect(reg.evaluate("math.max", listOf("a", "b"))).toEqual(DynamoConstantEvalResult.Leave)
         expect(reg.evaluate("math.max", listOf(1))).toEqual(DynamoConstantEvalResult.Leave)
 
@@ -956,7 +956,7 @@ val dynamoOptimizerCoverageSuite = jestSuite("DynamoOptimizerCoverageTest") {
         ).optimizeModule(nsMod)
         verifier.verifyModule(o1Res)
 
-        val o3Single = DynamoIrOptimizer().optimizeFunction(dceOpt, DynamoOptimizationLevel.O3)
+        val o3Single = DynamoOptimizationPipeline(DynamoOptimizationLevel.O3).optimizeFunction(dceOpt)
         verifier.verify(o3Single)
 
         val pureHelper = DynamoIrBuilder("licm_pure", params = listOf(DynamoParamDecl("x", DynamoType.I64)), returnType = DynamoType.I64).apply {

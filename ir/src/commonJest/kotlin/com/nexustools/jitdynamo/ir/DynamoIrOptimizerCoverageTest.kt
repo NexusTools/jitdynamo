@@ -1,5 +1,6 @@
 package com.nexustools.jitdynamo.ir
 
+import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.it
@@ -8,7 +9,7 @@ import com.nexustools.knode.jest.dsl.jestSuite
 @JestSuite
 val dynamoIrOptimizerCoverageSuite = jestSuite("DynamoIrOptimizerCoverageTest") {
     val verifier = DynamoIrVerifier()
-    val optimizer = DynamoIrOptimizer()
+    val optimizer = DynamoOptimizationPipeline()
 
     it("foldsAllIntegerFloatConversionAndSwitchOperations") {
         val builder = DynamoIrBuilder(
@@ -124,11 +125,12 @@ val dynamoIrOptimizerCoverageSuite = jestSuite("DynamoIrOptimizerCoverageTest") 
         swBuilder.addTryRegion(bUnreachable, bUnreachable, bFinally)
         swBuilder.addTryRegion(b0, b0, bFinally, finallyBlock = bFinally)
 
-        val fn = swBuilder.build()
+        val fn = swBuilder.build().copy(isExported = true)
         val module = DynamoModule(
             name = "opt_mod",
             topLevelInit = fn,
             functions = listOf(fn),
+            exports = listOf("sw_def"),
             classes = listOf(
                 DynamoClassDecl(
                     name = "C",
@@ -187,7 +189,8 @@ val dynamoIrOptimizerCoverageSuite = jestSuite("DynamoIrOptimizerCoverageTest") 
 
         val optimized = optimizer.optimizeFunction(builder.build())
         verifier.verify(optimized)
-        expect(optimized.blocks[0].instructions.last().opcode).toBe(DynamoOpcode.JUMP)
+        expect(optimized.blocks.size).toBe(1)
+        expect(optimized.blocks[0].instructions.last().opcode).toBe(DynamoOpcode.RETURN)
         val callInstr = optimized.blocks[0].instructions.first { it.opcode == DynamoOpcode.CALL_DIRECT }
         expect(callInstr.argRegs[0]).toBe(rA)
     }

@@ -3,6 +3,70 @@ package com.nexustools.jitdynamo.wrapper
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoShapeObject
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+
+/**
+ * Shared transition-tree hidden class (shape) descriptor ensuring collision-free shape IDs
+ * per class name and property insertion order.
+ */
+@OptIn(ExperimentalAtomicApi::class)
+private class DynamoInstanceShape private constructor(
+    val shapeId: Int,
+    val className: String,
+    val slotCount: Int
+) {
+    private val transitions = AtomicReference<Map<String, DynamoInstanceShape>>(emptyMap())
+
+    fun transition(propName: String): DynamoInstanceShape {
+        while (true) {
+            val current = transitions.load()
+            current[propName]?.let { return it }
+            val nextShape = DynamoInstanceShape(
+                shapeId = allocateShapeId(),
+                className = className,
+                slotCount = slotCount + 1
+            )
+            val updated = HashMap<String, DynamoInstanceShape>(current.size + 1)
+            updated.putAll(current)
+            updated[propName] = nextShape
+            if (transitions.compareAndSet(current, updated)) {
+                return nextShape
+            }
+        }
+    }
+
+    companion object {
+        private val nextShapeId = AtomicInt(1)
+        private val rootShapes = AtomicReference<Map<String, DynamoInstanceShape>>(emptyMap())
+
+        private fun allocateShapeId(): Int {
+            while (true) {
+                val id = nextShapeId.fetchAndAdd(1)
+                if (id > 0) return id
+            }
+        }
+
+        fun rootFor(className: String): DynamoInstanceShape {
+            while (true) {
+                val current = rootShapes.load()
+                current[className]?.let { return it }
+                val created = DynamoInstanceShape(
+                    shapeId = allocateShapeId(),
+                    className = className,
+                    slotCount = 0
+                )
+                val updated = HashMap<String, DynamoInstanceShape>(current.size + 1)
+                updated.putAll(current)
+                updated[className] = created
+                if (rootShapes.compareAndSet(current, updated)) {
+                    return created
+                }
+            }
+        }
+    }
+}
 
 /**
  * Dynamic/compiled object instance handle backing a 1:1 class wrapper and implementing
@@ -12,11 +76,14 @@ class DynamoInstanceHandle(
     val className: String,
     private val hooks: DynamoRuntimeHooks,
     private val controller: DynamoClassController? = null,
-    internal val backingObject: Any? = null,
-    override val dynamoShapeId: Int = computeShapeId(className)
+    internal val backingObject: Any? = null
 ) : DynamoShapeObject {
+    private var currentShape: DynamoInstanceShape = DynamoInstanceShape.rootFor(className)
     private val slotByName = LinkedHashMap<String, Int>()
     private val slotValues = ArrayList<Any?>()
+
+    override val dynamoShapeId: Int
+        get() = currentShape.shapeId
 
     internal var compiledInstance: Any? = null
     internal var compiledModuleRef: DynamoCompiledModule? = null
@@ -41,7 +108,7 @@ class DynamoInstanceHandle(
         if (slot != null) {
             return slotValues[slot]
         }
-        return hooks.getProperty(backing ?: slotValues, name)
+        return hooks.getProperty(backing ?: this, name)
     }
 
     fun writeProperty(name: String, value: Any?) {
@@ -54,11 +121,7 @@ class DynamoInstanceHandle(
             DynamoBackendBridge.writeCompiledProperty(backing, name, value)
             hooks.setProperty(backing, name, value)
         }
-        val slot = slotByName.getOrPut(name) {
-            val idx = slotValues.size
-            slotValues.add(null)
-            idx
-        }
+        val slot = resolveDynamoSlot(name)
         slotValues[slot] = value
     }
 
@@ -90,13 +153,7 @@ class DynamoInstanceHandle(
         val idx = slotValues.size
         slotValues.add(null)
         slotByName[name] = idx
+        currentShape = currentShape.transition(name)
         return idx
-    }
-
-    private companion object {
-        fun computeShapeId(name: String): Int {
-            val h = name.hashCode()
-            return if (h == 0) 1 else h and 0x7FFFFFFF
-        }
     }
 }

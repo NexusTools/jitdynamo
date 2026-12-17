@@ -18,5 +18,3 @@ enum class NativeArchitecture {
 internal expect fun currentHostArchitecture(): NativeArchitecture
 
 internal expect fun defaultHostAbi(architecture: NativeArchitecture): NativeCallingConvention
-
-internal expect fun yieldNativeThread()

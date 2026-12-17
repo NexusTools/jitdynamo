@@ -3,7 +3,7 @@ package com.nexustools.jitdynamo.native
 /**
  * AArch64 4-bit condition codes for B.cond and CSET/CSINC.
  */
-enum class AArch64Condition(val code: Int) {
+internal enum class AArch64Condition(val code: Int) {
     EQ(0x0),
     NE(0x1),
     HS(0x2),

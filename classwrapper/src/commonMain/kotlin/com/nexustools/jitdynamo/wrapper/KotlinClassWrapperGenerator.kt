@@ -16,7 +16,9 @@ import com.nexustools.jitdynamo.ir.DynamoMethodDecl
 import com.nexustools.jitdynamo.ir.DynamoModifier
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoNamespaceDecl
+import com.nexustools.jitdynamo.ir.DynamoNumericKind
 import com.nexustools.jitdynamo.ir.DynamoParamDecl
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.DynamoVisibility
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
@@ -1140,25 +1142,24 @@ class KotlinClassWrapperGenerator @kotlin.jvm.JvmOverloads constructor(
         return " = $literal"
     }
 
-    private fun formatAnyKotlinLiteral(v: Any?, targetType: DynamoType): String? = when (v) {
-        null -> "null"
-        is Boolean -> v.toString()
-        is Byte, is Short, is Int -> (v as Number).toInt().toString()
-        is Long -> "${v}L"
-        is Float -> "${v}f"
-        is Double -> formatDoubleLiteral(v)
-        is String -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(v)}\""
-        else -> null
+    private fun formatAnyKotlinLiteral(v: Any?, targetType: DynamoType): String? = when (DynamoPlatformNumbers.numericKindOrNull(v)) {
+        DynamoNumericKind.BYTE, DynamoNumericKind.SHORT, DynamoNumericKind.INT -> (v as Number).toInt().toString()
+        DynamoNumericKind.LONG -> "${v as Long}L"
+        DynamoNumericKind.FLOAT -> "${(v as Number).toFloat()}f"
+        DynamoNumericKind.DOUBLE -> formatDoubleLiteral((v as Number).toDouble())
+        null -> when (v) {
+            null -> "null"
+            is Boolean -> v.toString()
+            is String -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(v)}\""
+            else -> null
+        }
     }
 
     private fun formatDoubleLiteral(value: Double): String = when {
         value.isNaN() -> "Double.NaN"
         value == Double.POSITIVE_INFINITY -> "Double.POSITIVE_INFINITY"
         value == Double.NEGATIVE_INFINITY -> "Double.NEGATIVE_INFINITY"
-        else -> {
-            val s = value.toString()
-            if (s.contains('.') || s.contains('e') || s.contains('E')) s else "$s.0"
-        }
+        else -> DynamoPlatformNumbers.formatF64Canonical(value)
     }
 
     private fun formatArgsArray(params: List<DynamoParamDecl>): String {
@@ -1452,15 +1453,17 @@ class KotlinClassWrapperGenerator @kotlin.jvm.JvmOverloads constructor(
         }
     }
 
-    private fun formatAnnotationArg(value: Any?): String = when (value) {
-        null -> "null"
-        is Boolean -> value.toString()
-        is Int, is Byte, is Short -> (value as Number).toInt().toString()
-        is Long -> "${value}L"
-        is Float -> "${value}f"
-        is Double -> formatDoubleLiteral(value)
-        is String -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(value)}\""
-        else -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(value.toString())}\""
+    private fun formatAnnotationArg(value: Any?): String = when (DynamoPlatformNumbers.numericKindOrNull(value)) {
+        DynamoNumericKind.BYTE, DynamoNumericKind.SHORT, DynamoNumericKind.INT -> (value as Number).toInt().toString()
+        DynamoNumericKind.LONG -> "${value as Long}L"
+        DynamoNumericKind.FLOAT -> "${(value as Number).toFloat()}f"
+        DynamoNumericKind.DOUBLE -> formatDoubleLiteral((value as Number).toDouble())
+        null -> when (value) {
+            null -> "null"
+            is Boolean -> value.toString()
+            is String -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(value)}\""
+            else -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(value.toString())}\""
+        }
     }
 
     private fun mapVisibility(visibility: DynamoVisibility): String = when (visibility) {
@@ -1476,14 +1479,17 @@ class KotlinClassWrapperGenerator @kotlin.jvm.JvmOverloads constructor(
         else -> false
     }
 
-    private fun inferConstType(v: Any?): DynamoType = when (v) {
-        is Boolean -> DynamoType.Bool
-        is Int -> DynamoType.I32
-        is Long -> DynamoType.I64
-        is Float -> DynamoType.F32
-        is Double -> DynamoType.F64
-        is String -> DynamoType.Str
-        else -> DynamoType.Dynamic
+    private fun inferConstType(v: Any?): DynamoType = when (DynamoPlatformNumbers.numericKindOrNull(v)) {
+        DynamoNumericKind.INT -> DynamoType.I32
+        DynamoNumericKind.LONG -> DynamoType.I64
+        DynamoNumericKind.FLOAT -> DynamoType.F32
+        DynamoNumericKind.DOUBLE -> DynamoType.F64
+        DynamoNumericKind.BYTE, DynamoNumericKind.SHORT -> DynamoType.Dynamic
+        null -> when (v) {
+            is Boolean -> DynamoType.Bool
+            is String -> DynamoType.Str
+            else -> DynamoType.Dynamic
+        }
     }
 
     private fun formatConstLiteral(v: Any?, type: DynamoType): String = when (type) {

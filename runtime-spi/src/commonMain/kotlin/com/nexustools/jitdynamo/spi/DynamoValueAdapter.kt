@@ -11,26 +11,43 @@ object DynamoValueAdapter {
     private fun unwrap(value: Any?, depth: Int): Any? {
         if (value == null || depth >= MAX_UNWRAP_DEPTH) return value
         if (value is DynamoForeignValue) {
-            val prim = value.unwrapPrimitiveOrNull()
-            if (prim != null && prim !== value) {
-                return unwrap(prim, depth + 1)
+            return when (value.foreignKind) {
+                DynamoForeignValue.FOREIGN_KIND_NULL -> null
+                DynamoForeignValue.FOREIGN_KIND_BOOL -> value.asForeignBool() ?: unwrapLegacyForeign(value, depth)
+                DynamoForeignValue.FOREIGN_KIND_LONG -> value.asForeignLongRaw()
+                DynamoForeignValue.FOREIGN_KIND_DOUBLE -> value.asForeignDoubleRaw()
+                DynamoForeignValue.FOREIGN_KIND_STRING -> value.asForeignString() ?: unwrapLegacyForeign(value, depth)
+                DynamoForeignValue.FOREIGN_KIND_BYTES -> value.asForeignBytes() ?: unwrapLegacyForeign(value, depth)
+                DynamoForeignValue.FOREIGN_KIND_LIST -> value.asForeignList() ?: unwrapLegacyForeign(value, depth)
+                DynamoForeignValue.FOREIGN_KIND_MAP -> value.asForeignMap() ?: unwrapLegacyForeign(value, depth)
+                DynamoForeignValue.FOREIGN_KIND_SHAPE -> value.asForeignShapeObject() ?: unwrapLegacyForeign(value, depth)
+                DynamoForeignValue.FOREIGN_KIND_CALLABLE -> value.asForeignCallable() ?: unwrapLegacyForeign(value, depth)
+                DynamoForeignValue.FOREIGN_KIND_OPAQUE -> value
+                else -> unwrapLegacyForeign(value, depth)
             }
-            value.asForeignBytes()?.let { return it }
-            value.asForeignList()?.let { return it }
-            value.asForeignMap()?.let { return it }
-            value.asForeignShapeObject()?.let { return it }
-            value.asForeignCallable()?.let { return it }
-            value.asForeignString()?.let { return it }
-            value.asForeignBool()?.let { return it }
-            val asLong = value.asForeignLong()
-            val asDouble = value.asForeignDouble()
-            if (asLong != null && (asDouble == null || asLong.toDouble() == asDouble)) {
-                return asLong
-            }
-            if (asDouble != null) return asDouble
-            if (asLong != null) return asLong
-            return value
         }
+        return value
+    }
+
+    private fun unwrapLegacyForeign(value: DynamoForeignValue, depth: Int): Any? {
+        val prim = value.unwrapPrimitiveOrNull()
+        if (prim != null && prim !== value) {
+            return unwrap(prim, depth + 1)
+        }
+        value.asForeignBytes()?.let { return it }
+        value.asForeignList()?.let { return it }
+        value.asForeignMap()?.let { return it }
+        value.asForeignShapeObject()?.let { return it }
+        value.asForeignCallable()?.let { return it }
+        value.asForeignString()?.let { return it }
+        value.asForeignBool()?.let { return it }
+        val asLong = value.asForeignLong()
+        val asDouble = value.asForeignDouble()
+        if (asLong != null && (asDouble == null || asLong.toDouble() == asDouble)) {
+            return asLong
+        }
+        if (asDouble != null) return asDouble
+        if (asLong != null) return asLong
         return value
     }
 
@@ -77,16 +94,6 @@ object DynamoValueAdapter {
             val prim = value.unwrapPrimitiveOrNull()
             if (prim != null && prim !== value) toCallableOrNull(prim) else null
         }
-        is Function0<*> -> object : DynamoCallable {
-            override fun call(receiver: Any?, vararg args: Any?): Any? =
-                value.invoke()
-        }
-        is Function1<*, *> -> object : DynamoCallable {
-            override fun call(receiver: Any?, vararg args: Any?): Any? {
-                val argArray = Array<Any?>(args.size) { i -> args[i] }
-                return (value as (Array<Any?>) -> Any?).invoke(argArray)
-            }
-        }
-        else -> null
+        else -> wrapKotlinFunctionOrNull(value)
     }
 }

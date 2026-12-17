@@ -468,4 +468,51 @@ val nativeIrCompilerArchitectureTestSuite = jestSuite("NativeIrCompilerArchitect
             compiler.compile(genFn)
         }.toThrow(UnsupportedOperationException::class)
     }
+
+    it("neverAssignsOverlappingCrossClassOrStolenSpillsToSameFrameSlot") {
+        val fn = DynamoIrBuilder(
+            id = "cross_class_and_steal_spills",
+            returnType = DynamoType.Str
+        ).apply {
+            val entry = createBlock("entry")
+            switchToBlock(entry)
+
+            // Long-lived INT_GPR intervals + staggered shorter ones to force register stealing + spilling
+            val ints = List(9) { allocReg(DynamoType.I64) }
+            val fps = List(6) { allocReg(DynamoType.F64) }
+            val objs = List(4) { allocReg(DynamoType.Str) }
+
+            ints.forEachIndexed { idx, r -> constI64(r, (idx + 1).toLong()) }
+            fps.forEachIndexed { idx, r -> constF64(r, (idx + 1).toDouble()) }
+            objs.forEachIndexed { idx, r -> constStr(r, "s$idx") }
+
+            // Consume shorter-lived ints first, keeping earlier ones alive past later ones
+            for (i in ints.size - 1 downTo 1) {
+                addI64(ints[0], ints[0], ints[i])
+            }
+            for (i in fps.size - 1 downTo 1) {
+                addF64(fps[0], fps[0], fps[i])
+            }
+
+            val intStr = allocReg(DynamoType.Str)
+            val fpStr = allocReg(DynamoType.Str)
+            val out = allocReg(DynamoType.Str)
+            box(intStr, ints[0], DynamoType.I64)
+            box(fpStr, fps[0], DynamoType.F64)
+            strConcatN(out, intArrayOf(objs[0], objs[1], objs[2], objs[3], intStr, fpStr))
+            ret(out)
+        }.build()
+
+        val result = NativeSpillSlotAllocator(maxIntGprs = 5, maxFpRegs = 4).allocate(fn)
+        val allIntervals = result.allocation.intervals
+        for (i in allIntervals.indices) {
+            val a = allIntervals[i]
+            for (j in i + 1 until allIntervals.size) {
+                val b = allIntervals[j]
+                if (a.virtualReg != b.virtualReg && a.startPos <= b.endPos && b.startPos <= a.endPos) {
+                    expect(result.frameSlotMap[a.virtualReg] != result.frameSlotMap[b.virtualReg]).toBe(true)
+                }
+            }
+        }
+    }
 }

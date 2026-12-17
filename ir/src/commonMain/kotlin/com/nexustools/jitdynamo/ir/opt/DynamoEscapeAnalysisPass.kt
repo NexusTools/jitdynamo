@@ -22,10 +22,28 @@ class DynamoEscapeAnalysisPass(
     private val maxScalarArrayLength: Int = 64
 ) {
     fun runModule(module: DynamoModule): DynamoModule =
-        module.rewriteAllFunctions(::run)
+        runModuleTracked(module, null).first
 
-    fun run(fn: DynamoFunctionDecl): DynamoFunctionDecl {
-        if (fn.blocks.isEmpty()) return fn
+    internal fun runModuleTracked(
+        module: DynamoModule,
+        analysisCache: FunctionAnalysisCache? = null
+    ): Pair<DynamoModule, Int> {
+        var totalScalarized = 0
+        val updated = module.rewriteAllFunctions { fn ->
+            val (nextFn, count) = runTracked(fn, analysisCache)
+            totalScalarized += count
+            nextFn
+        }
+        return updated to totalScalarized
+    }
+
+    fun run(fn: DynamoFunctionDecl): DynamoFunctionDecl = runTracked(fn, null).first
+
+    private fun runTracked(
+        fn: DynamoFunctionDecl,
+        analysisCache: FunctionAnalysisCache?
+    ): Pair<DynamoFunctionDecl, Int> {
+        if (fn.blocks.isEmpty()) return fn to 0
 
         val defCounts = IntArray(fn.registerCount)
         val defInstrs = arrayOfNulls<DynamoInstruction>(fn.registerCount)
@@ -87,7 +105,7 @@ class DynamoEscapeAnalysisPass(
         }
 
         if (cellCandidates.isEmpty() && objCandidates.isEmpty() && arrCandidates.isEmpty()) {
-            return fn
+            return fn to 0
         }
 
         val objReadSites = HashMap<Int, ArrayList<Triple<String, Int, Int>>>()
@@ -177,7 +195,7 @@ class DynamoEscapeAnalysisPass(
                         }
                     }
                     else -> {
-                        for (r in instr.readRegisters()) {
+                        instr.forEachReadReg { r ->
                             cellCandidates.remove(r)
                             objCandidates.remove(r)
                             arrCandidates.remove(r)
@@ -190,7 +208,7 @@ class DynamoEscapeAnalysisPass(
         // Only scalarize NEW_OBJECT instances when every property read is strictly dominated by a write
         // to that same property on this object (preserving prototype lookups such as `{}.toString`).
         if (objCandidates.isNotEmpty()) {
-            val domTree = DynamoCfgDomTree(fn)
+            val domTree = analysisCache?.domTree(fn) ?: DynamoCfgDomTree(fn)
             val iter = objCandidates.iterator()
             while (iter.hasNext()) {
                 val objReg = iter.next()
@@ -230,8 +248,9 @@ class DynamoEscapeAnalysisPass(
         }
 
         if (cellCandidates.isEmpty() && objCandidates.isEmpty() && arrCandidates.isEmpty()) {
-            return fn
+            return fn to 0
         }
+        val scalarizedCount = cellCandidates.size + objCandidates.size + arrCandidates.size
 
         val regTypes = fn.registerTypes.toMutableList()
         fun allocReg(type: DynamoType = DynamoType.Dynamic): Int {
@@ -372,6 +391,6 @@ class DynamoEscapeAnalysisPass(
             blocks = newBlocks,
             registerCount = regTypes.size,
             registerTypes = regTypes
-        )
+        ) to scalarizedCount
     }
 }

@@ -5,4 +5,6 @@ package com.nexustools.jitdynamo.spi
  */
 interface DynamoCallable {
     fun call(receiver: Any? = null, vararg args: Any?): Any?
+
+    fun callArray(receiver: Any?, args: Array<Any?>): Any? = call(receiver, *args)
 }

@@ -3,7 +3,7 @@ package com.nexustools.jitdynamo.native
 /**
  * 64-bit x86_64 general-purpose registers with hardware encoding indices (0..15).
  */
-enum class X86_64Register(val code: Int) {
+internal enum class X86_64Register(val code: Int) {
     RAX(0),
     RCX(1),
     RDX(2),

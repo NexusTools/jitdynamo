@@ -21,10 +21,11 @@ object NativeFrameLayout {
     const val SLOT_HANDLE_WATERMARK = 12
     const val SLOT_HANDLE_LIMIT = 13
     const val SLOT_HANDLE_COUNT_PTR = 14
-    const val SLOT_RESERVED_2 = 15
+    const val SLOT_CALL_DEPTH = 15
 
     const val HEADER_SLOT_COUNT = 16
     const val FRAME_HEADER_BYTES = HEADER_SLOT_COUNT * 8
+    const val MAX_NATIVE_CALL_DEPTH = 512
 
     // Return value kind markers written to SLOT_RETURN_KIND before epilogue return.
     const val RETURN_VOID = 0L
@@ -119,8 +120,9 @@ object NativeFrameLayout {
     const val FN_BOX_RAW = 40
     const val FN_UNBOX_RAW = 41
     const val FN_CLEANUP_DIRECT_RETURN = 42
+    const val FN_THROW_STACK_OVERFLOW = 43
 
-    const val CALL_TABLE_ENTRY_COUNT = 43
+    const val CALL_TABLE_ENTRY_COUNT = 44
 
     fun registerSlotOffsetBytes(frameSlot: Int): Int = FRAME_HEADER_BYTES + frameSlot * 8
 

@@ -11,6 +11,7 @@ import com.nexustools.jitdynamo.ir.opt.DynamoIpsccpPass
 import com.nexustools.jitdynamo.ir.opt.DynamoLicmPass
 import com.nexustools.jitdynamo.ir.opt.DynamoModuleDcePass
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
+import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.jitdynamo.ir.opt.DynamoTailCallOptimizerPass
 import com.nexustools.jitdynamo.ir.opt.DynamoTypeSpecializerPass
 import com.nexustools.knode.jest.dsl.JestSuite
@@ -724,11 +725,13 @@ val dynamoOptimizerNear100Suite = jestSuite("DynamoOptimizerNear100Test") {
             addNestedFunction(nested)
             ret(rB)
         }.build()
-        val legacyOpt = DynamoIrOptimizer().optimizeFunction(legacyFn)
+        val legacyOpt = DynamoOptimizationPipeline().optimizeFunction(legacyFn)
         verifier.verify(legacyOpt)
-        val modOpt = DynamoIrOptimizer().optimizeModule(DynamoModule("leg", functions = listOf(legacyFn)))
+        val modOpt = DynamoOptimizationPipeline().optimizeModule(DynamoModule("leg", functions = listOf(legacyFn)))
         verifier.verifyModule(modOpt)
-        val modOptO2 = DynamoIrOptimizer().optimizeModule(DynamoModule("leg2", functions = listOf(legacyFn)), DynamoOptimizationLevel.O2)
+        val modOptO2 = DynamoOptimizationPipeline(DynamoOptimizationLevel.O2).optimizeModule(
+            DynamoModule("leg2", functions = listOf(legacyFn)),
+        )
         verifier.verifyModule(modOptO2)
     }
 

@@ -10,7 +10,7 @@ import com.nexustools.jitdynamo.ir.DynamoType
  * Shared module-level compilation metadata enabling direct native-to-native `CALL_DIRECT`
  * linkage and class-hierarchy fastpaths across functions in the same [DynamoModule].
  */
-class NativeModuleCompileContext(
+internal class NativeModuleCompileContext(
     val module: DynamoModule,
     val functions: List<DynamoFunctionDecl> = module.allFunctions(),
     val classHierarchy: NativeClassHierarchyTable = NativeClassHierarchyTable(module)
@@ -20,7 +20,8 @@ class NativeModuleCompileContext(
         val function: DynamoFunctionDecl,
         val paramSlotTypes: Array<DynamoType>,
         val frameRegSlotCount: Int,
-        val maxArgStagingSlots: Int
+        val maxArgStagingSlots: Int,
+        val isLeafNoThrowNoAlloc: Boolean = false
     )
 
     private val slotById = LinkedHashMap<String, Int>(functions.size)
@@ -39,13 +40,12 @@ class NativeModuleCompileContext(
                 function = fn,
                 paramSlotTypes = summary.paramSlotTypes,
                 frameRegSlotCount = fn.registerCount,
-                maxArgStagingSlots = summary.maxArgStagingSlots
+                maxArgStagingSlots = summary.maxArgStagingSlots,
+                isLeafNoThrowNoAlloc = summary.isLeafNoThrowNoAlloc
             )
             descriptors.add(desc)
             slotById[fn.id] = slot
             if (nameCounts[fn.name] == 1 && fn.name !in slotById) {
-                slotByName[fn.name] = slot
-            } else if (fn.name !in slotByName) {
                 slotByName[fn.name] = slot
             }
         }
@@ -68,7 +68,8 @@ class NativeModuleCompileContext(
 
     private class InterfaceSummary(
         val paramSlotTypes: Array<DynamoType>,
-        val maxArgStagingSlots: Int
+        val maxArgStagingSlots: Int,
+        val isLeafNoThrowNoAlloc: Boolean
     )
 
     private fun analyzeFunctionInterface(fn: DynamoFunctionDecl): InterfaceSummary {
@@ -76,6 +77,15 @@ class NativeModuleCompileContext(
         var maxParamIdx = fn.params.size + fn.captureNames.size - 1
         val loadParamTypesByIdx = LinkedHashMap<Int, LinkedHashSet<DynamoRegisterClass>>()
         val loadParamFirstType = LinkedHashMap<Int, DynamoType>()
+
+        var hasAnyObjRef = false
+        for (r in 0 until fn.registerCount) {
+            if (DynamoRegisterClass.fromType(fn.registerTypes[r]) == DynamoRegisterClass.OBJ_REF) {
+                hasAnyObjRef = true
+                break
+            }
+        }
+        var leafNoThrowNoAlloc = !hasAnyObjRef && fn.tryRegions.isEmpty() && !fn.isGenerator && fn.captureNames.isEmpty()
 
         for (block in fn.blocks) {
             for (instr in block.instructions) {
@@ -92,6 +102,9 @@ class NativeModuleCompileContext(
                         loadParamFirstType[idx] = dstType
                     }
                 }
+                if (leafNoThrowNoAlloc && !isPureUnboxedNonThrowingOpcode(instr.opcode)) {
+                    leafNoThrowNoAlloc = false
+                }
             }
         }
 
@@ -104,6 +117,45 @@ class NativeModuleCompileContext(
                 else -> DynamoType.Dynamic
             }
         }
-        return InterfaceSummary(paramSlotTypes, maxArgStaging)
+        return InterfaceSummary(paramSlotTypes, maxArgStaging, leafNoThrowNoAlloc)
+    }
+
+    private fun isPureUnboxedNonThrowingOpcode(opcode: DynamoOpcode): Boolean = when (opcode) {
+        DynamoOpcode.NOP,
+        DynamoOpcode.MOVE,
+        DynamoOpcode.CONST_I32,
+        DynamoOpcode.CONST_I64,
+        DynamoOpcode.CONST_F64,
+        DynamoOpcode.CONST_BOOL,
+        DynamoOpcode.CONST_NULL,
+        DynamoOpcode.LOAD_PARAM,
+        DynamoOpcode.ADD_I64,
+        DynamoOpcode.SUB_I64,
+        DynamoOpcode.MUL_I64,
+        DynamoOpcode.NEG_I64,
+        DynamoOpcode.AND_I64,
+        DynamoOpcode.OR_I64,
+        DynamoOpcode.XOR_I64,
+        DynamoOpcode.SHL_I64,
+        DynamoOpcode.SHR_I64,
+        DynamoOpcode.USHR_I64,
+        DynamoOpcode.CMP_I64,
+        DynamoOpcode.ADD_F64,
+        DynamoOpcode.SUB_F64,
+        DynamoOpcode.MUL_F64,
+        DynamoOpcode.DIV_F64,
+        DynamoOpcode.NEG_F64,
+        DynamoOpcode.CMP_F64,
+        DynamoOpcode.CONV_I64_F64,
+        DynamoOpcode.CONV_F64_I64,
+        DynamoOpcode.CONV_I32_I64,
+        DynamoOpcode.CONV_I64_I32,
+        DynamoOpcode.JUMP,
+        DynamoOpcode.BRANCH_IF_TRUE,
+        DynamoOpcode.BRANCH_IF_FALSE,
+        DynamoOpcode.SWITCH_TABLE,
+        DynamoOpcode.RETURN,
+        DynamoOpcode.RETURN_VOID -> true
+        else -> false
     }
 }

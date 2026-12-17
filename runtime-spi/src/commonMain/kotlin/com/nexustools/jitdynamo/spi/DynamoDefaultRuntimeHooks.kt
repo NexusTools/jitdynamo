@@ -2,9 +2,12 @@ package com.nexustools.jitdynamo.spi
 
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
 import com.nexustools.jitdynamo.ir.DynamoType
 import kotlin.math.pow
+
+private val NOT_A_KOTLIN_FUNCTION = Any()
 
 private class DefaultCell(var value: Any?)
 
@@ -12,26 +15,42 @@ private class DefaultClosure(
     val function: DynamoFunctionDecl,
     val captures: Array<Any?>,
     val executor: (Array<Any?>) -> Any?
-) : DynamoCallable, (Array<Any?>) -> Any? {
-    override fun invoke(args: Array<Any?>): Any? = executor(args)
-
+) : DynamoCallable {
     override fun call(receiver: Any?, vararg args: Any?): Any? {
         val argArray = Array<Any?>(args.size) { i -> args[i] }
         return executor(argArray)
     }
+
+    override fun callArray(receiver: Any?, args: Array<Any?>): Any? = executor(args)
 }
 
 /**
  * Portable default [DynamoRuntimeHooks] implementation supporting arithmetic, comparisons,
  * unary operations, properties, indices, static storage, lexical environments, closures,
  * mutable cells, and exception handling across all KMP targets.
+ *
+ * The shared [INSTANCE] singleton is strictly read-only/stateless across callers; construct a
+ * fresh `DynamoDefaultRuntimeHooks()` when mutable environment, static, or expando state is needed.
  */
-open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
-    protected val env = LinkedHashMap<String, Any?>()
-    protected val statics = LinkedHashMap<String, Any?>()
-    protected val objectProps = LinkedHashMap<Any, MutableMap<String, Any?>>()
-    protected val listIndices = LinkedHashMap<Any, MutableMap<Any?, Any?>>()
-    protected val precompiledArtifactCache = LinkedHashMap<DynamoPrecompiledArtifactDescriptor, Any>()
+open class DynamoDefaultRuntimeHooks private constructor(
+    private val readOnly: Boolean
+) : DynamoRuntimeHooks {
+    constructor() : this(readOnly = false)
+
+    protected val env: MutableMap<String, Any?> = ConcurrentMutableMap()
+    protected val statics: MutableMap<String, Any?> = ConcurrentMutableMap()
+    protected val precompiledArtifactCache: MutableMap<DynamoPrecompiledArtifactDescriptor, Any> = ConcurrentMutableMap()
+    private val objectProps = WeakIdentityMap<Any, MutableMap<String, Any?>>()
+    private val listIndices = WeakIdentityMap<Any, MutableMap<Any?, Any?>>()
+
+    private fun requireMutable(operation: String, target: Any? = null) {
+        if (readOnly) {
+            throw DynamoException(
+                target,
+                "DynamoDefaultRuntimeHooks.INSTANCE is read-only ($operation); construct DynamoDefaultRuntimeHooks() for mutable state"
+            )
+        }
+    }
 
     override fun dynamicBinary(opcode: DynamoOpcode, left: Any?, right: Any?): Any? {
         val l = DynamoValueAdapter.toHostValue(left)
@@ -46,7 +65,7 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
                 DynamoOpcode.DYN_DIV -> a / b
                 DynamoOpcode.DYN_MOD -> a % b
                 DynamoOpcode.DYN_POW -> a.pow(b)
-                else -> throw UnsupportedOperationException("Unsupported floating binary opcode: $opcode")
+                else -> throw DynamoException(opcode, "Unsupported floating binary opcode: $opcode")
             }
         }
         val a = DynamoValueCodec.toLong(l)
@@ -63,7 +82,7 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
             DynamoOpcode.DYN_SHL -> a shl b.toInt()
             DynamoOpcode.DYN_SHR -> a shr b.toInt()
             DynamoOpcode.DYN_USHR -> a ushr b.toInt()
-            else -> throw UnsupportedOperationException("Unsupported binary opcode: $opcode")
+            else -> throw DynamoException(opcode, "Unsupported binary opcode: $opcode")
         }
     }
 
@@ -71,15 +90,65 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
         val l = DynamoValueAdapter.toHostValue(left)
         val r = DynamoValueAdapter.toHostValue(right)
         return when (opcode) {
-            DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_STRICT_EQ -> l == r
-            DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_NE -> l != r
-            DynamoOpcode.DYN_LT -> DynamoValueCodec.toDouble(l) < DynamoValueCodec.toDouble(r)
-            DynamoOpcode.DYN_LE -> DynamoValueCodec.toDouble(l) <= DynamoValueCodec.toDouble(r)
-            DynamoOpcode.DYN_GT -> DynamoValueCodec.toDouble(l) > DynamoValueCodec.toDouble(r)
-            DynamoOpcode.DYN_GE -> DynamoValueCodec.toDouble(l) >= DynamoValueCodec.toDouble(r)
-            DynamoOpcode.DYN_SPACESHIP -> DynamoValueCodec.toDouble(l).compareTo(DynamoValueCodec.toDouble(r))
-            else -> throw UnsupportedOperationException("Unsupported compare opcode: $opcode")
+            DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_STRICT_EQ -> valuesEqual(l, r)
+            DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_NE -> !valuesEqual(l, r)
+            DynamoOpcode.DYN_LT -> {
+                if (isFloatingNaN(l) || isFloatingNaN(r)) false else compareOrdered(l, r) < 0
+            }
+            DynamoOpcode.DYN_LE -> {
+                if (isFloatingNaN(l) || isFloatingNaN(r)) false else compareOrdered(l, r) <= 0
+            }
+            DynamoOpcode.DYN_GT -> {
+                if (isFloatingNaN(l) || isFloatingNaN(r)) false else compareOrdered(l, r) > 0
+            }
+            DynamoOpcode.DYN_GE -> {
+                if (isFloatingNaN(l) || isFloatingNaN(r)) false else compareOrdered(l, r) >= 0
+            }
+            DynamoOpcode.DYN_SPACESHIP -> compareOrdered(l, r)
+            else -> throw DynamoException(opcode, "Unsupported compare opcode: $opcode")
         }
+    }
+
+    private fun isIntegral64(value: Any?): Boolean =
+        value is Long || DynamoPlatformNumbers.isIntegral32OrSmaller(value) ||
+            value is UByte || value is UShort || value is UInt
+
+    private fun isFloatingNaN(value: Any?): Boolean =
+        (value is Double && value.isNaN()) || (value is Float && value.isNaN())
+
+    private fun valuesEqual(l: Any?, r: Any?): Boolean {
+        if (isIntegral64(l) && isIntegral64(r)) {
+            return DynamoValueCodec.toLong(l) == DynamoValueCodec.toLong(r)
+        }
+        return l == r
+    }
+
+    private fun compareOrdered(l: Any?, r: Any?): Int {
+        if (isIntegral64(l) && isIntegral64(r)) {
+            return DynamoValueCodec.toLong(l).compareTo(DynamoValueCodec.toLong(r))
+        }
+        if (isIntegral64(l) && DynamoPlatformNumbers.isFloatingPoint(r)) {
+            return compareLongToDouble(DynamoValueCodec.toLong(l), DynamoValueCodec.toDouble(r))
+        }
+        if (DynamoPlatformNumbers.isFloatingPoint(l) && isIntegral64(r)) {
+            val d = DynamoValueCodec.toDouble(l)
+            return if (d.isNaN()) 1 else -compareLongToDouble(DynamoValueCodec.toLong(r), d)
+        }
+        return DynamoValueCodec.toDouble(l).compareTo(DynamoValueCodec.toDouble(r))
+    }
+
+    private fun compareLongToDouble(l: Long, d: Double): Int {
+        if (d.isNaN()) return 1
+        if (d <= Long.MIN_VALUE.toDouble()) {
+            return if (d == Long.MIN_VALUE.toDouble() && l == Long.MIN_VALUE) 0 else 1
+        }
+        if (d >= 9223372036854775808.0) return -1
+        val dl = d.toLong()
+        val dlAsDouble = dl.toDouble()
+        if (d == dlAsDouble) return l.compareTo(dl)
+        val cmpInt = l.compareTo(dl)
+        if (cmpInt != 0) return cmpInt
+        return if (d > dlAsDouble) -1 else 1
     }
 
     override fun dynamicUnary(opcode: DynamoOpcode, value: Any?): Any? {
@@ -97,7 +166,7 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
             }
             DynamoOpcode.DYN_BIT_NOT -> DynamoValueCodec.toLong(v).inv()
             DynamoOpcode.DYN_NOT -> !isTruthy(v)
-            else -> throw UnsupportedOperationException("Unsupported unary opcode: $opcode")
+            else -> throw DynamoException(opcode, "Unsupported unary opcode: $opcode")
         }
     }
 
@@ -160,11 +229,15 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
                 if (slot >= 0) {
                     t.writeDynamoSlot(slot, value)
                 } else {
-                    objectProps.getOrPut(t) { LinkedHashMap() }[name] = value
+                    requireMutable("setProperty", name)
+                    objectProps.getOrPut(t) { ConcurrentMutableMap() }[name] = value
                 }
             }
             is MutableMap<*, *> -> (t as MutableMap<String, Any?>)[name] = value
-            else -> objectProps.getOrPut(t) { LinkedHashMap() }[name] = value
+            else -> {
+                requireMutable("setProperty", name)
+                objectProps.getOrPut(t) { ConcurrentMutableMap() }[name] = value
+            }
         }
     }
 
@@ -172,7 +245,10 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
         val t = DynamoValueAdapter.toHostValue(target) ?: return false
         return when (t) {
             is MutableMap<*, *> -> t.remove(name) != null
-            else -> objectProps[t]?.remove(name) != null
+            else -> {
+                requireMutable("deleteProperty", name)
+                objectProps[t]?.remove(name) != null
+            }
         }
     }
 
@@ -201,7 +277,10 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
             is LongArray -> t[DynamoValueCodec.toInt(index)] = DynamoValueCodec.toLong(value)
             is DoubleArray -> t[DynamoValueCodec.toInt(index)] = DynamoValueCodec.toDouble(value)
             is MutableMap<*, *> -> (t as MutableMap<Any?, Any?>)[DynamoValueAdapter.toHostValue(index)] = value
-            else -> listIndices.getOrPut(t) { LinkedHashMap() }[DynamoValueAdapter.toHostValue(index)] = value
+            else -> {
+                requireMutable("setIndex", index)
+                listIndices.getOrPut(t) { ConcurrentMutableMap() }[DynamoValueAdapter.toHostValue(index)] = value
+            }
         }
     }
 
@@ -219,39 +298,62 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
                 }
             }
             is MutableMap<*, *> -> t.remove(DynamoValueAdapter.toHostValue(index)) != null
-            else -> listIndices[t]?.remove(DynamoValueAdapter.toHostValue(index)) != null
+            else -> {
+                requireMutable("deleteIndex", index)
+                listIndices[t]?.remove(DynamoValueAdapter.toHostValue(index)) != null
+            }
         }
     }
 
     override fun getStatic(ownerAndMember: String): Any? = statics[ownerAndMember]
 
     override fun setStatic(ownerAndMember: String, value: Any?) {
+        requireMutable("setStatic", ownerAndMember)
         statics[ownerAndMember] = value
     }
 
     override fun callDirect(functionName: String, args: Array<Any?>): Any? {
-        throw UnsupportedOperationException("Unbound callDirect: $functionName")
+        throw DynamoException(functionName, "Unbound callDirect: $functionName")
     }
 
     override fun callMethod(receiver: Any?, methodName: String, args: Array<Any?>): Any? {
         val member = getProperty(receiver, methodName)
-        val callable = DynamoValueAdapter.toCallableOrNull(member)
-        if (callable != null) {
-            return callable.call(receiver, *args)
+        return invokeCalleeDirect(member, receiver, args)
+            ?: throw DynamoException(methodName, "Unbound callMethod: $methodName")
+    }
+
+    override fun callDynamic(callee: Any?, receiver: Any?, args: Array<Any?>): Any? =
+        invokeCalleeDirect(callee, receiver, args)
+            ?: throw DynamoException(callee, "Unbound callDynamic: $callee")
+
+    override fun construct(callee: Any?, args: Array<Any?>): Any? =
+        invokeCalleeDirect(callee, null, args)
+            ?: throw DynamoException(callee, "Unbound construct: $callee")
+
+    @Suppress("UNCHECKED_CAST")
+    private fun invokeCalleeDirect(callee: Any?, receiver: Any?, args: Array<Any?>): Any? {
+        var cur = callee
+        for (depth in 0 until 8) {
+            when (cur) {
+                null -> return null
+                is DynamoCallable -> return cur.callArray(receiver, args)
+                is DynamoForeignValue -> {
+                    val fc = cur.asForeignCallable()
+                    if (fc != null) return fc.callArray(receiver, args)
+                    val prim = cur.unwrapPrimitiveOrNull()
+                    if (prim != null && prim !== cur) {
+                        cur = prim
+                        continue
+                    }
+                    return null
+                }
+                else -> {
+                    val result = invokeKotlinFunctionDirect(cur, args, NOT_A_KOTLIN_FUNCTION)
+                    return if (result !== NOT_A_KOTLIN_FUNCTION) result else null
+                }
+            }
         }
-        throw UnsupportedOperationException("Unbound callMethod: $methodName")
-    }
-
-    override fun callDynamic(callee: Any?, receiver: Any?, args: Array<Any?>): Any? {
-        val callable = DynamoValueAdapter.toCallableOrNull(callee)
-            ?: throw UnsupportedOperationException("Unbound callDynamic: $callee")
-        return callable.call(receiver, *args)
-    }
-
-    override fun construct(callee: Any?, args: Array<Any?>): Any? {
-        val callable = DynamoValueAdapter.toCallableOrNull(callee)
-            ?: throw UnsupportedOperationException("Unbound construct: $callee")
-        return callable.call(null, *args)
+        return null
     }
 
     override fun newObject(className: String?): Any = LinkedHashMap<String, Any?>()
@@ -259,7 +361,7 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
     override fun newArray(elements: Array<Any?>): Any = elements.toMutableList()
 
     override fun newInstance(className: String, args: Array<Any?>): Any {
-        throw UnsupportedOperationException("Unbound newInstance: $className")
+        throw DynamoException(className, "Unbound newInstance: $className")
     }
 
     override fun createClosure(
@@ -287,10 +389,12 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
     override fun loadEnv(name: String): Any? = env[name]
 
     override fun storeEnv(name: String, value: Any?) {
+        requireMutable("storeEnv", name)
         env[name] = value
     }
 
     override fun defineEnv(name: String, value: Any?) {
+        requireMutable("defineEnv", name)
         env[name] = value
     }
 
@@ -310,17 +414,21 @@ open class DynamoDefaultRuntimeHooks : DynamoRuntimeHooks {
     override fun awaitValue(value: Any?): Any? = value
 
     override fun resolvePrecompiledArtifact(descriptor: DynamoPrecompiledArtifactDescriptor): Any {
-        precompiledArtifactCache[descriptor]?.let { return it }
+        if (!readOnly) {
+            precompiledArtifactCache[descriptor]?.let { return it }
+        }
         val resolved: Any = when {
             descriptor.payload.isNotEmpty() -> LinkedHashMap(descriptor.payload)
             descriptor.binaryPayload.isNotEmpty() -> descriptor.binaryPayload.copyOf()
             else -> descriptor
         }
-        precompiledArtifactCache[descriptor] = resolved
+        if (!readOnly) {
+            precompiledArtifactCache[descriptor] = resolved
+        }
         return resolved
     }
 
     companion object {
-        val INSTANCE: DynamoDefaultRuntimeHooks = DynamoDefaultRuntimeHooks()
+        val INSTANCE: DynamoDefaultRuntimeHooks = DynamoDefaultRuntimeHooks(readOnly = true)
     }
 }

@@ -659,6 +659,18 @@ val dynamoInterpreterCoverageTestSuite = jestSuite("DynamoInterpreterCoverageTes
         }.toThrow(ArithmeticException::class)
         expect(interpreter.findCompiledFunction("raw_div_zero")).toBeNotNull()
 
+        val rawRemZero = DynamoIrBuilder("raw_rem_zero", returnType = DynamoType.I64).apply {
+            val rA = allocReg(DynamoType.I64)
+            val rB = allocReg(DynamoType.I64)
+            constI64(rA, 10L)
+            constI64(rB, 0L)
+            remI64(rA, rA, rB)
+            ret(rA)
+        }.build()
+        expect {
+            interpreter.execute(rawRemZero)
+        }.toThrow(ArithmeticException::class)
+
         // Generator via compileFunction + O3 compileFunction cache hit
         val genFn = DynamoIrBuilder("cov_gen", returnType = DynamoType.Dynamic, isGenerator = true).apply {
             val rV = allocReg(DynamoType.I64)
@@ -763,9 +775,9 @@ val dynamoInterpreterCoverageTestSuite = jestSuite("DynamoInterpreterCoverageTes
         }.build()
         expect {
             freshInterpreter.execute(missingClosureFn)
-        }.toThrow(IllegalStateException::class)
+        }.toThrow(DynamoException::class)
 
-        // 4. GUARD_TYPE without typeArg throws IllegalStateException (line 676)
+        // 4. GUARD_TYPE without typeArg throws DynamoException
         val badGuardFn = DynamoFunctionDecl(
             id = "bad_guard",
             name = "bad_guard",
@@ -790,7 +802,7 @@ val dynamoInterpreterCoverageTestSuite = jestSuite("DynamoInterpreterCoverageTes
         )
         expect {
             freshInterpreter.execute(badGuardFn)
-        }.toThrow(IllegalStateException::class)
+        }.toThrow(DynamoException::class)
 
         // 5. Pure try-finally (catchBlock == finallyBlock) throwing from try: both without and with CATCH_EXCEPTION (lines 972-976)
         val pureFinallyThrowFn = DynamoIrBuilder("pure_fin_throw", returnType = DynamoType.Void).apply {

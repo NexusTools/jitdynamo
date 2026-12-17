@@ -4,7 +4,7 @@ package com.nexustools.jitdynamo.native
  * Pure-Kotlin x86_64 machine-code assembler emitting real REX, ModR/M, SIB, displacement,
  * immediate, and PC-relative branch encodings into a [NativeCodeBuffer].
  */
-class X86_64Assembler(val buffer: NativeCodeBuffer = NativeCodeBuffer()) {
+internal class X86_64Assembler(val buffer: NativeCodeBuffer = NativeCodeBuffer()) {
 
     fun createLabel(name: String? = null): NativeLabel = buffer.createLabel(name)
 

@@ -20,24 +20,45 @@ class DynamoCfgSimplifierPass(
     fun runModule(module: DynamoModule): DynamoModule =
         module.rewriteAllFunctions(::run)
 
+    internal fun runModuleTracked(module: DynamoModule): Pair<DynamoModule, Int> {
+        var blocksSimplified = 0
+        val updated = module.rewriteAllFunctions { fn ->
+            val next = run(fn)
+            if (next !== fn) {
+                val delta = fn.blocks.size - next.blocks.size
+                if (delta > 0) blocksSimplified += delta
+            }
+            next
+        }
+        return updated to blocksSimplified
+    }
+
     fun run(fn: DynamoFunctionDecl): DynamoFunctionDecl {
         if (fn.blocks.isEmpty()) return fn
 
         var blocks = fn.blocks
         var tryRegions = fn.tryRegions
+        var changed = false
 
         if (foldIdenticalBranches) {
-            blocks = blocks.map { foldBranchesInBlock(it) }
+            val folded = mapListPreservingIdentity(blocks, ::foldBranchesInBlock)
+            if (folded !== blocks) {
+                blocks = folded
+                changed = true
+            }
         }
 
         if (threadJumps) {
             val threaded = threadEmptyJumpTrampolines(blocks, tryRegions)
-            blocks = threaded.first
-            tryRegions = threaded.second
+            if (threaded != null) {
+                blocks = threaded.first
+                tryRegions = threaded.second
+                changed = true
+            }
         }
 
         if (pruneEmptyTryRegions && tryRegions.isNotEmpty()) {
-            tryRegions = tryRegions.filter { region ->
+            val filtered = tryRegions.filter { region ->
                 if (region.finallyBlock >= 0) return@filter true
                 var hasThrowingInstr = false
                 for (b in region.tryStartBlock..region.tryEndBlock) {
@@ -48,13 +69,24 @@ class DynamoCfgSimplifierPass(
                 }
                 hasThrowingInstr
             }
+            if (filtered.size != tryRegions.size) {
+                tryRegions = filtered
+                changed = true
+            }
         }
 
         if (mergeLinearBlocks) {
-            blocks = mergeLinearChains(blocks, tryRegions)
+            val merged = mergeLinearChains(blocks, tryRegions)
+            if (merged !== blocks) {
+                blocks = merged
+                changed = true
+            }
         }
 
         val compacted = compactReachableBlocks(blocks, tryRegions)
+        if (compacted == null) {
+            return if (!changed) fn else fn.copy(blocks = blocks, tryRegions = tryRegions)
+        }
         return fn.copy(blocks = compacted.first, tryRegions = compacted.second)
     }
 
@@ -105,13 +137,14 @@ class DynamoCfgSimplifierPass(
     private fun threadEmptyJumpTrampolines(
         blocks: List<DynamoBasicBlock>,
         tryRegions: List<DynamoTryRegion>
-    ): Pair<List<DynamoBasicBlock>, List<DynamoTryRegion>> {
+    ): Pair<List<DynamoBasicBlock>, List<DynamoTryRegion>>? {
         val tryHandlers = HashSet<Int>()
         for (region in tryRegions) {
             if (region.catchBlock >= 0) tryHandlers.add(region.catchBlock)
             if (region.finallyBlock >= 0) tryHandlers.add(region.finallyBlock)
         }
         val trampolineTarget = IntArray(blocks.size) { -1 }
+        var hasAnyTrampoline = false
         for (b in blocks.indices) {
             if (b in tryHandlers) continue
             val instrs = blocks[b].instructions
@@ -129,9 +162,11 @@ class DynamoCfgSimplifierPass(
                     activeTryRegionSet(b, tryRegions) == activeTryRegionSet(term.targetBlock, tryRegions)
                 ) {
                     trampolineTarget[b] = term.targetBlock
+                    hasAnyTrampoline = true
                 }
             }
         }
+        if (!hasAnyTrampoline) return null
 
         fun resolve(start: Int): Int {
             if (start !in blocks.indices) return start
@@ -144,8 +179,9 @@ class DynamoCfgSimplifierPass(
         }
 
         val resolvedAll = IntArray(blocks.size) { i -> resolve(i) }
-        val newBlocks = blocks.map { block ->
-            val newInstrs = block.instructions.map { instr ->
+        var anyChanged = false
+        val newBlocks = mapListPreservingIdentity(blocks) { block ->
+            val newInstrs = mapListPreservingIdentity(block.instructions) { instr ->
                 when (instr.opcode) {
                     DynamoOpcode.JUMP -> {
                         val t = resolvedAll[instr.targetBlock]
@@ -196,108 +232,117 @@ class DynamoCfgSimplifierPass(
                     else -> instr
                 }
             }
-            block.copy(instructions = newInstrs)
+            if (newInstrs !== block.instructions) {
+                anyChanged = true
+                block.copy(instructions = newInstrs)
+            } else {
+                block
+            }
         }
 
-        val newTryRegions = tryRegions.map { region ->
+        val newTryRegions = mapListPreservingIdentity(tryRegions) { region ->
             val nc = if (region.catchBlock in resolvedAll.indices) resolvedAll[region.catchBlock] else region.catchBlock
             val nf = if (region.finallyBlock in resolvedAll.indices) resolvedAll[region.finallyBlock] else region.finallyBlock
             if (nc != region.catchBlock || nf != region.finallyBlock) {
+                anyChanged = true
                 region.copy(catchBlock = nc, finallyBlock = nf)
             } else {
                 region
             }
         }
-        return newBlocks to newTryRegions
+        return if (!anyChanged) null else newBlocks to newTryRegions
     }
 
     private fun mergeLinearChains(
         blocksInput: List<DynamoBasicBlock>,
         tryRegions: List<DynamoTryRegion>
     ): List<DynamoBasicBlock> {
-        val blocks = blocksInput.toMutableList()
+        var blocks: MutableList<DynamoBasicBlock>? = null
         val tryHandlers = HashSet<Int>()
         for (r in tryRegions) {
             if (r.catchBlock >= 0) tryHandlers.add(r.catchBlock)
             if (r.finallyBlock >= 0) tryHandlers.add(r.finallyBlock)
         }
 
-        val retired = BooleanArray(blocks.size)
+        val retired = BooleanArray(blocksInput.size)
         var changed = true
         while (changed) {
             changed = false
-            val reachable = BooleanArray(blocks.size)
+            val activeBlocks = blocks ?: blocksInput
+            val reachable = BooleanArray(activeBlocks.size)
             val q = ArrayDeque<Int>()
-            if (blocks.isNotEmpty() && !retired[0]) {
+            if (activeBlocks.isNotEmpty() && !retired[0]) {
                 reachable[0] = true
                 q.addLast(0)
             }
             while (q.isNotEmpty()) {
                 val cur = q.removeFirst()
-                for (s in blocks[cur].allSuccessorIds()) {
-                    if (s in blocks.indices && !retired[s] && !reachable[s]) {
+                activeBlocks[cur].forEachAllSuccessorId { s ->
+                    if (s in activeBlocks.indices && !retired[s] && !reachable[s]) {
                         reachable[s] = true
                         q.addLast(s)
                     }
                 }
                 for (region in tryRegions) {
                     if (cur in region.tryStartBlock..region.tryEndBlock) {
-                        if (region.catchBlock in blocks.indices && !retired[region.catchBlock] && !reachable[region.catchBlock]) {
+                        if (region.catchBlock in activeBlocks.indices && !retired[region.catchBlock] && !reachable[region.catchBlock]) {
                             reachable[region.catchBlock] = true
                             q.addLast(region.catchBlock)
                         }
-                        if (region.finallyBlock in blocks.indices && !retired[region.finallyBlock] && !reachable[region.finallyBlock]) {
+                        if (region.finallyBlock in activeBlocks.indices && !retired[region.finallyBlock] && !reachable[region.finallyBlock]) {
                             reachable[region.finallyBlock] = true
                             q.addLast(region.finallyBlock)
                         }
                     }
                 }
             }
-            val predCount = IntArray(blocks.size)
-            for (b in blocks.indices) {
+            val predCount = IntArray(activeBlocks.size)
+            for (b in activeBlocks.indices) {
                 if (retired[b] || !reachable[b]) continue
-                for (s in blocks[b].allSuccessorIds()) {
-                    if (s in blocks.indices && !retired[s]) {
+                activeBlocks[b].forEachAllSuccessorId { s ->
+                    if (s in activeBlocks.indices && !retired[s]) {
                         predCount[s]++
                     }
                 }
             }
 
-            for (a in blocks.indices) {
+            for (a in activeBlocks.indices) {
                 if (retired[a] || !reachable[a]) continue
-                val aInstrs = blocks[a].instructions
+                val aInstrs = activeBlocks[a].instructions
                 val term = aInstrs.lastOrNull() ?: continue
                 if (term.opcode != DynamoOpcode.JUMP) continue
                 val b = term.targetBlock
-                if (b == a || b !in blocks.indices || retired[b]) continue
+                if (b == a || b !in activeBlocks.indices || retired[b]) continue
                 if (b == 0 || b in tryHandlers || predCount[b] != 1) continue
                 if (activeTryRegionSet(a, tryRegions) != activeTryRegionSet(b, tryRegions)) continue
 
-                val merged = ArrayList<DynamoInstruction>(aInstrs.size + blocks[b].instructions.size)
+                val mutableBlocks = blocks ?: activeBlocks.toMutableList().also { blocks = it }
+                val merged = ArrayList<DynamoInstruction>(aInstrs.size + mutableBlocks[b].instructions.size)
                 for (i in 0 until aInstrs.lastIndex) {
                     val ins = aInstrs[i]
                     if (ins.opcode != DynamoOpcode.NOP) merged.add(ins)
                 }
-                for (i in blocks[b].instructions.indices) {
-                    val ins = blocks[b].instructions[i]
-                    if (ins.opcode != DynamoOpcode.NOP || i == blocks[b].instructions.lastIndex) {
+                val bInstrs = mutableBlocks[b].instructions
+                for (i in bInstrs.indices) {
+                    val ins = bInstrs[i]
+                    if (ins.opcode != DynamoOpcode.NOP || i == bInstrs.lastIndex) {
                         merged.add(ins)
                     }
                 }
-                blocks[a] = blocks[a].copy(instructions = merged)
+                mutableBlocks[a] = mutableBlocks[a].copy(instructions = merged)
                 retired[b] = true
                 changed = true
                 break
             }
         }
 
-        return blocks
+        return blocks ?: blocksInput
     }
 
     private fun compactReachableBlocks(
         blocks: List<DynamoBasicBlock>,
         tryRegions: List<DynamoTryRegion>
-    ): Pair<List<DynamoBasicBlock>, List<DynamoTryRegion>> {
+    ): Pair<List<DynamoBasicBlock>, List<DynamoTryRegion>>? {
         val reachable = BooleanArray(blocks.size)
         val queue = ArrayDeque<Int>()
         if (blocks.isNotEmpty()) {
@@ -306,7 +351,7 @@ class DynamoCfgSimplifierPass(
         }
         while (queue.isNotEmpty()) {
             val b = queue.removeFirst()
-            for (succ in blocks[b].allSuccessorIds()) {
+            blocks[b].forEachAllSuccessorId { succ ->
                 if (succ in blocks.indices && !reachable[succ]) {
                     reachable[succ] = true
                     queue.addLast(succ)
@@ -328,10 +373,32 @@ class DynamoCfgSimplifierPass(
 
         val oldToNew = IntArray(blocks.size) { -1 }
         var nextId = 0
+        var hasUnreachableOrReorder = false
         for (i in blocks.indices) {
             if (reachable[i]) {
+                if (nextId != i || blocks[i].id != nextId) {
+                    hasUnreachableOrReorder = true
+                }
                 oldToNew[i] = nextId++
+            } else {
+                hasUnreachableOrReorder = true
             }
+        }
+
+        var hasInlineNops = false
+        for (b in blocks) {
+            val instrs = b.instructions
+            for (i in 0 until instrs.lastIndex) {
+                if (instrs[i].opcode == DynamoOpcode.NOP) {
+                    hasInlineNops = true
+                    break
+                }
+            }
+            if (hasInlineNops) break
+        }
+
+        if (!hasUnreachableOrReorder && !hasInlineNops) {
+            return null
         }
 
         val compactedBlocks = buildList {

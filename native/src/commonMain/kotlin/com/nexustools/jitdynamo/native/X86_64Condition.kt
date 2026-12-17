@@ -3,7 +3,7 @@ package com.nexustools.jitdynamo.native
 /**
  * x86_64 Jcc / SETcc condition codes (low 4 bits of opcode).
  */
-enum class X86_64Condition(val code: Int) {
+internal enum class X86_64Condition(val code: Int) {
     B(0x2),
     AE(0x3),
     E(0x4),

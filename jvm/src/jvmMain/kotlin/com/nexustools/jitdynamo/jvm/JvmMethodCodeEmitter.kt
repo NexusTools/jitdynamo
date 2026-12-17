@@ -89,7 +89,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         var newPad: Int = 0
     }
 
-    data class ModuleCompileContext(
+    internal data class ModuleCompileContext(
         val classesByName: Map<String, DynamoClassDecl> = emptyMap(),
         val interfacesByName: Map<String, DynamoInterfaceDecl> = emptyMap(),
         val enumsByName: Map<String, DynamoEnumDecl> = emptyMap(),
@@ -139,7 +139,14 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
     ) {
         val jumpTrampolines = HashMap<Int, Label>()
         var returnTrampoline: Label? = null
+        var epilogueReferenced: Boolean = false
     }
+
+    private data class RethrowSpan(
+        val startLabel: Label,
+        val endLabel: Label,
+        val enclosingRegions: List<Pair<Int, Boolean>>
+    )
 
     private val code = ByteArrayOutputStream()
     private val boundLabels = ArrayList<Label>()
@@ -274,6 +281,19 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
     fun emitFstore(slot: Int) = emitVarInsn(0x38, 0x43, slot)
     fun emitDstore(slot: Int) = emitVarInsn(0x39, 0x47, slot)
     fun emitAstore(slot: Int) = emitVarInsn(0x3A, 0x4B, slot)
+
+    fun emitIinc(slot: Int, increment: Int = 1) {
+        if (slot in 0..0xFF && increment in Byte.MIN_VALUE..Byte.MAX_VALUE) {
+            emitOp(0x84) // iinc
+            code.write(slot)
+            code.write(increment and 0xFF)
+        } else {
+            emitOp(0xC4) // wide
+            emitOp(0x84)
+            writeU2(slot)
+            writeU2(increment and 0xFFFF)
+        }
+    }
 
     private fun emitVarInsn(baseOp: Int, shortBaseOp: Int, slot: Int) {
         if (slot in 0..3) {
@@ -451,7 +471,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
 
     // ---- IR Function Lowering ----
 
-    fun emitFunctionBody(
+    internal fun emitFunctionBody(
         fn: DynamoFunctionDecl,
         moduleContext: ModuleCompileContext,
         constructorSuperClassInternal: String? = null,
@@ -482,7 +502,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         val backEdgeTargetBlocks = computeBackEdgeTargetBlocks(fn, emittedBlockIds)
 
         val alwaysThisRegs = computeAlwaysThisRegisters(fn)
-        val needsHooks = backEdgeTargetBlocks.isNotEmpty() || functionNeedsHooks(fn, moduleContext, alwaysThisRegs)
+        val needsHooks = functionNeedsHooks(fn, moduleContext, alwaysThisRegs)
         val hooksSlot = if (needsHooks) nextSlot++ else -1
         val loopBackEdgeSlot = if (backEdgeTargetBlocks.isNotEmpty()) nextSlot++ else -1
         val pendingExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
@@ -650,6 +670,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                     owningFinally.exitTargetIndexByBlock[targetBlock] = owningFinally.exitTargets.size
                     owningFinally.exitTargets.add(targetBlock)
                 }
+                owningFinally.epilogueReferenced = true
                 return owningFinally.epilogueLabel
             }
             val exiting = findExitingFinally(fromBlock, targetBlock) ?: return blockLabels[targetBlock]
@@ -677,6 +698,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             for (instr in block.instructions) {
                 if (instr.line > 0) recordLine(instr.line)
                 if (owningFinally != null && instr.opcode == DynamoOpcode.RETURN_VOID) {
+                    owningFinally.epilogueReferenced = true
                     emitGoto(owningFinally.epilogueLabel)
                 } else if (owningFinally != null && instr.opcode == DynamoOpcode.RETURN) {
                     val outerFinally = findEnclosingFinallyForRegion(owningFinally)
@@ -750,11 +772,6 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         }
 
         // 4. Emit finally trampolines and epilogues (plus nested rethrow tracking)
-        data class RethrowSpan(
-            val startLabel: Label,
-            val endLabel: Label,
-            val enclosingRegions: List<Pair<Int, Boolean>>
-        )
         val rethrowSpans = ArrayList<RethrowSpan>()
 
         for (state in finallyStates) {
@@ -773,7 +790,8 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                 emitGoto(blockLabels[state.region.finallyBlock])
             }
 
-            // Epilogue for `state.region.finallyBlock`
+            // Epilogue for `state.region.finallyBlock` (only emit if referenced by RETURN_VOID so dead bytecode never breaks verification)
+            if (!state.epilogueReferenced) continue
             mark(state.epilogueLabel)
             val notRethrowLbl = newLabel()
             val notReturnLbl = newLabel()
@@ -874,6 +892,40 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         }
 
         // 5. Emit contiguous exception-handler dispatch chains (innermost-first) AFTER normal & finally blocks
+        emitTryCatchDispatchChains(
+            fn = fn,
+            sortedRegions = sortedRegions,
+            reachableBlocks = reachableBlocks,
+            emittedBlockIds = emittedBlockIds,
+            blockLabels = blockLabels,
+            blockEndLabels = blockEndLabels,
+            regSlots = regSlots,
+            effectiveRegTypes = effectiveRegTypes,
+            hooksSlot = hooksSlot,
+            pendingExSlot = pendingExSlot,
+            tempExSlot = tempExSlot,
+            finallyByRegionIdx = finallyByRegionIdx,
+            rethrowSpans = rethrowSpans,
+            moduleContext = moduleContext
+        )
+    }
+
+    private fun emitTryCatchDispatchChains(
+        fn: DynamoFunctionDecl,
+        sortedRegions: List<DynamoTryRegion>,
+        reachableBlocks: BooleanArray,
+        emittedBlockIds: List<Int>,
+        blockLabels: Array<Label>,
+        blockEndLabels: Array<Label>,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        hooksSlot: Int,
+        pendingExSlot: Int,
+        tempExSlot: Int,
+        finallyByRegionIdx: Map<Int, FinallyRegionState>,
+        rethrowSpans: List<RethrowSpan>,
+        moduleContext: ModuleCompileContext
+    ) {
         if (fn.tryRegions.isNotEmpty()) {
             data class CatchRequirement(
                 val regionIndex: Int,
@@ -1082,7 +1134,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         }
     }
 
-    fun emitGeneratorWrapperAndStep(
+    internal fun emitGeneratorWrapperAndStep(
         fn: DynamoFunctionDecl,
         stepMethodName: String,
         hasCapturesParam: Boolean = fn.captureNames.isNotEmpty()
@@ -1118,7 +1170,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         emitOp(0xB0) // areturn
     }
 
-    fun emitGeneratorStepBody(
+    internal fun emitGeneratorStepBody(
         fn: DynamoFunctionDecl,
         moduleContext: ModuleCompileContext
     ) {
@@ -1327,6 +1379,26 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                 }
             }
             mark(blockEndLabels[bId])
+        }
+
+        if (fn.tryRegions.isNotEmpty()) {
+            val sortedRegions = fn.tryRegions.sortedBy { it.tryEndBlock - it.tryStartBlock }
+            emitTryCatchDispatchChains(
+                fn = fn,
+                sortedRegions = sortedRegions,
+                reachableBlocks = reachableBlocks,
+                emittedBlockIds = emittedBlockIds,
+                blockLabels = blockLabels,
+                blockEndLabels = blockEndLabels,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                hooksSlot = hooksSlot,
+                pendingExSlot = pendingExSlot,
+                tempExSlot = tempExSlot,
+                finallyByRegionIdx = emptyMap(),
+                rethrowSpans = emptyList(),
+                moduleContext = moduleContext
+            )
         }
     }
 
@@ -1681,8 +1753,18 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                         "dexDynBinary",
                         "(Ljava/lang/Class;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
                     )
+                    storeBoxed(instr.dst)
                 } else {
-                    val callDesc = emitSpecializedDynPairOperands(instr.srcA, instr.srcB, effectiveRegTypes, regSlots, ::loadBoxed)
+                    val dstType = if (instr.dst >= 0) effectiveRegTypes[instr.dst] else DynamoType.Dynamic
+                    val (callDesc, resultType) = emitSpecializedDynBinaryOperands(
+                        opcode = instr.opcode,
+                        srcA = instr.srcA,
+                        srcB = instr.srcB,
+                        dstType = dstType,
+                        effectiveRegTypes = effectiveRegTypes,
+                        regSlots = regSlots,
+                        loadBoxed = ::loadBoxed
+                    )
                     emitInvokeDynamic(
                         bsmOwnerInternalName = JvmDynamoBootstrapMethods.INTERNAL_NAME,
                         bsmMethodName = "bootstrapDynOp",
@@ -1691,8 +1773,8 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                         callSiteName = instr.opcode.name,
                         callSiteDescriptor = callDesc
                     )
+                    storeFromType(instr.dst, resultType)
                 }
-                storeBoxed(instr.dst)
             }
 
             DynamoOpcode.DYN_CONCAT -> {
@@ -1739,8 +1821,18 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                         "dexDynCompare",
                         "(Ljava/lang/Class;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
                     )
+                    storeBoxed(instr.dst)
                 } else {
-                    val callDesc = emitSpecializedDynPairOperands(instr.srcA, instr.srcB, effectiveRegTypes, regSlots, ::loadBoxed)
+                    val dstType = if (instr.dst >= 0) effectiveRegTypes[instr.dst] else DynamoType.Dynamic
+                    val (callDesc, resultType) = emitSpecializedDynCompareOperands(
+                        opcode = instr.opcode,
+                        srcA = instr.srcA,
+                        srcB = instr.srcB,
+                        dstType = dstType,
+                        effectiveRegTypes = effectiveRegTypes,
+                        regSlots = regSlots,
+                        loadBoxed = ::loadBoxed
+                    )
                     emitInvokeDynamic(
                         bsmOwnerInternalName = JvmDynamoBootstrapMethods.INTERNAL_NAME,
                         bsmMethodName = "bootstrapDynOp",
@@ -1749,8 +1841,8 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                         callSiteName = instr.opcode.name,
                         callSiteDescriptor = callDesc
                     )
+                    storeFromType(instr.dst, resultType)
                 }
-                storeBoxed(instr.dst)
             }
 
             DynamoOpcode.DYN_NEG,
@@ -2512,27 +2604,72 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         }
     }
 
-    private inline fun emitSpecializedDynPairOperands(
+    private inline fun emitSpecializedDynBinaryOperands(
+        opcode: DynamoOpcode,
         srcA: Int,
         srcB: Int,
+        dstType: DynamoType,
         effectiveRegTypes: Array<DynamoType>,
         regSlots: IntArray,
         loadBoxed: (Int) -> Unit
-    ): String {
+    ): Pair<String, DynamoType> {
         val typeA = effectiveRegTypes[srcA]
         val typeB = effectiveRegTypes[srcB]
         return if (typeA == DynamoType.I64 && typeB == DynamoType.I64) {
             loadRegSlot(regSlots[srcA], DynamoType.I64)
             loadRegSlot(regSlots[srcB], DynamoType.I64)
-            "(JJ)Ljava/lang/Object;"
+            when {
+                opcode == DynamoOpcode.DYN_POW && dstType == DynamoType.F64 -> "(JJ)D" to DynamoType.F64
+                opcode != DynamoOpcode.DYN_POW && dstType == DynamoType.I64 -> "(JJ)J" to DynamoType.I64
+                else -> "(JJ)Ljava/lang/Object;" to DynamoType.Dynamic
+            }
         } else if (typeA == DynamoType.F64 && typeB == DynamoType.F64) {
             loadRegSlot(regSlots[srcA], DynamoType.F64)
             loadRegSlot(regSlots[srcB], DynamoType.F64)
-            "(DD)Ljava/lang/Object;"
+            if (dstType == DynamoType.F64 && opcode in FLOAT_BINARY_OPCODES) {
+                "(DD)D" to DynamoType.F64
+            } else {
+                "(DD)Ljava/lang/Object;" to DynamoType.Dynamic
+            }
         } else {
             loadBoxed(srcA)
             loadBoxed(srcB)
-            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" to DynamoType.Dynamic
+        }
+    }
+
+    private inline fun emitSpecializedDynCompareOperands(
+        opcode: DynamoOpcode,
+        srcA: Int,
+        srcB: Int,
+        dstType: DynamoType,
+        effectiveRegTypes: Array<DynamoType>,
+        regSlots: IntArray,
+        loadBoxed: (Int) -> Unit
+    ): Pair<String, DynamoType> {
+        val typeA = effectiveRegTypes[srcA]
+        val typeB = effectiveRegTypes[srcB]
+        val isSpaceship = opcode == DynamoOpcode.DYN_SPACESHIP
+        return if (typeA == DynamoType.I64 && typeB == DynamoType.I64) {
+            loadRegSlot(regSlots[srcA], DynamoType.I64)
+            loadRegSlot(regSlots[srcB], DynamoType.I64)
+            if (!isSpaceship && dstType == DynamoType.Bool) {
+                "(JJ)Z" to DynamoType.Bool
+            } else {
+                "(JJ)Ljava/lang/Object;" to DynamoType.Dynamic
+            }
+        } else if (typeA == DynamoType.F64 && typeB == DynamoType.F64) {
+            loadRegSlot(regSlots[srcA], DynamoType.F64)
+            loadRegSlot(regSlots[srcB], DynamoType.F64)
+            if (!isSpaceship && dstType == DynamoType.Bool) {
+                "(DD)Z" to DynamoType.Bool
+            } else {
+                "(DD)Ljava/lang/Object;" to DynamoType.Dynamic
+            }
+        } else {
+            loadBoxed(srcA)
+            loadBoxed(srcB)
+            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" to DynamoType.Dynamic
         }
     }
 
@@ -2992,7 +3129,9 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         }
         return try {
             Class.forName(binaryName, false, JvmMethodCodeEmitter::class.java.classLoader)
-        } catch (_: Throwable) {
+        } catch (_: ClassNotFoundException) {
+            null
+        } catch (_: LinkageError) {
             null
         }
     }
@@ -3338,16 +3477,22 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
     }
 
     private fun emitLoopBackEdgeCheck(counterSlot: Int, hooksSlot: Int) {
+        emitIinc(counterSlot, 1)
         emitIload(counterSlot)
-        emitIconst(1)
-        emitOp(0x60) // iadd
-        emitOp(0x59) // dup
-        emitIstore(counterSlot)
         emitIconst(0xFF)
         emitOp(0x7E) // iand
         val skipLbl = newLabel()
         emitIfne(skipLbl)
-        emitAload(hooksSlot)
+        if (hooksSlot >= 0) {
+            emitAload(hooksSlot)
+        } else {
+            emitLdcClass(ownerInternalName)
+            emitInvokeStatic(
+                JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                "resolveHooks",
+                "(Ljava/lang/Class;)Lcom/nexustools/jitdynamo/spi/DynamoRuntimeHooks;"
+            )
+        }
         emitInvokeInterface(HOOKS_INTERNAL, "onLoopBackEdge", "()V")
         mark(skipLbl)
     }
@@ -3779,5 +3924,13 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
 
     companion object {
         private const val HOOKS_INTERNAL = "com/nexustools/jitdynamo/spi/DynamoRuntimeHooks"
+        private val FLOAT_BINARY_OPCODES = setOf(
+            DynamoOpcode.DYN_ADD,
+            DynamoOpcode.DYN_SUB,
+            DynamoOpcode.DYN_MUL,
+            DynamoOpcode.DYN_DIV,
+            DynamoOpcode.DYN_MOD,
+            DynamoOpcode.DYN_POW
+        )
     }
 }

@@ -14,10 +14,22 @@ import com.nexustools.jitdynamo.ir.DynamoType
  */
 class DynamoTailCallOptimizerPass {
     fun runModule(module: DynamoModule): DynamoModule =
-        module.rewriteAllFunctions(::run)
+        runModuleTracked(module).first
 
-    fun run(fn: DynamoFunctionDecl): DynamoFunctionDecl {
-        if (fn.blocks.isEmpty() || fn.isAsync || fn.isGenerator) return fn
+    internal fun runModuleTracked(module: DynamoModule): Pair<DynamoModule, Int> {
+        var totalEliminated = 0
+        val updated = module.rewriteAllFunctions { fn ->
+            val (nextFn, count) = runTracked(fn)
+            totalEliminated += count
+            nextFn
+        }
+        return updated to totalEliminated
+    }
+
+    fun run(fn: DynamoFunctionDecl): DynamoFunctionDecl = runTracked(fn).first
+
+    private fun runTracked(fn: DynamoFunctionDecl): Pair<DynamoFunctionDecl, Int> {
+        if (fn.blocks.isEmpty() || fn.isAsync || fn.isGenerator) return fn to 0
 
         // Find all self-recursive tail calls outside try regions.
         val tailCallBlocks = ArrayList<Pair<Int, Int>>() // (blockIdx, callInstrIdx)
@@ -36,7 +48,7 @@ class DynamoTailCallOptimizerPass {
             }
         }
 
-        if (tailCallBlocks.isEmpty()) return fn
+        if (tailCallBlocks.isEmpty()) return fn to 0
 
         // Determine maximum parameter index referenced by LOAD_PARAM or tail-call argRegs.
         var maxParamIndex = fn.params.lastIndex
@@ -146,7 +158,7 @@ class DynamoTailCallOptimizerPass {
             tryRegions = newTryRegions,
             registerCount = regTypes.size,
             registerTypes = regTypes
-        )
+        ) to tailCallBlocks.size
     }
 
     private fun rewriteLoadParamAndTargets(

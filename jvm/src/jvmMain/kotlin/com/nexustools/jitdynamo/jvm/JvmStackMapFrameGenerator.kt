@@ -7,7 +7,7 @@ import java.io.DataOutputStream
  * Computes JVMS v55 `StackMapTable` frames, `max_stack`, and `max_locals` via
  * abstract bytecode dataflow analysis so emitted methods pass strict `-Xverify:all`.
  */
-class JvmStackMapFrameGenerator @JvmOverloads constructor(
+internal class JvmStackMapFrameGenerator @JvmOverloads constructor(
     private val ownerInternalName: String,
     private val methodName: String,
     private val methodDescriptor: String,
@@ -792,7 +792,9 @@ class JvmStackMapFrameGenerator @JvmOverloads constructor(
         }
         return try {
             Class.forName(binaryName, false, JvmStackMapFrameGenerator::class.java.classLoader)
-        } catch (_: Throwable) {
+        } catch (_: ClassNotFoundException) {
+            null
+        } catch (_: LinkageError) {
             null
         }
     }

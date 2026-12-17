@@ -12,11 +12,23 @@ internal expect object DynamoBackendBridge {
 
     fun supportedTiers(): Set<DynamoExecutionTier>
 
+    fun createBackendSession(
+        tier: DynamoExecutionTier,
+        tieringPolicy: DynamoTieringPolicy
+    ): Any?
+
+    fun closeBackendSession(session: Any?)
+
+    fun createDispatchToken(): Any?
+
+    fun invalidateDispatchToken(token: Any?)
+
     fun compileModule(
         module: DynamoModule,
         hooks: DynamoRuntimeHooks,
         tier: DynamoExecutionTier,
-        tieringPolicy: DynamoTieringPolicy
+        tieringPolicy: DynamoTieringPolicy,
+        session: Any? = null
     ): DynamoCompiledModule
 
     fun exportJvmClassBytes(compiledModule: DynamoCompiledModule): Map<String, ByteArray>

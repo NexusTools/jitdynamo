@@ -1,6 +1,7 @@
 package com.nexustools.jitdynamo.aot.java
 
 import com.nexustools.jitdynamo.ir.DynamoAnnotation
+import com.nexustools.jitdynamo.ir.DynamoCfgStructurer
 import com.nexustools.jitdynamo.ir.DynamoClassDecl
 import com.nexustools.jitdynamo.ir.DynamoCmpPredicate
 import com.nexustools.jitdynamo.ir.DynamoConstructorDecl
@@ -139,7 +140,7 @@ val javaAotCoverageTestSuite = jestSuite("JavaAotCoverageTest") {
     }
 
     it("cfgStructurerCoversLoopsSwitchesBreakContinueNestedMultiCatchAndFallbacks") {
-        val structurer = JavaCfgStructurer()
+        val structurer = DynamoCfgStructurer()
 
         // Empty function -> null
         val emptyFn = DynamoFunctionDecl("empty", "empty", blocks = emptyList(), registerCount = 0, registerTypes = emptyList())
@@ -491,7 +492,8 @@ val javaAotCoverageTestSuite = jestSuite("JavaAotCoverageTest") {
                 DynamoFieldDecl("roHooked", DynamoType.F32, modifiers = setOf(DynamoModifier.READONLY), getterFunctionId = "Prop_get", setterFunctionId = "Prop_set")
             ),
             staticFields = listOf(
-                DynamoFieldDecl("STAT_DYN", DynamoType.Dynamic, initialValue = "v", hasExplicitInitializer = true)
+                DynamoFieldDecl("STAT_DYN", DynamoType.Dynamic, initialValue = "v", hasExplicitInitializer = true),
+                DynamoFieldDecl("STAT_F32_NAN", DynamoType.F32, initialValue = Float.NaN, hasExplicitInitializer = true)
             ),
             constructors = listOf(
                 DynamoConstructorDecl(
@@ -623,6 +625,8 @@ val javaAotCoverageTestSuite = jestSuite("JavaAotCoverageTest") {
         expect(o0Files.getValue("com/example/fullcov/FloatEnum.java")).toContain("Float.compare")
         expect(o0Files.getValue("com/example/fullcov/PropIface.java")).toContain("default void opt()")
         expect(o0Files.getValue("com/example/fullcov/FullHost.java")).toContain("Float.NaN")
+        expect(o0Files.getValue("com/example/fullcov/FullHost.java")).toContain("Double.NaN")
+        expect(o0Files.getValue("com/example/fullcov/FullHost.java")).toContain("Double.POSITIVE_INFINITY")
         expect(o0Files.getValue("com/example/fullcov/FullHost.java")).toContain("catch (com.example.fullcov.DomainError __thrown)")
         expect(o0Files.getValue("com/example/fullcov/FullCovModule.java")).toContain("public static int topLevelInit()")
         expect(o0Files.getValue("com/example/fullcov/SubNs.java").isEmpty()).toBe(false)
@@ -912,5 +916,28 @@ val javaAotCoverageTestSuite = jestSuite("JavaAotCoverageTest") {
             expect("com/example/maxj/MaxJModule.java" in files).toBe(true)
             expect("com/example/maxj/Outer.java" in files).toBe(true)
         }
+    }
+
+    it("awaitFutureCatchRestoresInterruptedExceptionFlag") {
+        val awaitFn = DynamoIrBuilder(
+            id = "awaitFuture",
+            name = "awaitFuture",
+            params = listOf(DynamoParamDecl("f", DynamoType.Dynamic)),
+            returnType = DynamoType.Dynamic
+        ).apply {
+            createBlock("entry")
+            val rIn = allocReg(DynamoType.Dynamic)
+            val rOut = allocReg(DynamoType.Dynamic)
+            loadParam(rIn, 0)
+            awaitValue(rOut, rIn)
+            ret(rOut)
+        }.build()
+
+        val files = JavaSourceEmitter(optimizationLevel = DynamoOptimizationLevel.O0).emitModule(
+            DynamoModule(name = "AwaitMod", packageName = "com.example.await", functions = listOf(awaitFn))
+        )
+        val modJava = files.getValue("com/example/await/AwaitModModule.java")
+        expect(modJava).toContain("if (__awaitEx instanceof InterruptedException) { Thread.currentThread().interrupt(); }")
+        expect(modJava).toContain("throw new RuntimeException(__awaitEx);")
     }
 }

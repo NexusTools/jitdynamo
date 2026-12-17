@@ -14,8 +14,10 @@ import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.DynamoVisibility
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
+import com.nexustools.jitdynamo.spi.DynamoShapeObject
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.lang.reflect.Modifier
 
 /**
  * Direct JVMS v55.0 (`major_version = 55`, Java 11) `.class` binary writer for
@@ -321,7 +323,7 @@ class JvmClassFileWriter {
     }
 
     @JvmOverloads
-    fun writeInterface(
+    internal fun writeInterface(
         iface: DynamoInterfaceDecl,
         moduleContext: JvmMethodCodeEmitter.ModuleCompileContext = JvmMethodCodeEmitter.ModuleCompileContext(),
         sourceFile: String = iface.sourceSpan?.file ?: "<unknown>",
@@ -411,7 +413,7 @@ class JvmClassFileWriter {
     }
 
     @JvmOverloads
-    fun writeClass(
+    internal fun writeClass(
         cls: DynamoClassDecl,
         moduleContext: JvmMethodCodeEmitter.ModuleCompileContext = JvmMethodCodeEmitter.ModuleCompileContext(),
         sourceFile: String = cls.sourceSpan?.file ?: "<unknown>",
@@ -434,16 +436,18 @@ class JvmClassFileWriter {
         val ifaceInternals = cls.interfaces.map { iface ->
             val resolvedFqn = moduleContext.interfacesByName[iface]?.qualifiedName ?: iface
             JvmTypeDescriptor.toInternalName(resolvedFqn)
-        }
+        }.toMutableList()
 
         val isIface = DynamoModifier.INTERFACE in cls.modifiers
+        val isEnumMod = DynamoModifier.ENUM in cls.modifiers
+        val isAbstractMod = DynamoModifier.ABSTRACT in cls.modifiers
         val classFlags = if (isIface) {
             ACC_PUBLIC or ACC_INTERFACE or ACC_ABSTRACT
         } else {
             ACC_PUBLIC or ACC_SUPER or
-                (if (DynamoModifier.ABSTRACT in cls.modifiers) ACC_ABSTRACT else 0) or
+                (if (isAbstractMod) ACC_ABSTRACT else 0) or
                 (if (DynamoModifier.FINAL in cls.modifiers) ACC_FINAL else 0) or
-                (if (DynamoModifier.ENUM in cls.modifiers) ACC_ENUM else 0)
+                (if (isEnumMod) ACC_ENUM else 0)
         }
 
         val fields = ArrayList<FieldSpec>()
@@ -675,6 +679,26 @@ class JvmClassFileWriter {
             )
         }
 
+        val shapePlan = if (!isIface && !isEnumMod && !isAbstractMod && !hasCollidingShapeMethods(cls)) {
+            buildShapeSynthesisPlan(cls, thisInternal, superInternal, ifaceInternals, moduleContext)
+        } else {
+            null
+        }
+        if (shapePlan != null && shapePlan.addShapeInterface) {
+            ifaceInternals.add(DYNAMO_SHAPE_OBJECT_INTERNAL)
+        }
+        if (shapePlan != null) {
+            emitShapeObjectMethods(
+                thisInternal = thisInternal,
+                superInternal = superInternal,
+                plan = shapePlan,
+                cp = cp,
+                moduleContext = moduleContext,
+                dexCompatible = dexCompatible,
+                outMethods = methods
+            )
+        }
+
         val classSig = if (cls.typeParameters.isNotEmpty()) {
             JvmTypeDescriptor.classGenericSignature(cls.typeParameters, superInternal, ifaceInternals)
         } else null
@@ -695,7 +719,7 @@ class JvmClassFileWriter {
     }
 
     @JvmOverloads
-    fun writeEnum(
+    internal fun writeEnum(
         en: DynamoEnumDecl,
         moduleContext: JvmMethodCodeEmitter.ModuleCompileContext = JvmMethodCodeEmitter.ModuleCompileContext(),
         sourceFile: String = en.sourceSpan?.file ?: "<unknown>",
@@ -1330,6 +1354,618 @@ class JvmClassFileWriter {
         )
     }
 
+    private data class ShapeFieldSpec(
+        val slotIndex: Int,
+        val name: String,
+        val ownerInternal: String,
+        val descriptor: String,
+        val dynamoType: DynamoType?,
+        val isFinal: Boolean,
+        val viaSuperDelegation: Boolean
+    )
+
+    private data class ShapeSynthesisPlan(
+        val shapeId: Int,
+        val addShapeInterface: Boolean,
+        val fields: List<ShapeFieldSpec>
+    )
+
+    private fun hasCollidingShapeMethods(cls: DynamoClassDecl): Boolean =
+        cls.methods.any { m ->
+            (m.name == "getDynamoShapeId" && m.function.params.isEmpty()) ||
+                (m.name == "resolveDynamoSlot" && m.function.params.size == 1) ||
+                (m.name == "readDynamoSlot" && m.function.params.size == 1) ||
+                (m.name == "writeDynamoSlot" && m.function.params.size == 2) ||
+                (m.name == "__dynamoFieldNames" && m.function.params.isEmpty())
+        } || cls.staticMethods.any { it.name in DYNAMO_SHAPE_METHOD_NAMES }
+
+    private fun willModuleClassImplementShape(
+        cls: DynamoClassDecl,
+        moduleContext: JvmMethodCodeEmitter.ModuleCompileContext,
+        visited: MutableSet<String> = HashSet()
+    ): Boolean {
+        if (DynamoModifier.INTERFACE in cls.modifiers ||
+            DynamoModifier.ENUM in cls.modifiers ||
+            DynamoModifier.ABSTRACT in cls.modifiers ||
+            hasCollidingShapeMethods(cls)
+        ) {
+            return false
+        }
+        val sup = cls.superClass ?: return true
+        if (!visited.add(cls.qualifiedName)) return false
+        val supDecl = resolveModuleClass(sup, moduleContext)
+        if (supDecl != null) return true
+        val supInternal = JvmTypeDescriptor.toInternalName(sup)
+        if (supInternal == JvmTypeDescriptor.OBJECT_INTERNAL) return true
+        val extClass = loadClasspathClassOrNull(supInternal, moduleContext.parentClassLoader)
+        return extClass == null || !DynamoShapeObject::class.java.isAssignableFrom(extClass)
+    }
+
+    private fun resolveModuleClass(
+        rawName: String,
+        moduleContext: JvmMethodCodeEmitter.ModuleCompileContext
+    ): DynamoClassDecl? =
+        moduleContext.classesByName[rawName]
+            ?: moduleContext.classesByName[JvmTypeDescriptor.toInternalName(rawName)]
+            ?: moduleContext.classesByName[JvmTypeDescriptor.toBinaryName(rawName)]
+
+    private fun loadClasspathClassOrNull(internalName: String, customParent: ClassLoader?): Class<*>? {
+        val binaryName = JvmTypeDescriptor.toBinaryName(internalName)
+        if (customParent != null) {
+            try {
+                return Class.forName(binaryName, false, customParent)
+            } catch (_: ClassNotFoundException) {
+                // Fall back to writer classloader.
+            } catch (_: LinkageError) {
+                // Fall back to writer classloader.
+            }
+        }
+        return try {
+            Class.forName(binaryName, false, JvmClassFileWriter::class.java.classLoader)
+        } catch (_: ClassNotFoundException) {
+            null
+        } catch (_: LinkageError) {
+            null
+        }
+    }
+
+    private fun interfaceExtendsShapeObject(
+        ifaceInternal: String,
+        moduleContext: JvmMethodCodeEmitter.ModuleCompileContext,
+        visited: MutableSet<String> = HashSet()
+    ): Boolean {
+        if (!visited.add(ifaceInternal)) return false
+        if (ifaceInternal == DYNAMO_SHAPE_OBJECT_INTERNAL) return true
+        val ifaceDecl = moduleContext.interfacesByName[ifaceInternal]
+            ?: moduleContext.interfacesByName[JvmTypeDescriptor.toBinaryName(ifaceInternal)]
+        if (ifaceDecl != null) {
+            return ifaceDecl.superInterfaces.any {
+                interfaceExtendsShapeObject(JvmTypeDescriptor.toInternalName(it), moduleContext, visited)
+            }
+        }
+        val ext = loadClasspathClassOrNull(ifaceInternal, moduleContext.parentClassLoader)
+        return ext != null && DynamoShapeObject::class.java.isAssignableFrom(ext)
+    }
+
+    private fun buildShapeSynthesisPlan(
+        cls: DynamoClassDecl,
+        thisInternal: String,
+        superInternal: String,
+        ifaceInternals: List<String>,
+        moduleContext: JvmMethodCodeEmitter.ModuleCompileContext
+    ): ShapeSynthesisPlan? {
+        val moduleAncestors = ArrayList<DynamoClassDecl>()
+        val visited = HashSet<String>()
+        var curDecl: DynamoClassDecl? = cls
+        var externalRootInternal: String? = null
+        while (curDecl != null) {
+            val qName = curDecl.qualifiedName
+            if (!visited.add(qName)) break
+            moduleAncestors.add(curDecl)
+            val sup = curDecl.superClass ?: break
+            val nextDecl = resolveModuleClass(sup, moduleContext)
+            if (nextDecl != null) {
+                curDecl = nextDecl
+            } else {
+                externalRootInternal = JvmTypeDescriptor.toInternalName(
+                    moduleContext.classesByName[sup]?.qualifiedName ?: sup
+                )
+                break
+            }
+        }
+        moduleAncestors.reverse()
+
+        // Check external superclass chain (beyond module-declared classes)
+        val externalAncestors = ArrayList<Class<*>>()
+        if (externalRootInternal != null && externalRootInternal != JvmTypeDescriptor.OBJECT_INTERNAL) {
+            var extCls = loadClasspathClassOrNull(externalRootInternal, moduleContext.parentClassLoader)
+            if (extCls != null && DynamoShapeObject::class.java.isAssignableFrom(extCls)) {
+                return null
+            }
+            while (extCls != null && extCls != Any::class.java) {
+                if (DynamoShapeObject::class.java.isAssignableFrom(extCls)) {
+                    return null
+                }
+                externalAncestors.add(extCls)
+                extCls = extCls.superclass
+            }
+            externalAncestors.reverse()
+        }
+
+        val ancestorModuleImplementsShape = moduleAncestors.dropLast(1).any {
+            willModuleClassImplementShape(it, moduleContext)
+        }
+        val alreadyInheritsInterface = ancestorModuleImplementsShape ||
+            ifaceInternals.any { interfaceExtendsShapeObject(it, moduleContext) } ||
+            moduleAncestors.dropLast(1).any { anc ->
+                anc.interfaces.any { interfaceExtendsShapeObject(JvmTypeDescriptor.toInternalName(it), moduleContext) }
+            }
+
+        val shapeFields = ArrayList<ShapeFieldSpec>()
+        val thisPackage = thisInternal.substringBeforeLast('/', "")
+        for (extCls in externalAncestors) {
+            val extInternal = JvmTypeDescriptor.toInternalName(extCls.name)
+            val extPackage = extInternal.substringBeforeLast('/', "")
+            for (f in extCls.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                val accessible = Modifier.isPublic(f.modifiers) ||
+                    Modifier.isProtected(f.modifiers) ||
+                    (!Modifier.isPrivate(f.modifiers) && extPackage == thisPackage)
+                if (!accessible) continue
+                shapeFields.add(
+                    ShapeFieldSpec(
+                        slotIndex = shapeFields.size,
+                        name = f.name,
+                        ownerInternal = extInternal,
+                        descriptor = jvmDescriptorForJavaClass(f.type),
+                        dynamoType = null,
+                        isFinal = Modifier.isFinal(f.modifiers),
+                        viaSuperDelegation = false
+                    )
+                )
+            }
+        }
+
+        for (anc in moduleAncestors) {
+            val ancInternal = JvmTypeDescriptor.toInternalName(anc.qualifiedName)
+            val isSelf = anc === cls
+            val ancHasShape = !isSelf && willModuleClassImplementShape(anc, moduleContext)
+            for (f in anc.fields) {
+                val isPrivateSuper = !isSelf && f.visibility == DynamoVisibility.PRIVATE
+                if (isPrivateSuper && !ancHasShape) {
+                    continue
+                }
+                shapeFields.add(
+                    ShapeFieldSpec(
+                        slotIndex = shapeFields.size,
+                        name = f.name,
+                        ownerInternal = ancInternal,
+                        descriptor = JvmTypeDescriptor.descriptorOf(f.type),
+                        dynamoType = f.type,
+                        isFinal = DynamoModifier.FINAL in f.modifiers || DynamoModifier.READONLY in f.modifiers,
+                        viaSuperDelegation = isPrivateSuper
+                    )
+                )
+            }
+        }
+
+        val shapeId = computeDeterministicShapeId(thisInternal, shapeFields)
+        return ShapeSynthesisPlan(
+            shapeId = shapeId,
+            addShapeInterface = !alreadyInheritsInterface,
+            fields = shapeFields
+        )
+    }
+
+    private fun computeDeterministicShapeId(
+        thisInternal: String,
+        fields: List<ShapeFieldSpec>
+    ): Int {
+        var h = 0x811C9DC5.toInt()
+        fun mix(text: String) {
+            for (ch in text) {
+                h = (h xor ch.code) * 0x01000193
+            }
+            h = (h xor 0xFF) * 0x01000193
+        }
+        mix(thisInternal)
+        for (sf in fields) {
+            mix(sf.name)
+            mix(sf.descriptor)
+        }
+        return if (h == 0 || h == -1) 1 else h
+    }
+
+    private fun emitShapeObjectMethods(
+        thisInternal: String,
+        superInternal: String,
+        plan: ShapeSynthesisPlan,
+        cp: JvmConstantPoolBuilder,
+        moduleContext: JvmMethodCodeEmitter.ModuleCompileContext,
+        dexCompatible: Boolean,
+        outMethods: MutableList<MethodSpec>
+    ) {
+        // 1. public int getDynamoShapeId()
+        run {
+            val emitter = createEmitter(thisInternal, "getDynamoShapeId", "()I", false, cp, moduleContext, dexCompatible)
+            emitter.emitIconst(plan.shapeId)
+            emitter.emitOp(0xAC) // ireturn
+            outMethods.add(
+                MethodSpec(
+                    accessFlags = ACC_PUBLIC,
+                    name = "getDynamoShapeId",
+                    descriptor = "()I",
+                    codeAttributeBytes = emitter.buildCodeAttributeBytes()
+                )
+            )
+        }
+
+        // 2. public String[] __dynamoFieldNames()
+        run {
+            val desc = "()[Ljava/lang/String;"
+            val emitter = createEmitter(thisInternal, "__dynamoFieldNames", desc, false, cp, moduleContext, dexCompatible)
+            emitter.emitIconst(plan.fields.size)
+            emitter.emitAnewarray(JvmTypeDescriptor.STRING_INTERNAL)
+            for (i in plan.fields.indices) {
+                emitter.emitOp(0x59) // dup
+                emitter.emitIconst(i)
+                emitter.emitLdcString(plan.fields[i].name)
+                emitter.emitOp(0x53) // aastore
+            }
+            emitter.emitOp(0xB0) // areturn
+            outMethods.add(
+                MethodSpec(
+                    accessFlags = ACC_PUBLIC,
+                    name = "__dynamoFieldNames",
+                    descriptor = desc,
+                    codeAttributeBytes = emitter.buildCodeAttributeBytes()
+                )
+            )
+        }
+
+        // 3. public int resolveDynamoSlot(String name)
+        run {
+            val desc = "(Ljava/lang/String;)I"
+            val emitter = createEmitter(thisInternal, "resolveDynamoSlot", desc, false, cp, moduleContext, dexCompatible)
+            if (plan.fields.isEmpty()) {
+                emitter.emitIconst(-1)
+                emitter.emitOp(0xAC) // ireturn
+            } else {
+                val uniqueByName = LinkedHashMap<String, Int>(plan.fields.size)
+                for (sf in plan.fields) {
+                    uniqueByName[sf.name] = sf.slotIndex
+                }
+                val notNullLbl = emitter.newLabel()
+                emitter.emitAload(1)
+                emitter.emitIfnonnull(notNullLbl)
+                emitter.emitIconst(-1)
+                emitter.emitOp(0xAC) // ireturn
+                emitter.mark(notNullLbl)
+
+                for ((fieldName, slotIdx) in uniqueByName) {
+                    val nextLbl = emitter.newLabel()
+                    emitter.emitLdcString(fieldName)
+                    emitter.emitAload(1)
+                    emitter.emitInvokeVirtual(JvmTypeDescriptor.STRING_INTERNAL, "equals", "(Ljava/lang/Object;)Z")
+                    emitter.emitIfeq(nextLbl)
+                    emitter.emitIconst(slotIdx)
+                    emitter.emitOp(0xAC) // ireturn
+                    emitter.mark(nextLbl)
+                }
+                emitter.emitIconst(-1)
+                emitter.emitOp(0xAC) // ireturn
+            }
+            outMethods.add(
+                MethodSpec(
+                    accessFlags = ACC_PUBLIC,
+                    name = "resolveDynamoSlot",
+                    descriptor = desc,
+                    codeAttributeBytes = emitter.buildCodeAttributeBytes(),
+                    methodParameters = listOf(MethodParameterSpec("name"))
+                )
+            )
+        }
+
+        // 4. public Object readDynamoSlot(int slot)
+        run {
+            val desc = "(I)Ljava/lang/Object;"
+            val emitter = createEmitter(thisInternal, "readDynamoSlot", desc, false, cp, moduleContext, dexCompatible)
+            if (plan.fields.isEmpty()) {
+                emitter.emitAconstNull()
+                emitter.emitOp(0xB0) // areturn
+            } else {
+                val defaultLbl = emitter.newLabel()
+                val caseLabels = List(plan.fields.size) { emitter.newLabel() }
+                emitter.emitIload(1)
+                emitter.emitTableSwitch(defaultLbl, 0, plan.fields.size - 1, caseLabels)
+                for (i in plan.fields.indices) {
+                    val sf = plan.fields[i]
+                    emitter.mark(caseLabels[i])
+                    if (sf.viaSuperDelegation) {
+                        emitter.emitAload(0)
+                        emitter.emitIload(1)
+                        emitter.emitInvokeSpecial(superInternal, "readDynamoSlot", desc)
+                        emitter.emitOp(0xB0) // areturn
+                    } else {
+                        emitter.emitAload(0)
+                        emitter.emitGetField(sf.ownerInternal, sf.name, sf.descriptor)
+                        emitBoxFieldValue(emitter, sf.descriptor)
+                        emitter.emitOp(0xB0) // areturn
+                    }
+                }
+                emitter.mark(defaultLbl)
+                emitter.emitAconstNull()
+                emitter.emitOp(0xB0) // areturn
+            }
+            outMethods.add(
+                MethodSpec(
+                    accessFlags = ACC_PUBLIC,
+                    name = "readDynamoSlot",
+                    descriptor = desc,
+                    codeAttributeBytes = emitter.buildCodeAttributeBytes(),
+                    methodParameters = listOf(MethodParameterSpec("slot"))
+                )
+            )
+        }
+
+        // 5. public void writeDynamoSlot(int slot, Object value)
+        run {
+            val desc = "(ILjava/lang/Object;)V"
+            val emitter = createEmitter(thisInternal, "writeDynamoSlot", desc, false, cp, moduleContext, dexCompatible)
+            if (plan.fields.isEmpty()) {
+                emitter.emitOp(0xB1) // return
+            } else {
+                val defaultLbl = emitter.newLabel()
+                val caseLabels = List(plan.fields.size) { emitter.newLabel() }
+                emitter.emitIload(1)
+                emitter.emitTableSwitch(defaultLbl, 0, plan.fields.size - 1, caseLabels)
+                for (i in plan.fields.indices) {
+                    val sf = plan.fields[i]
+                    emitter.mark(caseLabels[i])
+                    if (sf.viaSuperDelegation) {
+                        emitter.emitAload(0)
+                        emitter.emitIload(1)
+                        emitter.emitAload(2)
+                        emitter.emitInvokeSpecial(superInternal, "writeDynamoSlot", desc)
+                        emitter.emitOp(0xB1) // return
+                    } else if (sf.isFinal) {
+                        val throwLbl = emitter.newLabel()
+                        emitter.emitAload(0)
+                        emitter.emitGetField(sf.ownerInternal, sf.name, sf.descriptor)
+                        emitBoxFieldValue(emitter, sf.descriptor)
+                        emitter.emitAload(2)
+                        emitter.emitInvokeStatic(
+                            "java/util/Objects",
+                            "equals",
+                            "(Ljava/lang/Object;Ljava/lang/Object;)Z"
+                        )
+                        emitter.emitIfeq(throwLbl)
+                        emitter.emitOp(0xB1) // return
+                        emitter.mark(throwLbl)
+                        emitter.emitNew(DYNAMO_EXCEPTION_INTERNAL)
+                        emitter.emitOp(0x59) // dup
+                        emitter.emitAconstNull()
+                        emitter.emitLdcString("Cannot modify final field '${sf.name}' on '$thisInternal'")
+                        emitter.emitInvokeSpecial(
+                            DYNAMO_EXCEPTION_INTERNAL,
+                            "<init>",
+                            "(Ljava/lang/Object;Ljava/lang/String;)V"
+                        )
+                        emitter.emitOp(0xBF) // athrow
+                    } else {
+                        emitWriteFieldCoerced(emitter, sf)
+                    }
+                }
+                emitter.mark(defaultLbl)
+                emitter.emitOp(0xB1) // return
+            }
+            outMethods.add(
+                MethodSpec(
+                    accessFlags = ACC_PUBLIC,
+                    name = "writeDynamoSlot",
+                    descriptor = desc,
+                    codeAttributeBytes = emitter.buildCodeAttributeBytes(),
+                    methodParameters = listOf(MethodParameterSpec("slot"), MethodParameterSpec("value"))
+                )
+            )
+        }
+    }
+
+    private fun emitBoxFieldValue(emitter: JvmMethodCodeEmitter, descriptor: String) {
+        when (descriptor) {
+            "Z" -> emitter.emitInvokeStatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;")
+            "B" -> emitter.emitInvokeStatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;")
+            "S" -> emitter.emitInvokeStatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;")
+            "C" -> emitter.emitInvokeStatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;")
+            "I" -> emitter.emitInvokeStatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+            "J" -> emitter.emitInvokeStatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+            "F" -> emitter.emitInvokeStatic("java/lang/Float", "valueOf", "(F)Ljava/lang/Float;")
+            "D" -> emitter.emitInvokeStatic("java/lang/Double", "valueOf", "(D)Ljava/lang/Double;")
+            else -> Unit
+        }
+    }
+
+    private fun emitWriteFieldCoerced(emitter: JvmMethodCodeEmitter, sf: ShapeFieldSpec) {
+        when (sf.descriptor) {
+            "Z" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toBoolean", "(Ljava/lang/Object;)Z")
+            }
+            "B" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toInt", "(Ljava/lang/Object;)I")
+                emitter.emitOp(0x91) // i2b
+            }
+            "S" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toInt", "(Ljava/lang/Object;)I")
+                emitter.emitOp(0x93) // i2s
+            }
+            "C" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toInt", "(Ljava/lang/Object;)I")
+                emitter.emitOp(0x92) // i2c
+            }
+            "I" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toInt", "(Ljava/lang/Object;)I")
+                if (sf.dynamoType == DynamoType.U8) {
+                    emitter.emitIconst(0xFF)
+                    emitter.emitOp(0x7E) // iand
+                }
+            }
+            "J" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toLong", "(Ljava/lang/Object;)J")
+            }
+            "F" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toDouble", "(Ljava/lang/Object;)D")
+                emitter.emitOp(0x90) // d2f
+            }
+            "D" -> {
+                emitter.emitAload(0)
+                emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                emitter.emitAload(2)
+                emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toDouble", "(Ljava/lang/Object;)D")
+            }
+            "Ljava/lang/String;" -> {
+                if (sf.dynamoType is DynamoType.Nullable || sf.dynamoType == null) {
+                    emitNullableCoercedPut(emitter, sf) {
+                        emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                        emitter.emitAload(2)
+                        emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toStringValue", "(Ljava/lang/Object;)Ljava/lang/String;")
+                    }
+                    return
+                } else {
+                    emitter.emitAload(0)
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toStringValue", "(Ljava/lang/Object;)Ljava/lang/String;")
+                }
+            }
+            "Ljava/lang/Boolean;" -> {
+                emitNullableCoercedPut(emitter, sf) {
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toBoolean", "(Ljava/lang/Object;)Z")
+                    emitter.emitInvokeStatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;")
+                }
+                return
+            }
+            "Ljava/lang/Byte;" -> {
+                emitNullableCoercedPut(emitter, sf) {
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toInt", "(Ljava/lang/Object;)I")
+                    emitter.emitOp(0x91) // i2b
+                    emitter.emitInvokeStatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;")
+                }
+                return
+            }
+            "Ljava/lang/Short;" -> {
+                emitNullableCoercedPut(emitter, sf) {
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toInt", "(Ljava/lang/Object;)I")
+                    emitter.emitOp(0x93) // i2s
+                    emitter.emitInvokeStatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;")
+                }
+                return
+            }
+            "Ljava/lang/Integer;" -> {
+                emitNullableCoercedPut(emitter, sf) {
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toInt", "(Ljava/lang/Object;)I")
+                    if (sf.dynamoType is DynamoType.Nullable && sf.dynamoType.inner == DynamoType.U8) {
+                        emitter.emitIconst(0xFF)
+                        emitter.emitOp(0x7E)
+                    }
+                    emitter.emitInvokeStatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+                }
+                return
+            }
+            "Ljava/lang/Long;" -> {
+                emitNullableCoercedPut(emitter, sf) {
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toLong", "(Ljava/lang/Object;)J")
+                    emitter.emitInvokeStatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+                }
+                return
+            }
+            "Ljava/lang/Float;" -> {
+                emitNullableCoercedPut(emitter, sf) {
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toDouble", "(Ljava/lang/Object;)D")
+                    emitter.emitOp(0x90) // d2f
+                    emitter.emitInvokeStatic("java/lang/Float", "valueOf", "(F)Ljava/lang/Float;")
+                }
+                return
+            }
+            "Ljava/lang/Double;" -> {
+                emitNullableCoercedPut(emitter, sf) {
+                    emitter.emitGetStatic(VALUE_CODEC_INTERNAL, "INSTANCE", VALUE_CODEC_DESC)
+                    emitter.emitAload(2)
+                    emitter.emitInvokeVirtual(VALUE_CODEC_INTERNAL, "toDouble", "(Ljava/lang/Object;)D")
+                    emitter.emitInvokeStatic("java/lang/Double", "valueOf", "(D)Ljava/lang/Double;")
+                }
+                return
+            }
+            JvmTypeDescriptor.OBJECT_DESC -> {
+                emitter.emitAload(0)
+                emitter.emitAload(2)
+            }
+            else -> {
+                emitter.emitAload(0)
+                emitter.emitAload(2)
+                val targetInternal = if (sf.descriptor.startsWith("[")) {
+                    sf.descriptor
+                } else {
+                    sf.descriptor.substring(1, sf.descriptor.length - 1)
+                }
+                emitter.emitCheckcast(targetInternal)
+            }
+        }
+        emitter.emitPutField(sf.ownerInternal, sf.name, sf.descriptor)
+        emitter.emitOp(0xB1) // return
+    }
+
+    private inline fun emitNullableCoercedPut(
+        emitter: JvmMethodCodeEmitter,
+        sf: ShapeFieldSpec,
+        emitNonNull: () -> Unit
+    ) {
+        val nullLbl = emitter.newLabel()
+        val putLbl = emitter.newLabel()
+        emitter.emitAload(0)
+        emitter.emitAload(2)
+        emitter.emitIfnull(nullLbl)
+        emitNonNull()
+        emitter.emitGoto(putLbl)
+        emitter.mark(nullLbl)
+        emitter.emitAconstNull()
+        emitter.mark(putLbl)
+        emitter.emitPutField(sf.ownerInternal, sf.name, sf.descriptor)
+        emitter.emitOp(0xB1) // return
+    }
+
     private fun fieldGenericSignatureIfNeeded(type: DynamoType): String? =
         if (JvmTypeDescriptor.hasGenericType(type)) JvmTypeDescriptor.genericFieldSignature(type) else null
 
@@ -1621,5 +2257,17 @@ class JvmClassFileWriter {
         const val ACC_ABSTRACT = 0x0400
         const val ACC_SYNTHETIC = 0x1000
         const val ACC_ENUM = 0x4000
+
+        private const val DYNAMO_SHAPE_OBJECT_INTERNAL = "com/nexustools/jitdynamo/spi/DynamoShapeObject"
+        private const val DYNAMO_EXCEPTION_INTERNAL = "com/nexustools/jitdynamo/spi/DynamoException"
+        private const val VALUE_CODEC_INTERNAL = "com/nexustools/jitdynamo/spi/DynamoValueCodec"
+        private const val VALUE_CODEC_DESC = "L$VALUE_CODEC_INTERNAL;"
+        private val DYNAMO_SHAPE_METHOD_NAMES = setOf(
+            "getDynamoShapeId",
+            "resolveDynamoSlot",
+            "readDynamoSlot",
+            "writeDynamoSlot",
+            "__dynamoFieldNames"
+        )
     }
 }

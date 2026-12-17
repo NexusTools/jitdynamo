@@ -1,9 +1,13 @@
+@file:OptIn(ExperimentalAtomicApi::class)
+
 package com.nexustools.jitdynamo.interpreter
 
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * Tier 0 interpreted handle for a [DynamoModule].
@@ -15,6 +19,8 @@ class DynamoInterpretedModule internal constructor(
     private val compiledFunctionsByName: Map<String, DynamoInterpretedFunction>,
     private val topLevelInitFn: DynamoInterpretedFunction?
 ) : DynamoCompiledModule {
+    private val closedRef = AtomicBoolean(false)
+
     override val tier: DynamoExecutionTier = DynamoExecutionTier.INTERPRETER
 
     override val functions: Map<String, DynamoCompiledFunction>
@@ -31,4 +37,12 @@ class DynamoInterpretedModule internal constructor(
 
     override fun executeTopLevelInit(): Any? =
         topLevelInitFn?.invoke(emptyArray(), null) ?: Unit
+
+    override fun close() {
+        if (!closedRef.compareAndSet(false, true)) return
+        interpreter.untrackModule(this)
+        for (fn in compiledFunctionsById.values) {
+            fn.clearCaches()
+        }
+    }
 }

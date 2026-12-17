@@ -10,6 +10,7 @@ import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoTieringPolicy
 import kotlinx.cinterop.CArrayPointer
+import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.LongVar
 import kotlinx.cinterop.StableRef
@@ -19,12 +20,14 @@ import kotlinx.cinterop.set
 import kotlinx.cinterop.toLong
 import kotlinx.cinterop.usePinned
 import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * Tiered executable handle for a [DynamoFunctionDecl] capable of executing in Tier 0
- * ([DynamoInterpretedFunction]) and promoting to Tier 1 ([NativeExecutableMemory]),
- * supporting direct native-to-native `CALL_DIRECT` dispatch and deterministic W^X cleanup.
+ * ([DynamoInterpretedFunction]) and promoting to Tier 1 ([NativeExecutableMemory] or module
+ * [NativeCodeSlab]), supporting direct native-to-native `CALL_DIRECT` dispatch and deterministic cleanup.
  */
 @OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 class NativeCompiledFunction internal constructor(
@@ -41,22 +44,37 @@ class NativeCompiledFunction internal constructor(
     private val moduleCompileContext: NativeModuleCompileContext? = null,
     private val classHierarchy: NativeClassHierarchyTable? = moduleCompileContext?.classHierarchy,
     private val directCallTable: CArrayPointer<LongVar>? = null,
-    private val moduleCalleeSlot: Int = -1
+    private val moduleCalleeSlot: Int = -1,
+    private val ownerSlab: NativeCodeSlab? = null
 ) : DynamoCompiledFunction, AutoCloseable {
 
     private class NativeState(
         val unit: NativeCompiledUnit,
-        val memory: NativeExecutableMemory,
+        val standaloneMemory: NativeExecutableMemory?,
+        val slabSlice: NativeCodeSlab.Slice?,
         val meta: NativeFunctionRuntimeMeta,
         val metaRef: StableRef<NativeFunctionRuntimeMeta>
-    )
+    ) {
+        val entryAddressLong: Long
+            get() = standaloneMemory?.entryAddressLong ?: slabSlice?.entryAddressLong ?: 0L
 
-    private var nativeState: NativeState? = null
+        fun invoke2(arg0: COpaquePointer?, arg1: COpaquePointer?): Long =
+            standaloneMemory?.invoke2(arg0, arg1)
+                ?: slabSlice?.invoke2(arg0, arg1)
+                ?: throw DynamoException(null, "NativeState has no executable backing")
+    }
+
+    private val nativeState = AtomicReference<NativeState?>(null)
+    private val compileAndPoolLock = NativeConditionLock()
     private val contextPool = ArrayList<NativeExecutionContext>()
     private val allContexts = ArrayList<NativeExecutionContext>()
     private val closedFlag = AtomicInt(0)
-    private val inFlightCalls = AtomicInt(0)
-    private var nativeInvocationCounter: Long = 0L
+    private val reclaimedFlag = AtomicInt(0)
+    private val promotionFailed = AtomicInt(0)
+    private val nativeInvocationCounter = AtomicLong(0L)
+    private val standaloneDrainGuard: NativeCallDrainGuard? =
+        if (ownerSlab == null) NativeCallDrainGuard() else null
+    private var ownerModule: NativeCompiledModule? = null
 
     var lastCallPeakObjectHandles: Int = 0
         private set
@@ -67,69 +85,109 @@ class NativeCompiledFunction internal constructor(
     private val icSlotArray: Array<DynamoPolymorphicIC> = icSlots.toTypedArray()
 
     override val tier: DynamoExecutionTier
-        get() = if (nativeState != null) DynamoExecutionTier.NATIVE_JIT else DynamoExecutionTier.INTERPRETER
+        get() = if (nativeState.load() != null) DynamoExecutionTier.NATIVE_JIT else DynamoExecutionTier.INTERPRETER
 
     override val invocationCount: Long
-        get() = (interpretedFn?.invocationCount ?: 0L) + nativeInvocationCounter
+        get() = (interpretedFn?.invocationCount ?: 0L) + nativeInvocationCounter.load()
 
     override val backEdgeCount: Long
         get() = interpretedFn?.backEdgeCount ?: 0L
+
+    val compiledCodeSizeBytes: Int
+        get() = nativeState.load()?.unit?.machineCode?.size ?: 0
 
     internal val isClosed: Boolean
         get() = closedFlag.load() != 0
 
     internal val compiledUnitOrNull: NativeCompiledUnit?
-        get() = nativeState?.unit
+        get() = nativeState.load()?.unit
 
-    internal fun compileNativeNow() {
-        check(closedFlag.load() == 0) { "NativeCompiledFunction '${declaration.name}' has been closed" }
-        if (nativeState != null) return
-        val unit = try {
-            if (moduleCompileContext != null) {
-                compiler.compileOptimized(declaration, moduleCompileContext)
-            } else {
-                compiler.compile(declaration)
-            }
-        } catch (t: Throwable) {
-            if (!policy.allowInterpreterFallback) {
-                throw DynamoException(
-                    t,
-                    "Native JIT compilation failed for '${declaration.name}' with allowInterpreterFallback=false: ${t.message}",
-                    t
-                )
-            }
-            throw t
-        }
-        val memory = try {
-            NativeExecutableMemory(unit.machineCode)
-        } catch (t: Throwable) {
-            if (!policy.allowInterpreterFallback) {
-                throw DynamoException(
-                    t,
-                    "Native executable memory allocation failed for '${declaration.name}': ${t.message}",
-                    t
-                )
-            }
-            throw t
-        }
-        val meta = NativeFunctionRuntimeMeta(unit, icSlotArray, classHierarchy)
-        val metaRef = StableRef.create(meta)
-        val state = NativeState(unit, memory, meta, metaRef)
-        nativeState = state
+    internal fun attachOwnerModule(module: NativeCompiledModule) {
+        ownerModule = module
+    }
 
-        if (directCallTable != null && moduleCalleeSlot >= 0) {
-            val baseIdx = moduleCalleeSlot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_SLOTS
-            directCallTable[baseIdx + 1] = metaRef.asCPointer().toLong()
-            directCallTable[baseIdx] = memory.entryAddressLong
+    internal fun compileNativeNow(deferSlabSeal: Boolean = false) {
+        if (closedFlag.load() != 0) {
+            throw DynamoException(null, "NativeCompiledFunction '${declaration.name}' has been closed")
+        }
+        if (nativeState.load() != null) return
+
+        compileAndPoolLock.withLock {
+            if (closedFlag.load() != 0) {
+                throw DynamoException(null, "NativeCompiledFunction '${declaration.name}' has been closed")
+            }
+            if (nativeState.load() != null) return
+
+            val unit = try {
+                if (moduleCompileContext != null) {
+                    compiler.compileOptimized(declaration, moduleCompileContext)
+                } else {
+                    compiler.compile(declaration)
+                }
+            } catch (e: Error) {
+                throw e
+            } catch (t: Throwable) {
+                if (!policy.allowInterpreterFallback) {
+                    throw DynamoException(
+                        t,
+                        "Native JIT compilation failed for '${declaration.name}' with allowInterpreterFallback=false: ${t.message}",
+                        t
+                    )
+                }
+                throw t
+            }
+
+            var standaloneMem: NativeExecutableMemory? = null
+            var slabSlice: NativeCodeSlab.Slice? = null
+            try {
+                if (ownerSlab != null) {
+                    slabSlice = if (deferSlabSeal) {
+                        ownerSlab.allocateSliceDeferred(unit.machineCode)
+                    } else {
+                        ownerSlab.allocateAndSealSlice(unit.machineCode)
+                    }
+                } else {
+                    standaloneMem = NativeExecutableMemory(unit.machineCode)
+                }
+            } catch (e: Error) {
+                throw e
+            } catch (t: Throwable) {
+                if (!policy.allowInterpreterFallback) {
+                    throw DynamoException(
+                        t,
+                        "Native executable memory allocation failed for '${declaration.name}': ${t.message}",
+                        t
+                    )
+                }
+                throw t
+            }
+
+            val meta = NativeFunctionRuntimeMeta(unit, icSlotArray, classHierarchy)
+            val metaRef = StableRef.create(meta)
+            val state = NativeState(unit, standaloneMem, slabSlice, meta, metaRef)
+            nativeState.store(state)
+
+            if (directCallTable != null && moduleCalleeSlot >= 0) {
+                val baseIdx = moduleCalleeSlot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_SLOTS
+                directCallTable[baseIdx + 1] = metaRef.asCPointer().toLong()
+                // Full atomic seq_cst fence orders metaRef visibility before publishing fnPtr for ARM64 LDAR.
+                directCallPublishFence.exchange(1)
+                directCallTable[baseIdx] = state.entryAddressLong
+            }
         }
     }
 
     internal fun tryPromoteToNative() {
-        if (nativeState != null || closedFlag.load() != 0) return
+        if (nativeState.load() != null || closedFlag.load() != 0 || promotionFailed.load() != 0) return
         if (policy.forceTier == DynamoExecutionTier.INTERPRETER) return
         try {
-            compileNativeNow()
+            compileNativeNow(deferSlabSeal = false)
+        } catch (e: Error) {
+            throw e
         } catch (t: Throwable) {
+            promotionFailed.store(1)
+            stats.recordPromotionFailure()
+            policy.onPromotionFailure?.invoke(declaration.name, t)
             if (!policy.allowInterpreterFallback) {
                 throw t
             }
@@ -144,23 +202,32 @@ class NativeCompiledFunction internal constructor(
         receiver: Any?,
         captures: Array<Any?>
     ): Any? {
-        check(closedFlag.load() == 0) { "NativeCompiledFunction '${declaration.name}' has been closed" }
-        inFlightCalls.fetchAndAdd(1)
-        if (closedFlag.load() != 0) {
-            inFlightCalls.fetchAndAdd(-1)
-            throw IllegalStateException("NativeCompiledFunction '${declaration.name}' has been closed")
+        val mod = ownerModule
+        if (mod != null) {
+            mod.enterCallFrame()
+        } else {
+            standaloneDrainGuard?.enterFrame("NativeCompiledFunction '${declaration.name}' has been closed")
         }
         return try {
-            val activeNative = nativeState
+            if (closedFlag.load() != 0) {
+                val reentrantModuleDrain = reclaimedFlag.load() == 0 && (
+                    (mod != null && mod.isClosed && mod.isActiveOnCurrentThread()) ||
+                        (mod == null && standaloneDrainGuard?.isActiveOnCurrentThread == true)
+                    )
+                if (!reentrantModuleDrain) {
+                    throw DynamoException(null, "NativeCompiledFunction '${declaration.name}' has been closed")
+                }
+            }
+            val activeNative = nativeState.load()
             if (activeNative != null) {
-                nativeInvocationCounter++
+                nativeInvocationCounter.fetchAndAdd(1)
                 stats.recordInvocation(DynamoExecutionTier.NATIVE_JIT)
                 executeNative(activeNative, args, receiver, captures)
             } else if (policy.forceTier == DynamoExecutionTier.NATIVE_JIT || policy.invocationThreshold <= 0) {
-                compileNativeNow()
-                val promoted = nativeState
+                compileNativeNow(deferSlabSeal = false)
+                val promoted = nativeState.load()
                     ?: throw DynamoException(null, "Native compilation produced null state for '${declaration.name}'")
-                nativeInvocationCounter++
+                nativeInvocationCounter.fetchAndAdd(1)
                 stats.recordInvocation(DynamoExecutionTier.NATIVE_JIT)
                 executeNative(promoted, args, receiver, captures)
             } else {
@@ -173,7 +240,11 @@ class NativeCompiledFunction internal constructor(
                 }
             }
         } finally {
-            inFlightCalls.fetchAndAdd(-1)
+            if (mod != null) {
+                mod.exitCallFrame()
+            } else {
+                standaloneDrainGuard?.exitFrame(::reclaimResources)
+            }
         }
     }
 
@@ -183,11 +254,10 @@ class NativeCompiledFunction internal constructor(
         receiver: Any?,
         captures: Array<Any?>
     ): Any? {
-        val hostArch = NativeArchitecture.currentHost()
-        if (state.unit.architecture != hostArch || targetArchitecture != hostArch) {
+        if (state.unit.architecture != HOST_ARCH || targetArchitecture != HOST_ARCH) {
             throw DynamoException(
                 null,
-                "Cannot execute ${state.unit.architecture} machine code on host architecture $hostArch"
+                "Cannot execute ${state.unit.architecture} machine code on host architecture $HOST_ARCH"
             )
         }
 
@@ -196,7 +266,7 @@ class NativeCompiledFunction internal constructor(
             ctx.prepareForCall(receiver, captures)
             val paramSlots = state.unit.paramSlotTypes
             val totalArgSlots = maxOf(paramSlots.size, args.size + captures.size, 1)
-            val argsBuffer = LongArray(totalArgSlots)
+            val argsBuffer = ctx.ensureScratchArgsBuffer(totalArgSlots)
             val declaredParamCount = state.unit.compiledFunction.params.size
             for (i in paramSlots.indices) {
                 val argVal = when {
@@ -210,7 +280,7 @@ class NativeCompiledFunction internal constructor(
             }
 
             val rawRet = argsBuffer.usePinned { argsPin ->
-                state.memory.invoke2(ctx.framePtr, argsPin.addressOf(0))
+                state.invoke2(ctx.framePtr, argsPin.addressOf(0))
             }
             lastCallPeakObjectHandles = ctx.peakObjectHandleCount
 
@@ -252,8 +322,10 @@ class NativeCompiledFunction internal constructor(
     }
 
     private fun acquireContext(state: NativeState): NativeExecutionContext {
-        if (contextPool.isNotEmpty()) {
-            return contextPool.removeAt(contextPool.lastIndex)
+        compileAndPoolLock.withLock {
+            if (contextPool.isNotEmpty()) {
+                return contextPool.removeAt(contextPool.lastIndex)
+            }
         }
         val ctx = NativeExecutionContext(
             hooks = hooks,
@@ -271,41 +343,87 @@ class NativeCompiledFunction internal constructor(
                 executor
             }
         )
-        allContexts.add(ctx)
+        val closedDuringAlloc = compileAndPoolLock.withLock {
+            if (reclaimedFlag.load() != 0) {
+                true
+            } else {
+                allContexts.add(ctx)
+                false
+            }
+        }
+        if (closedDuringAlloc) {
+            ctx.close()
+            throw DynamoException(null, "NativeCompiledFunction '${declaration.name}' has been closed")
+        }
         return ctx
     }
 
     private fun releaseContext(ctx: NativeExecutionContext) {
-        if (closedFlag.load() != 0) {
+        val closeImmediately = compileAndPoolLock.withLock {
+            if (closedFlag.load() != 0) {
+                allContexts.remove(ctx)
+                true
+            } else {
+                contextPool.add(ctx)
+                false
+            }
+        }
+        if (closeImmediately) {
             ctx.close()
-        } else {
-            contextPool.add(ctx)
         }
     }
 
-    override fun close() {
+    internal fun markClosedFromModule() {
         if (!closedFlag.compareAndSet(0, 1)) return
         if (directCallTable != null && moduleCalleeSlot >= 0) {
             val baseIdx = moduleCalleeSlot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_SLOTS
             directCallTable[baseIdx] = 0L
             directCallTable[baseIdx + 1] = 0L
         }
-        while (inFlightCalls.load() > 0) {
-            yieldNativeThread()
+    }
+
+    internal fun reclaimFromModule() {
+        markClosedFromModule()
+        reclaimResources()
+    }
+
+    override fun close() {
+        if (ownerModule != null) {
+            // Module owns W^X slab & call draining; mark closed & unlink directCallTable slot immediately.
+            markClosedFromModule()
+            return
         }
-        for (ctx in allContexts) {
+        standaloneDrainGuard?.close(
+            onBeforeWait = { markClosedFromModule() },
+            onReclaim = ::reclaimResources
+        )
+    }
+
+    private fun reclaimResources() {
+        val contextsSnapshot = compileAndPoolLock.withLock {
+            reclaimedFlag.store(1)
+            val snapshot = allContexts.toList()
+            allContexts.clear()
+            contextPool.clear()
+            snapshot
+        }
+        for (ctx in contextsSnapshot) {
             ctx.close()
         }
-        allContexts.clear()
-        contextPool.clear()
         for (ic in icSlots) {
             ic.reset()
         }
-        nativeState?.let { state ->
-            state.memory.close()
-            state.meta.clearCaches()
+        val state = nativeState.exchange(null)
+        if (state != null) {
+            state.standaloneMemory?.close()
+            state.meta.close()
             state.metaRef.dispose()
         }
-        nativeState = null
+        compileAndPoolLock.close()
+    }
+
+    private companion object {
+        val HOST_ARCH: NativeArchitecture = NativeArchitecture.currentHost()
+        val directCallPublishFence = AtomicInt(0)
     }
 }

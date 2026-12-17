@@ -291,10 +291,10 @@ val nativeWave2MingwTestSuite = jestSuite("NativeWave2MingwTest") {
             expect(firstMod!!.isClosed).toBe(true)
             expect {
                 firstMod!!.invokeFunction("compute", arrayOf(5L))
-            }.toThrow(IllegalStateException::class)
+            }.toThrow(DynamoException::class)
 
-            // Steady-state W^X regions should reflect ONLY the 1 active module (2 functions), never 20x.
-            expect(NativeExecutableMemory.activeRegionCount).toBe(baseRegions + 2)
+            // Steady-state W^X regions should reflect ONLY the 1 active module's code slab, never 20x.
+            expect(NativeExecutableMemory.activeRegionCount).toBe(baseRegions + 1)
 
             // Evict by key.
             expect(engine.evictModule("hot_key")).toBe(true)

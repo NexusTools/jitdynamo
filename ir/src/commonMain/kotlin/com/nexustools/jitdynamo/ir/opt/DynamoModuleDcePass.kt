@@ -28,7 +28,14 @@ class DynamoModuleDcePass(
 ) {
     private val livenessAnalyzer = DynamoLivenessAnalyzer()
 
-    fun runModule(module: DynamoModule, pruneInternalFunctions: Boolean = true): DynamoModule {
+    fun runModule(module: DynamoModule, pruneInternalFunctions: Boolean = true): DynamoModule =
+        runModuleTracked(module, pruneInternalFunctions, null).first
+
+    internal fun runModuleTracked(
+        module: DynamoModule,
+        pruneInternalFunctions: Boolean = true,
+        analysisCache: FunctionAnalysisCache? = null
+    ): Pair<DynamoModule, Int> {
         val allFns = module.allFunctions()
         val byId = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
         val byUniqueName = HashMap<String, DynamoFunctionDecl>()
@@ -43,10 +50,10 @@ class DynamoModuleDcePass(
         fun resolveCallee(sym: String): DynamoFunctionDecl? = byId[sym] ?: byUniqueName[sym]
 
         val dceModule = module.rewriteAllFunctions { fn ->
-            run(fn, ::resolveCallee)
+            runInternal(fn, ::resolveCallee, analysisCache)
         }
 
-        if (!pruneInternalFunctions) return dceModule
+        if (!pruneInternalFunctions) return dceModule to 0
 
         val reachableIds = computeReachableModuleFunctionIds(dceModule)
         val prunedFunctions = dceModule.functions.filter { fn ->
@@ -56,16 +63,23 @@ class DynamoModuleDcePass(
                 fn.name in dceModule.exports ||
                 fn.id in reachableIds
         }
-        return if (prunedFunctions.size == dceModule.functions.size) {
-            dceModule
+        val prunedCount = dceModule.functions.size - prunedFunctions.size
+        return if (prunedCount == 0) {
+            dceModule to 0
         } else {
-            dceModule.copy(functions = prunedFunctions)
+            dceModule.copy(functions = prunedFunctions) to prunedCount
         }
     }
 
     fun run(
         fn: DynamoFunctionDecl,
         resolveCallee: (String) -> DynamoFunctionDecl? = { null }
+    ): DynamoFunctionDecl = runInternal(fn, resolveCallee, null)
+
+    private fun runInternal(
+        fn: DynamoFunctionDecl,
+        resolveCallee: (String) -> DynamoFunctionDecl?,
+        analysisCache: FunctionAnalysisCache?
     ): DynamoFunctionDecl {
         if (fn.blocks.isEmpty()) return fn
 
@@ -73,13 +87,13 @@ class DynamoModuleDcePass(
         var changed = true
         while (changed) {
             changed = false
-            val withoutDeadWrites = eliminateDeadWritesToUnreadLocals(current)
-            if (withoutDeadWrites !== current && withoutDeadWrites != current) {
+            val withoutDeadWrites = eliminateDeadWritesToUnreadLocals(current, analysisCache)
+            if (withoutDeadWrites !== current) {
                 current = withoutDeadWrites
                 changed = true
             }
             val afterLiveness = eliminateDeadInstructions(current, resolveCallee)
-            if (afterLiveness != current) {
+            if (afterLiveness !== current) {
                 current = afterLiveness
                 changed = true
             }
@@ -94,13 +108,17 @@ class DynamoModuleDcePass(
         return current
     }
 
-    private fun eliminateDeadWritesToUnreadLocals(fn: DynamoFunctionDecl): DynamoFunctionDecl {
-        val defCounts = IntArray(fn.registerCount)
+    private fun eliminateDeadWritesToUnreadLocals(
+        fn: DynamoFunctionDecl,
+        analysisCache: FunctionAnalysisCache?
+    ): DynamoFunctionDecl {
+        val defCounts = analysisCache?.defUse(fn)?.defCounts
+        val localDefCounts = defCounts ?: IntArray(fn.registerCount)
         val localAllocRegs = HashSet<Int>()
         for (block in fn.blocks) {
             for (instr in block.instructions) {
                 if (instr.dst in 0 until fn.registerCount) {
-                    defCounts[instr.dst]++
+                    if (defCounts == null) localDefCounts[instr.dst]++
                     if (instr.opcode == DynamoOpcode.ALLOC_CELL ||
                         instr.opcode == DynamoOpcode.NEW_OBJECT ||
                         instr.opcode == DynamoOpcode.NEW_ARRAY
@@ -110,7 +128,7 @@ class DynamoModuleDcePass(
                 }
             }
         }
-        localAllocRegs.retainAll { reg -> defCounts[reg] == 1 }
+        localAllocRegs.retainAll { reg -> localDefCounts[reg] == 1 }
         if (localAllocRegs.isEmpty()) return fn
 
         for (block in fn.blocks) {
@@ -124,9 +142,7 @@ class DynamoModuleDcePass(
                         localAllocRegs.remove(instr.srcC)
                     }
                     else -> {
-                        for (r in instr.readRegisters()) {
-                            localAllocRegs.remove(r)
-                        }
+                        instr.forEachReadReg { r -> localAllocRegs.remove(r) }
                     }
                 }
             }
@@ -162,36 +178,49 @@ class DynamoModuleDcePass(
         fn: DynamoFunctionDecl,
         resolveCallee: (String) -> DynamoFunctionDecl?
     ): DynamoFunctionDecl {
-        val liveOutSets = livenessAnalyzer.computeBlockLiveOut(fn)
+        val liveOutBits = livenessAnalyzer.computeBlockLivenessBitsets(fn).second
+        val regCount = fn.registerCount
         var changed = false
         val newBlocks = fn.blocks.mapIndexed { bIdx, block ->
-            val live = liveOutSets[bIdx].toHashSet()
+            val live = liveOutBits[bIdx].copyOf()
             val keptReversed = ArrayList<DynamoInstruction>(block.instructions.size)
+            var blockChanged = false
 
             for (i in block.instructions.lastIndex downTo 0) {
                 val instr = block.instructions[i]
                 if (instr.opcode == DynamoOpcode.NOP && i < block.instructions.lastIndex) {
                     changed = true
+                    blockChanged = true
                     continue
                 }
+                val dst = instr.dst
+                val dstLive = dst in 0 until regCount &&
+                    (live[dst ushr 6] and (1L shl (dst and 63))) != 0L
                 val isRemovable = !instr.opcode.isTerminator() &&
-                    (instr.dst < 0 || instr.dst !in live) &&
+                    (dst < 0 || !dstLive) &&
                     isDeadEliminableOp(fn, instr, resolveCallee)
 
                 if (isRemovable) {
                     changed = true
+                    blockChanged = true
                     continue
                 }
                 keptReversed.add(instr)
-                if (instr.dst >= 0) {
-                    live.remove(instr.dst)
+                if (dst in 0 until regCount) {
+                    live[dst ushr 6] = live[dst ushr 6] and (1L shl (dst and 63)).inv()
                 }
-                for (r in instr.readRegisters()) {
-                    live.add(r)
+                instr.forEachReadReg { r ->
+                    if (r in 0 until regCount) {
+                        live[r ushr 6] = live[r ushr 6] or (1L shl (r and 63))
+                    }
                 }
             }
-            keptReversed.reverse()
-            block.copy(instructions = keptReversed)
+            if (!blockChanged) {
+                block
+            } else {
+                keptReversed.reverse()
+                block.copy(instructions = keptReversed)
+            }
         }
         return if (!changed) fn else fn.copy(blocks = newBlocks)
     }

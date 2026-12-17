@@ -26,26 +26,35 @@ internal class DynamoCfgDomTree(fn: DynamoFunctionDecl) {
     val domChildren: Array<ArrayList<Int>> = Array(blockCount) { ArrayList() }
 
     init {
+        val seenSucc = BooleanArray(blockCount)
         for (b in fn.blocks.indices) {
             val block = fn.blocks[b]
             val succList = succs[b]
-            for (s in block.allSuccessorIds()) {
-                if (s in 0 until blockCount && s !in succList) {
+            block.forEachAllSuccessorId { s ->
+                if (s in 0 until blockCount && !seenSucc[s]) {
+                    seenSucc[s] = true
                     succList.add(s)
                     preds[s].add(b)
                 }
             }
             for (region in fn.tryRegions) {
                 if (b in region.tryStartBlock..region.tryEndBlock) {
-                    if (region.catchBlock in 0 until blockCount && region.catchBlock !in succList) {
-                        succList.add(region.catchBlock)
-                        preds[region.catchBlock].add(b)
+                    val c = region.catchBlock
+                    if (c in 0 until blockCount && !seenSucc[c]) {
+                        seenSucc[c] = true
+                        succList.add(c)
+                        preds[c].add(b)
                     }
-                    if (region.finallyBlock in 0 until blockCount && region.finallyBlock !in succList) {
-                        succList.add(region.finallyBlock)
-                        preds[region.finallyBlock].add(b)
+                    val f = region.finallyBlock
+                    if (f in 0 until blockCount && !seenSucc[f]) {
+                        seenSucc[f] = true
+                        succList.add(f)
+                        preds[f].add(b)
                     }
                 }
+            }
+            for (i in succList.indices) {
+                seenSucc[succList[i]] = false
             }
         }
 
@@ -137,21 +146,34 @@ internal class DynamoCfgDomTree(fn: DynamoFunctionDecl) {
     }
 
     fun computeNaturalLoops(fn: DynamoFunctionDecl): List<NaturalLoopInfo> {
-        val byHeader = LinkedHashMap<Int, Pair<HashSet<Int>, ArrayList<Int>>>()
+        val words = (blockCount + 63) ushr 6
+        if (words == 0) return emptyList()
+        val byHeader = LinkedHashMap<Int, Pair<LongArray, ArrayList<Int>>>()
         for (u in rpo) {
-            for (h in fn.blocks[u].allSuccessorIds()) {
+            fn.blocks[u].forEachAllSuccessorId { h ->
                 if (h in 0 until blockCount && dominates(h, u)) {
-                    val entry = byHeader.getOrPut(h) { hashSetOf(h) to ArrayList() }
+                    val entry = byHeader.getOrPut(h) {
+                        val bits = LongArray(words)
+                        bits[h ushr 6] = bits[h ushr 6] or (1L shl (h and 63))
+                        bits to ArrayList()
+                    }
                     entry.second.add(u)
-                    val body = entry.first
-                    if (u != h && body.add(u)) {
+                    val bodyBits = entry.first
+                    val uMask = 1L shl (u and 63)
+                    if (u != h && (bodyBits[u ushr 6] and uMask) == 0L) {
+                        bodyBits[u ushr 6] = bodyBits[u ushr 6] or uMask
                         val stack = ArrayDeque<Int>()
                         stack.addLast(u)
                         while (stack.isNotEmpty()) {
                             val x = stack.removeLast()
                             for (p in preds[x]) {
-                                if (reachable[p] && body.add(p)) {
-                                    stack.addLast(p)
+                                if (reachable[p]) {
+                                    val pWord = p ushr 6
+                                    val pMask = 1L shl (p and 63)
+                                    if ((bodyBits[pWord] and pMask) == 0L) {
+                                        bodyBits[pWord] = bodyBits[pWord] or pMask
+                                        stack.addLast(p)
+                                    }
                                 }
                             }
                         }
@@ -160,7 +182,18 @@ internal class DynamoCfgDomTree(fn: DynamoFunctionDecl) {
             }
         }
         return byHeader.entries.map { (header, pair) ->
-            NaturalLoopInfo(header = header, body = pair.first, backEdgeSources = pair.second)
+            val bodySet = HashSet<Int>()
+            val bits = pair.first
+            for (w in bits.indices) {
+                var word = bits[w]
+                val base = w shl 6
+                while (word != 0L) {
+                    val bit = word.countTrailingZeroBits()
+                    bodySet.add(base + bit)
+                    word = word and (word - 1L)
+                }
+            }
+            NaturalLoopInfo(header = header, body = bodySet, backEdgeSources = pair.second)
         }.sortedBy { it.body.size }
     }
 
@@ -175,17 +208,12 @@ internal class DynamoCfgDomTree(fn: DynamoFunctionDecl) {
     }
 }
 
-internal fun com.nexustools.jitdynamo.ir.DynamoBasicBlock.allSuccessorIds(): List<Int> {
-    val term = terminatorOrNull() ?: return emptyList()
-    val base = term.successorBlocks()
-    if (term.opcode == DynamoOpcode.GUARD_TYPE && base.isEmpty()) {
-        return buildList {
-            if (term.targetBlock >= 0) add(term.targetBlock)
-            if (term.falseBlock >= 0 && term.falseBlock != term.targetBlock) add(term.falseBlock)
-        }
-    }
-    return base
+internal inline fun com.nexustools.jitdynamo.ir.DynamoBasicBlock.forEachAllSuccessorId(action: (Int) -> Unit) {
+    terminatorOrNull()?.forEachSuccessor(action)
 }
+
+internal fun com.nexustools.jitdynamo.ir.DynamoBasicBlock.allSuccessorIds(): List<Int> =
+    terminatorOrNull()?.successorBlocks() ?: emptyList()
 
 internal fun DynamoInstruction.remapBlockTargets(oldToNew: IntArray): DynamoInstruction = when (opcode) {
     DynamoOpcode.JUMP -> copy(targetBlock = oldToNew[targetBlock])
@@ -276,15 +304,33 @@ internal fun activeTryRegionSet(blockId: Int, tryRegions: List<DynamoTryRegion>)
     return set
 }
 
+internal inline fun <T> mapListPreservingIdentity(
+    list: List<T>,
+    transform: (T) -> T
+): List<T> {
+    if (list.isEmpty()) return list
+    var copy: ArrayList<T>? = null
+    for (i in list.indices) {
+        val orig = list[i]
+        val mapped = transform(orig)
+        if (mapped !== orig) {
+            val out = copy ?: ArrayList<T>(list.size).also { arr ->
+                for (j in 0 until i) arr.add(list[j])
+                copy = arr
+            }
+            out.add(mapped)
+        } else {
+            copy?.add(orig)
+        }
+    }
+    return copy ?: list
+}
+
 internal fun DynamoFunctionDecl.mapFunctionsRecursively(
     transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
 ): DynamoFunctionDecl {
-    val updatedNested = if (nestedFunctions.isEmpty()) {
-        nestedFunctions
-    } else {
-        nestedFunctions.map { it.mapFunctionsRecursively(transform) }
-    }
-    val withNested = if (updatedNested == nestedFunctions) this else copy(nestedFunctions = updatedNested)
+    val updatedNested = mapListPreservingIdentity(nestedFunctions) { it.mapFunctionsRecursively(transform) }
+    val withNested = if (updatedNested === nestedFunctions) this else copy(nestedFunctions = updatedNested)
     return transform(withNested)
 }
 
@@ -310,30 +356,92 @@ internal fun DynamoModule.collectAllClasses(): List<DynamoClassDecl> = buildList
 internal fun DynamoModule.rewriteAllFunctions(
     transform: (DynamoFunctionDecl) -> DynamoFunctionDecl
 ): DynamoModule {
-    fun rewriteClass(cls: DynamoClassDecl): DynamoClassDecl = cls.copy(
-        constructors = cls.constructors.map { it.copy(function = it.function.mapFunctionsRecursively(transform)) },
-        methods = cls.methods.map { it.copy(function = it.function.mapFunctionsRecursively(transform)) },
-        staticMethods = cls.staticMethods.map { it.copy(function = it.function.mapFunctionsRecursively(transform)) },
-        nestedClasses = cls.nestedClasses.map(::rewriteClass)
-    )
+    fun rewriteClass(cls: DynamoClassDecl): DynamoClassDecl {
+        val newCtors = mapListPreservingIdentity(cls.constructors) { ctor ->
+            val nf = ctor.function.mapFunctionsRecursively(transform)
+            if (nf === ctor.function) ctor else ctor.copy(function = nf)
+        }
+        val newMethods = mapListPreservingIdentity(cls.methods) { m ->
+            val nf = m.function.mapFunctionsRecursively(transform)
+            if (nf === m.function) m else m.copy(function = nf)
+        }
+        val newStaticMethods = mapListPreservingIdentity(cls.staticMethods) { m ->
+            val nf = m.function.mapFunctionsRecursively(transform)
+            if (nf === m.function) m else m.copy(function = nf)
+        }
+        val newNested = mapListPreservingIdentity(cls.nestedClasses, ::rewriteClass)
+        return if (newCtors === cls.constructors &&
+            newMethods === cls.methods &&
+            newStaticMethods === cls.staticMethods &&
+            newNested === cls.nestedClasses
+        ) {
+            cls
+        } else {
+            cls.copy(
+                constructors = newCtors,
+                methods = newMethods,
+                staticMethods = newStaticMethods,
+                nestedClasses = newNested
+            )
+        }
+    }
 
-    fun rewriteEnum(en: DynamoEnumDecl): DynamoEnumDecl = en.copy(
-        methods = en.methods.map { it.copy(function = it.function.mapFunctionsRecursively(transform)) },
-        staticMethods = en.staticMethods.map { it.copy(function = it.function.mapFunctionsRecursively(transform)) }
-    )
+    fun rewriteEnum(en: DynamoEnumDecl): DynamoEnumDecl {
+        val newMethods = mapListPreservingIdentity(en.methods) { m ->
+            val nf = m.function.mapFunctionsRecursively(transform)
+            if (nf === m.function) m else m.copy(function = nf)
+        }
+        val newStaticMethods = mapListPreservingIdentity(en.staticMethods) { m ->
+            val nf = m.function.mapFunctionsRecursively(transform)
+            if (nf === m.function) m else m.copy(function = nf)
+        }
+        return if (newMethods === en.methods && newStaticMethods === en.staticMethods) {
+            en
+        } else {
+            en.copy(methods = newMethods, staticMethods = newStaticMethods)
+        }
+    }
 
-    fun rewriteNamespace(ns: DynamoNamespaceDecl): DynamoNamespaceDecl = ns.copy(
-        functions = ns.functions.map { it.mapFunctionsRecursively(transform) },
-        classes = ns.classes.map(::rewriteClass),
-        enums = ns.enums.map(::rewriteEnum),
-        namespaces = ns.namespaces.map(::rewriteNamespace)
-    )
+    fun rewriteNamespace(ns: DynamoNamespaceDecl): DynamoNamespaceDecl {
+        val newFns = mapListPreservingIdentity(ns.functions) { it.mapFunctionsRecursively(transform) }
+        val newClasses = mapListPreservingIdentity(ns.classes, ::rewriteClass)
+        val newEnums = mapListPreservingIdentity(ns.enums, ::rewriteEnum)
+        val newNamespaces = mapListPreservingIdentity(ns.namespaces, ::rewriteNamespace)
+        return if (newFns === ns.functions &&
+            newClasses === ns.classes &&
+            newEnums === ns.enums &&
+            newNamespaces === ns.namespaces
+        ) {
+            ns
+        } else {
+            ns.copy(
+                functions = newFns,
+                classes = newClasses,
+                enums = newEnums,
+                namespaces = newNamespaces
+            )
+        }
+    }
 
-    return copy(
-        topLevelInit = topLevelInit?.mapFunctionsRecursively(transform),
-        functions = functions.map { it.mapFunctionsRecursively(transform) },
-        classes = classes.map(::rewriteClass),
-        enums = enums.map(::rewriteEnum),
-        namespaces = namespaces.map(::rewriteNamespace)
-    )
+    val newInit = topLevelInit?.let { it.mapFunctionsRecursively(transform) }
+    val newFns = mapListPreservingIdentity(functions) { it.mapFunctionsRecursively(transform) }
+    val newClasses = mapListPreservingIdentity(classes, ::rewriteClass)
+    val newEnums = mapListPreservingIdentity(enums, ::rewriteEnum)
+    val newNamespaces = mapListPreservingIdentity(namespaces, ::rewriteNamespace)
+    return if (newInit === topLevelInit &&
+        newFns === functions &&
+        newClasses === classes &&
+        newEnums === enums &&
+        newNamespaces === namespaces
+    ) {
+        this
+    } else {
+        copy(
+            topLevelInit = newInit,
+            functions = newFns,
+            classes = newClasses,
+            enums = newEnums,
+            namespaces = newNamespaces
+        )
+    }
 }

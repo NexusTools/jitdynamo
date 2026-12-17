@@ -4,7 +4,7 @@ package com.nexustools.jitdynamo.native
  * Pure-Kotlin AArch64 (ARM64) machine-code assembler emitting 32-bit little-endian instructions
  * and PC-relative branch relocations into a [NativeCodeBuffer].
  */
-class AArch64Assembler(val buffer: NativeCodeBuffer = NativeCodeBuffer()) {
+internal class AArch64Assembler(val buffer: NativeCodeBuffer = NativeCodeBuffer()) {
 
     fun createLabel(name: String? = null): NativeLabel = buffer.createLabel(name)
 
@@ -93,6 +93,13 @@ class AArch64Assembler(val buffer: NativeCodeBuffer = NativeCodeBuffer()) {
         requireNotXzr(base, "ldrImm base")
         val imm12 = encodeUnsignedScaledOffset8(offsetBytes, "ldrImm")
         val insn = 0xF9400000.toInt() or (imm12 shl 10) or (base.code shl 5) or dst.code
+        buffer.emit32LE(insn)
+    }
+
+    fun ldar(dst: AArch64Register, base: AArch64Register) {
+        requireNotSp(dst, "ldar dst")
+        requireNotXzr(base, "ldar base")
+        val insn = 0xC8DFFC00.toInt() or (base.code shl 5) or dst.code
         buffer.emit32LE(insn)
     }
 

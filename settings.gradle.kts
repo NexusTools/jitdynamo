@@ -11,7 +11,9 @@ pluginManagement {
         while (parentGradle != null && !found) {
             found = try {
                 parentGradle.includedBuilds.any { it.name == "knode" }
-            } catch (_: Throwable) {
+            } catch (_: IllegalStateException) {
+                false
+            } catch (_: UnsupportedOperationException) {
                 false
             }
             if (!found) {
@@ -21,7 +23,9 @@ pluginManagement {
                         it.toPath().toRealPath().toFile() != selfDirCanonical &&
                             java.io.File(it, "lib/knode/settings.gradle.kts").isFile
                     }
-                } catch (_: Throwable) {
+                } catch (_: java.io.IOException) {
+                    false
+                } catch (_: SecurityException) {
                     false
                 }
             }
@@ -76,19 +80,23 @@ fun parentHasIncludedBuild(targetName: String): Boolean {
     while (parentGradle != null) {
         val matchedByBuild = try {
             parentGradle.includedBuilds.any { it.name == targetName }
-        } catch (_: Throwable) {
+        } catch (_: IllegalStateException) {
+            false
+        } catch (_: UnsupportedOperationException) {
             false
         }
         if (matchedByBuild) return true
         val matchedByDir = try {
             val baseDir = parentGradle.startParameter.projectDir ?: parentGradle.startParameter.currentDir
-            baseDir != null && generateSequence(baseDir) { it.parentFile }
+            generateSequence(baseDir) { it.parentFile }
                 .take(5)
                 .any { dir ->
                     dir.toPath().toRealPath().toFile() != selfDirCanonical &&
                         java.io.File(dir, "lib/$targetName/settings.gradle.kts").isFile
                 }
-        } catch (_: Throwable) {
+        } catch (_: java.io.IOException) {
+            false
+        } catch (_: SecurityException) {
             false
         }
         if (matchedByDir) return true

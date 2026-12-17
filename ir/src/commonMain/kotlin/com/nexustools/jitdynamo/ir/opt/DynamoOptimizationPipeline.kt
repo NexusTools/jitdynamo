@@ -3,7 +3,6 @@ package com.nexustools.jitdynamo.ir.opt
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionEffects
 import com.nexustools.jitdynamo.ir.DynamoModule
-import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoType
 
 /**
@@ -40,8 +39,17 @@ class DynamoOptimizationPipeline(
 
     fun optimizeModule(module: DynamoModule): DynamoModule {
         if (level == DynamoOptimizationLevel.O0) {
-            lastStats = DynamoOptimizationStats()
-            return module
+            if (passesByPhase.isEmpty()) {
+                lastStats = DynamoOptimizationStats()
+                return module
+            }
+            val analysisCache = FunctionAnalysisCache()
+            var current = module
+            for (phase in DynamoOptimizationPhase.entries) {
+                current = runCustomPhase(phase, current, analysisCache).first
+            }
+            lastStats = DynamoOptimizationStats(roundsExecuted = 1)
+            return current
         }
 
         val maxRounds = maxRoundsOverride ?: when (level) {
@@ -66,6 +74,7 @@ class DynamoOptimizationPipeline(
             )
         }
 
+        val analysisCache = FunctionAnalysisCache()
         var current = module
         var rounds = 0
         var blocksSimplified = 0
@@ -82,119 +91,191 @@ class DynamoOptimizationPipeline(
 
         for (round in 0 until maxRounds) {
             rounds++
-            val roundStart = current
+            var roundChanged = false
 
-            current = runCustomPhase(DynamoOptimizationPhase.PRE_SIMPLIFY, current)
+            val preSimp = runCustomPhase(DynamoOptimizationPhase.PRE_SIMPLIFY, current, analysisCache)
+            if (preSimp.second) {
+                current = preSimp.first
+                roundChanged = true
+            }
 
             if (level == DynamoOptimizationLevel.O1) {
-                val b0 = countBlocks(current)
-                current = cfgSimplifier.runModule(current)
-                blocksSimplified += (b0 - countBlocks(current)).coerceAtLeast(0)
+                val (afterCfg, cfgBlocks) = cfgSimplifier.runModuleTracked(current)
+                if (afterCfg !== current) {
+                    current = afterCfg
+                    roundChanged = true
+                }
+                blocksSimplified += cfgBlocks
 
-                current = runCustomPhase(DynamoOptimizationPhase.POST_IPSCCP, current)
+                val postIpsccp = runCustomPhase(DynamoOptimizationPhase.POST_IPSCCP, current, analysisCache)
+                if (postIpsccp.second) {
+                    current = postIpsccp.first
+                    roundChanged = true
+                }
 
-                val c0 = countNonConstOps(current)
-                current = constPrecompPass.runModule(current)
-                constantsPrecomputed += (c0 - countNonConstOps(current)).coerceAtLeast(0)
+                val (afterPrecomp, folded) = constPrecompPass.runModuleTracked(current, analysisCache)
+                if (afterPrecomp !== current) {
+                    current = afterPrecomp
+                    roundChanged = true
+                }
+                constantsPrecomputed += folded
 
-                val f0 = current.functions.size
-                current = dcePass.runModule(current, pruneInternalFunctions = true)
-                functionsPruned += (f0 - current.functions.size).coerceAtLeast(0)
+                val (afterDce, pruned) = dcePass.runModuleTracked(current, pruneInternalFunctions = true, analysisCache = analysisCache)
+                if (afterDce !== current) {
+                    current = afterDce
+                    roundChanged = true
+                }
+                functionsPruned += pruned
 
-                current = runCustomPhase(DynamoOptimizationPhase.FINAL_CLEANUP, current)
+                val finalClean = runCustomPhase(DynamoOptimizationPhase.FINAL_CLEANUP, current, analysisCache)
+                if (finalClean.second) {
+                    current = finalClean.first
+                    roundChanged = true
+                }
 
-                if (current == roundStart) break
+                if (!roundChanged) break
                 continue
             }
 
             // 1. Effect analysis
-            current = effectAnalyzer.analyzeModule(current)
+            val afterEffects = effectAnalyzer.analyzeModule(current)
+            if (afterEffects !== current) {
+                current = afterEffects
+                roundChanged = true
+            }
 
             // 2. CFG simplification
-            val beforeCfgBlocks = countBlocks(current)
-            current = cfgSimplifier.runModule(current)
-            blocksSimplified += (beforeCfgBlocks - countBlocks(current)).coerceAtLeast(0)
+            val (afterCfg, cfgBlocks) = cfgSimplifier.runModuleTracked(current)
+            if (afterCfg !== current) {
+                current = afterCfg
+                roundChanged = true
+            }
+            blocksSimplified += cfgBlocks
 
             // 3. IPSCCP
-            val beforeIpsccp = countNonConstOps(current)
-            val (afterIpsccp, ipsccpKnownConsts) = ipsccpPass.runModuleWithFacts(current)
-            current = afterIpsccp
-            constantsPrecomputed += (beforeIpsccp - countNonConstOps(current)).coerceAtLeast(0)
-            current = runCustomPhase(DynamoOptimizationPhase.POST_IPSCCP, current, cachedConstants = ipsccpKnownConsts)
+            val ipsccpRes = ipsccpPass.runModuleTracked(current)
+            if (ipsccpRes.module !== current) {
+                current = ipsccpRes.module
+                roundChanged = true
+            }
+            constantsPrecomputed += ipsccpRes.constantsPrecomputed
+            val postIpsccp = runCustomPhase(
+                DynamoOptimizationPhase.POST_IPSCCP,
+                current,
+                analysisCache,
+                cachedConstants = ipsccpRes.knownConstants
+            )
+            if (postIpsccp.second) {
+                current = postIpsccp.first
+                roundChanged = true
+            }
 
             // 4. CTFE & Constant precomputation
-            val beforePrecomp = countNonConstOps(current)
-            current = constPrecompPass.runModule(current)
-            constantsPrecomputed += (beforePrecomp - countNonConstOps(current)).coerceAtLeast(0)
+            val (afterPrecomp, precompFolded) = constPrecompPass.runModuleTracked(current, analysisCache)
+            if (afterPrecomp !== current) {
+                current = afterPrecomp
+                roundChanged = true
+            }
+            constantsPrecomputed += precompFolded
 
             // 5. Type specialization
-            val beforeDyn = countOpcode(current, ::isDynSpecializable)
-            current = typeSpecializerPass.runModule(current)
-            typesSpecialized += (beforeDyn - countOpcode(current, ::isDynSpecializable)).coerceAtLeast(0)
-            current = runCustomPhase(DynamoOptimizationPhase.POST_SPECIALIZE, current)
+            val (afterSpec, specOps) = typeSpecializerPass.runModuleTracked(current, analysisCache)
+            if (afterSpec !== current) {
+                current = afterSpec
+                roundChanged = true
+            }
+            typesSpecialized += specOps
+            val postSpec = runCustomPhase(DynamoOptimizationPhase.POST_SPECIALIZE, current, analysisCache)
+            if (postSpec.second) {
+                current = postSpec.first
+                roundChanged = true
+            }
 
             // 6. Devirtualization
-            val beforeVirt = countOpcode(current) {
-                it == DynamoOpcode.CALL_VIRTUAL || it == DynamoOpcode.CALL_METHOD_IC ||
-                    it == DynamoOpcode.GET_PROP_IC || it == DynamoOpcode.SET_PROP_IC
+            val (afterDevirt, devirtOps) = devirtualizerPass.runModuleTracked(current)
+            if (afterDevirt !== current) {
+                current = afterDevirt
+                roundChanged = true
             }
-            current = devirtualizerPass.runModule(current)
-            val afterVirt = countOpcode(current) {
-                it == DynamoOpcode.CALL_VIRTUAL || it == DynamoOpcode.CALL_METHOD_IC ||
-                    it == DynamoOpcode.GET_PROP_IC || it == DynamoOpcode.SET_PROP_IC
-            }
-            callsDevirtualized += (beforeVirt - afterVirt).coerceAtLeast(0)
+            callsDevirtualized += devirtOps
 
             // 7. Function inlining
-            current = runCustomPhase(DynamoOptimizationPhase.PRE_INLINE, current)
-            val beforeDirect = countOpcode(current) { it == DynamoOpcode.CALL_DIRECT }
-            current = inlinerPass.runModule(current)
-            callsInlined += (beforeDirect - countOpcode(current) { it == DynamoOpcode.CALL_DIRECT }).coerceAtLeast(0)
-            current = runCustomPhase(DynamoOptimizationPhase.POST_INLINE, current)
+            val preInline = runCustomPhase(DynamoOptimizationPhase.PRE_INLINE, current, analysisCache)
+            if (preInline.second) {
+                current = preInline.first
+                roundChanged = true
+            }
+            val (afterInline, inlinedOps) = inlinerPass.runModuleTracked(current, analysisCache)
+            if (afterInline !== current) {
+                current = afterInline
+                roundChanged = true
+            }
+            callsInlined += inlinedOps
+            val postInline = runCustomPhase(DynamoOptimizationPhase.POST_INLINE, current, analysisCache)
+            if (postInline.second) {
+                current = postInline.first
+                roundChanged = true
+            }
 
             // 8. GVN/CSE + strength reduction
-            val beforeDivMul = countOpcode(current) {
-                it == DynamoOpcode.MUL_I64 || it == DynamoOpcode.DIV_I64 || it == DynamoOpcode.REM_I64
+            val (afterGvn, gvnOps, strengthOps) = gvnCsePass.runModuleTracked(current, analysisCache)
+            if (afterGvn !== current) {
+                current = afterGvn
+                roundChanged = true
             }
-            val beforeMoves = countOpcode(current) { it == DynamoOpcode.MOVE }
-            current = gvnCsePass.runModule(current)
-            val afterDivMul = countOpcode(current) {
-                it == DynamoOpcode.MUL_I64 || it == DynamoOpcode.DIV_I64 || it == DynamoOpcode.REM_I64
-            }
-            strengthReduced += (beforeDivMul - afterDivMul).coerceAtLeast(0)
-            gvnEliminated += (countOpcode(current) { it == DynamoOpcode.MOVE } - beforeMoves).coerceAtLeast(0)
+            gvnEliminated += gvnOps
+            strengthReduced += strengthOps
 
             // 9. LICM
-            val beforeNops = countOpcode(current) { it == DynamoOpcode.NOP }
-            current = licmPass.runModule(current)
-            instructionsHoisted += (countOpcode(current) { it == DynamoOpcode.NOP } - beforeNops).coerceAtLeast(0)
-            current = runCustomPhase(DynamoOptimizationPhase.POST_LICM, current)
+            val (afterLicm, hoistedOps) = licmPass.runModuleTracked(current, analysisCache)
+            if (afterLicm !== current) {
+                current = afterLicm
+                roundChanged = true
+            }
+            instructionsHoisted += hoistedOps
+            val postLicm = runCustomPhase(DynamoOptimizationPhase.POST_LICM, current, analysisCache)
+            if (postLicm.second) {
+                current = postLicm.first
+                roundChanged = true
+            }
 
             // 10. Escape analysis
-            val beforeAllocs = countOpcode(current) {
-                it == DynamoOpcode.ALLOC_CELL || it == DynamoOpcode.NEW_OBJECT || it == DynamoOpcode.NEW_ARRAY
+            val (afterEscape, scalarizedOps) = escapeAnalysisPass.runModuleTracked(current, analysisCache)
+            if (afterEscape !== current) {
+                current = afterEscape
+                roundChanged = true
             }
-            current = escapeAnalysisPass.runModule(current)
-            allocationsScalarized += (beforeAllocs - countOpcode(current) {
-                it == DynamoOpcode.ALLOC_CELL || it == DynamoOpcode.NEW_OBJECT || it == DynamoOpcode.NEW_ARRAY
-            }).coerceAtLeast(0)
+            allocationsScalarized += scalarizedOps
 
             // 11. Tail-call optimization
-            val beforeTcoCalls = countOpcode(current) { it == DynamoOpcode.CALL_DIRECT }
-            current = tcoPass.runModule(current)
-            tailCallsEliminated += (beforeTcoCalls - countOpcode(current) { it == DynamoOpcode.CALL_DIRECT }).coerceAtLeast(0)
+            val (afterTco, tcoOps) = tcoPass.runModuleTracked(current)
+            if (afterTco !== current) {
+                current = afterTco
+                roundChanged = true
+            }
+            tailCallsEliminated += tcoOps
 
             // 12. CFG simplification + Enhanced Module DCE
-            val bPre = countBlocks(current)
-            val fPre = current.functions.size
-            current = cfgSimplifier.runModule(current)
-            current = dcePass.runModule(current, pruneInternalFunctions = true)
-            blocksSimplified += (bPre - countBlocks(current)).coerceAtLeast(0)
-            functionsPruned += (fPre - current.functions.size).coerceAtLeast(0)
+            val (afterCfg2, cfgBlocks2) = cfgSimplifier.runModuleTracked(current)
+            if (afterCfg2 !== current) {
+                current = afterCfg2
+                roundChanged = true
+            }
+            blocksSimplified += cfgBlocks2
+            val (afterDce, prunedFns) = dcePass.runModuleTracked(current, pruneInternalFunctions = true, analysisCache = analysisCache)
+            if (afterDce !== current) {
+                current = afterDce
+                roundChanged = true
+            }
+            functionsPruned += prunedFns
 
-            current = runCustomPhase(DynamoOptimizationPhase.FINAL_CLEANUP, current)
+            val finalClean = runCustomPhase(DynamoOptimizationPhase.FINAL_CLEANUP, current, analysisCache)
+            if (finalClean.second) {
+                current = finalClean.first
+                roundChanged = true
+            }
 
-            if (current == roundStart) break
+            if (!roundChanged) break
         }
 
         if (level != DynamoOptimizationLevel.O1) {
@@ -219,8 +300,10 @@ class DynamoOptimizationPipeline(
     }
 
     fun optimizeFunction(fn: DynamoFunctionDecl): DynamoFunctionDecl {
-        if (fn.blocks.isEmpty() || level == DynamoOptimizationLevel.O0) {
-            if (level == DynamoOptimizationLevel.O0) lastStats = DynamoOptimizationStats()
+        if (fn.blocks.isEmpty() || (level == DynamoOptimizationLevel.O0 && passesByPhase.isEmpty())) {
+            if (level == DynamoOptimizationLevel.O0 && passesByPhase.isEmpty()) {
+                lastStats = DynamoOptimizationStats()
+            }
             return fn
         }
         val synthetic = DynamoModule(
@@ -235,24 +318,28 @@ class DynamoOptimizationPipeline(
     private fun runCustomPhase(
         phase: DynamoOptimizationPhase,
         module: DynamoModule,
+        analysisCache: FunctionAnalysisCache,
         cachedConstants: Map<String, Map<Int, Any?>>? = null
-    ): DynamoModule {
-        val passes = passesByPhase[phase] ?: return module
+    ): Pair<DynamoModule, Boolean> {
+        val passes = passesByPhase[phase] ?: return module to false
         var current = module
         var reuseConstants = cachedConstants
+        var anyChanged = false
         for (pass in passes) {
-            val context = buildPassContext(current, reuseConstants)
+            val context = buildPassContext(current, analysisCache, reuseConstants)
             val next = pass.optimize(current, context)
-            if (next != current) {
+            if (next !== current) {
                 current = next
                 reuseConstants = null
+                anyChanged = true
             }
         }
-        return current
+        return current to anyChanged
     }
 
     private fun buildPassContext(
         module: DynamoModule,
+        analysisCache: FunctionAnalysisCache,
         cachedConstants: Map<String, Map<Int, Any?>>?
     ): DynamoOptimizationPassContext {
         val constants = cachedConstants ?: ipsccpPass.collectKnownConstants(module)
@@ -263,7 +350,7 @@ class DynamoOptimizationPipeline(
         for (fn in allFns) {
             effects[fn.id] = fn.effects
             if (fn.blocks.isNotEmpty()) {
-                depths[fn.id] = DynamoCfgDomTree(fn).computeLoopNestingDepth(fn)
+                depths[fn.id] = analysisCache.loopDepths(fn)
             }
         }
         return DynamoOptimizationPassContext(
@@ -275,43 +362,5 @@ class DynamoOptimizationPipeline(
             functionEffects = effects,
             loopDepths = depths
         )
-    }
-
-    private fun countBlocks(module: DynamoModule): Int =
-        module.allFunctions().sumOf { it.blocks.size }
-
-    private fun countNonConstOps(module: DynamoModule): Int =
-        countOpcode(module) { op ->
-            op != DynamoOpcode.CONST_I32 &&
-                op != DynamoOpcode.CONST_I64 &&
-                op != DynamoOpcode.CONST_F64 &&
-                op != DynamoOpcode.CONST_BOOL &&
-                op != DynamoOpcode.CONST_STR &&
-                op != DynamoOpcode.CONST_NULL &&
-                op != DynamoOpcode.CONST_BYTES &&
-                op != DynamoOpcode.NOP
-        }
-
-    private inline fun countOpcode(module: DynamoModule, predicate: (DynamoOpcode) -> Boolean): Int {
-        var count = 0
-        for (fn in module.allFunctions()) {
-            for (block in fn.blocks) {
-                for (instr in block.instructions) {
-                    if (predicate(instr.opcode)) count++
-                }
-            }
-        }
-        return count
-    }
-
-    private fun isDynSpecializable(op: DynamoOpcode): Boolean = when (op) {
-        DynamoOpcode.DYN_ADD, DynamoOpcode.DYN_SUB, DynamoOpcode.DYN_MUL, DynamoOpcode.DYN_DIV,
-        DynamoOpcode.DYN_MOD, DynamoOpcode.DYN_BIT_AND, DynamoOpcode.DYN_BIT_OR, DynamoOpcode.DYN_BIT_XOR,
-        DynamoOpcode.DYN_SHL, DynamoOpcode.DYN_SHR, DynamoOpcode.DYN_USHR, DynamoOpcode.DYN_EQ,
-        DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_EQ, DynamoOpcode.DYN_STRICT_NE,
-        DynamoOpcode.DYN_LT, DynamoOpcode.DYN_LE, DynamoOpcode.DYN_GT, DynamoOpcode.DYN_GE,
-        DynamoOpcode.DYN_NEG, DynamoOpcode.DYN_NOT, DynamoOpcode.DYN_TO_BOOL, DynamoOpcode.DYN_CAST,
-        DynamoOpcode.UNBOX, DynamoOpcode.GUARD_TYPE -> true
-        else -> false
     }
 }

@@ -3,7 +3,7 @@ package com.nexustools.jitdynamo.native
 /**
  * AArch64 64-bit scalar floating-point registers (D0..D31).
  */
-enum class AArch64FpRegister(val code: Int) {
+internal enum class AArch64FpRegister(val code: Int) {
     D0(0),
     D1(1),
     D2(2),

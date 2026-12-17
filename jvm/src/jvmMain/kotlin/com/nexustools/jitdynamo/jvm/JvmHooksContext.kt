@@ -6,10 +6,12 @@ import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
 import com.nexustools.jitdynamo.ir.DynamoRegexDescriptor
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import java.lang.invoke.MutableCallSite
+import java.lang.invoke.SwitchPoint
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
@@ -107,9 +109,26 @@ object JvmHooksContext {
             getModuleContext(type.classLoader)?.let { WeakReference(it) }
     }
 
-    private val threadHooksStack = ThreadLocal.withInitial { ArrayDeque<DynamoRuntimeHooks>() }
-    private val threadReceiverStack = ThreadLocal.withInitial { ArrayDeque<Any?>() }
+    private val threadHooksStack = ThreadLocal<ArrayDeque<DynamoRuntimeHooks>?>()
+    private val threadReceiverStack = ThreadLocal<ArrayDeque<Any?>?>()
     private val nullReceiverSentinel = Any()
+    private val hooksOverrideLock = Any()
+
+    @Volatile
+    private var activeOverrideCount: Int = 0
+
+    @Volatile
+    private var hooksOverrideSwitchPointValue: SwitchPoint = SwitchPoint()
+
+    @Volatile
+    var anyThreadHooksOverridden: Boolean = false
+        private set
+
+    @Volatile
+    var trackIcHitStats: Boolean = false
+
+    val hooksOverrideSwitchPoint: SwitchPoint
+        get() = hooksOverrideSwitchPointValue
 
     fun registerToken(hooks: DynamoRuntimeHooks): Long {
         val token = nextToken.getAndIncrement()
@@ -126,7 +145,7 @@ object JvmHooksContext {
     fun getHooksByToken(token: Long): DynamoRuntimeHooks? = tokenRegistry[token]
 
     fun requireHooksByToken(token: Long): DynamoRuntimeHooks =
-        tokenRegistry[token] ?: throw IllegalStateException("No DynamoRuntimeHooks registered for token $token")
+        tokenRegistry[token] ?: throw DynamoException(token, "No DynamoRuntimeHooks registered for token $token")
 
     fun registerClassLoaderContext(classLoader: ClassLoader, context: ModuleContext) {
         classLoaderRegistry[classLoader] = context
@@ -145,21 +164,64 @@ object JvmHooksContext {
 
     fun getModuleContext(callerClass: Class<*>): ModuleContext? {
         classContextCache.get(callerClass)?.get()?.let { return it }
-        return getModuleContext(callerClass.classLoader)
+        val live = getModuleContext(callerClass.classLoader)
+        if (live != null) {
+            classContextCache.remove(callerClass)
+        }
+        return live
     }
 
-    fun currentHooksOrNull(): DynamoRuntimeHooks? = threadHooksStack.get().lastOrNull()
+    fun currentHooksOrNull(): DynamoRuntimeHooks? {
+        if (activeOverrideCount == 0) return null
+        return threadHooksStack.get()?.lastOrNull()
+    }
 
     fun pushHooks(hooks: DynamoRuntimeHooks) {
-        threadHooksStack.get().addLast(hooks)
+        var stack = threadHooksStack.get()
+        if (stack == null) {
+            stack = ArrayDeque()
+            threadHooksStack.set(stack)
+        }
+        stack.addLast(hooks)
+        synchronized(hooksOverrideLock) {
+            activeOverrideCount++
+            anyThreadHooksOverridden = true
+            val sp = hooksOverrideSwitchPointValue
+            if (!sp.hasBeenInvalidated()) {
+                SwitchPoint.invalidateAll(arrayOf(sp))
+            }
+        }
     }
 
     fun popHooks() {
         val stack = threadHooksStack.get()
-        if (stack.isNotEmpty()) {
+        val popped = if (stack != null && stack.isNotEmpty()) {
             stack.removeLast()
+            if (stack.isEmpty()) {
+                threadHooksStack.remove()
+            }
+            true
+        } else {
+            if (stack != null) {
+                threadHooksStack.remove()
+            }
+            false
+        }
+        if (popped) {
+            synchronized(hooksOverrideLock) {
+                if (activeOverrideCount > 0) {
+                    activeOverrideCount--
+                }
+                if (activeOverrideCount == 0 && hooksOverrideSwitchPointValue.hasBeenInvalidated()) {
+                    hooksOverrideSwitchPointValue = SwitchPoint()
+                }
+            }
         }
     }
+
+    internal fun hasThreadLocalHookStack(): Boolean = threadHooksStack.get() != null
+
+    internal fun hasThreadLocalReceiverStack(): Boolean = threadReceiverStack.get() != null
 
     inline fun <T> withHooks(hooks: DynamoRuntimeHooks, block: () -> T): T {
         pushHooks(hooks)
@@ -171,18 +233,26 @@ object JvmHooksContext {
     }
 
     fun currentReceiver(): Any? {
-        val top = threadReceiverStack.get().lastOrNull() ?: return null
+        val top = threadReceiverStack.get()?.lastOrNull() ?: return null
         return if (top === nullReceiverSentinel) null else top
     }
 
     fun pushReceiver(receiver: Any?) {
-        threadReceiverStack.get().addLast(receiver ?: nullReceiverSentinel)
+        var stack = threadReceiverStack.get()
+        if (stack == null) {
+            stack = ArrayDeque()
+            threadReceiverStack.set(stack)
+        }
+        stack.addLast(receiver ?: nullReceiverSentinel)
     }
 
     fun popReceiver() {
-        val stack = threadReceiverStack.get()
+        val stack = threadReceiverStack.get() ?: return
         if (stack.isNotEmpty()) {
             stack.removeLast()
+        }
+        if (stack.isEmpty()) {
+            threadReceiverStack.remove()
         }
     }
 
@@ -195,8 +265,23 @@ object JvmHooksContext {
         }
     }
 
-    fun resolveHooks(callerClass: Class<*>): DynamoRuntimeHooks =
-        currentHooksOrNull()
-            ?: getModuleContext(callerClass)?.hooks
-            ?: throw IllegalStateException("No DynamoRuntimeHooks bound for ${callerClass.name}")
+    fun resolveHooks(callerClass: Class<*>): DynamoRuntimeHooks {
+        if (activeOverrideCount > 0) {
+            threadHooksStack.get()?.lastOrNull()?.let { return it }
+        }
+        return getModuleContext(callerClass)?.hooks
+            ?: throw DynamoException(callerClass, "No DynamoRuntimeHooks bound for ${callerClass.name}")
+    }
+
+    internal fun resolveHooks(
+        callerClass: Class<*>,
+        cachedContextRef: WeakReference<ModuleContext>?
+    ): DynamoRuntimeHooks {
+        if (activeOverrideCount > 0) {
+            threadHooksStack.get()?.lastOrNull()?.let { return it }
+        }
+        cachedContextRef?.get()?.takeIf { it.classLoaderOrNull() != null }?.let { return it.hooks }
+        return getModuleContext(callerClass)?.hooks
+            ?: throw DynamoException(callerClass, "No DynamoRuntimeHooks bound for ${callerClass.name}")
+    }
 }

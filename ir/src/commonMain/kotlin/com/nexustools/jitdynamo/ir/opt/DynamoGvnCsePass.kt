@@ -8,6 +8,7 @@ import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoModifier
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoTryRegion
 import com.nexustools.jitdynamo.ir.DynamoType
 
 private sealed class GvnExprKey {
@@ -45,7 +46,13 @@ private fun narrowGvnTag(type: DynamoType?): DynamoType? = when (type) {
  * `GET_STATIC`/`GET_FIELD` reads, plus integer power-of-2 strength reduction (`MUL_I64`, `DIV_I64`, `REM_I64`).
  */
 class DynamoGvnCsePass {
-    fun runModule(module: DynamoModule): DynamoModule {
+    fun runModule(module: DynamoModule): DynamoModule =
+        runModuleTracked(module, null).first
+
+    internal fun runModuleTracked(
+        module: DynamoModule,
+        analysisCache: FunctionAnalysisCache? = null
+    ): Triple<DynamoModule, Int, Int> {
         val readonlyStatics = HashSet<String>()
         val readonlyFields = HashSet<String>()
         for (cls in module.collectAllClasses()) {
@@ -62,25 +69,40 @@ class DynamoGvnCsePass {
                 }
             }
         }
-        return module.rewriteAllFunctions { fn ->
-            run(fn, readonlyStatics, readonlyFields)
+        var totalGvn = 0
+        var totalStrength = 0
+        val updated = module.rewriteAllFunctions { fn ->
+            val (nextFn, gvn, strength) = runTracked(fn, readonlyStatics, readonlyFields, analysisCache)
+            totalGvn += gvn
+            totalStrength += strength
+            nextFn
         }
+        return Triple(updated, totalGvn, totalStrength)
     }
 
     fun run(
         fn: DynamoFunctionDecl,
         readonlyStatics: Set<String> = emptySet(),
         readonlyFields: Set<String> = emptySet()
-    ): DynamoFunctionDecl {
-        if (fn.blocks.isEmpty()) return fn
-        val afterStrength = applyStrengthReduction(fn)
-        return applyDominatorGvnCse(afterStrength, readonlyStatics, readonlyFields)
+    ): DynamoFunctionDecl = runTracked(fn, readonlyStatics, readonlyFields, null).first
+
+    private fun runTracked(
+        fn: DynamoFunctionDecl,
+        readonlyStatics: Set<String>,
+        readonlyFields: Set<String>,
+        analysisCache: FunctionAnalysisCache?
+    ): Triple<DynamoFunctionDecl, Int, Int> {
+        if (fn.blocks.isEmpty()) return Triple(fn, 0, 0)
+        val (afterStrength, strengthCount) = applyStrengthReductionTracked(fn)
+        val (afterGvn, gvnCount) = applyDominatorGvnCseTracked(afterStrength, readonlyStatics, readonlyFields, analysisCache)
+        return Triple(afterGvn, gvnCount, strengthCount)
     }
 
-    private fun applyStrengthReduction(fn: DynamoFunctionDecl): DynamoFunctionDecl {
+    private fun applyStrengthReductionTracked(fn: DynamoFunctionDecl): Pair<DynamoFunctionDecl, Int> {
         val poolSession = DynamoConstantPoolSession(fn.constantPool)
         val regTypes = fn.registerTypes.toMutableList()
         var changed = false
+        var reducedCount = 0
 
         fun allocI64(): Int {
             val r = regTypes.size
@@ -124,6 +146,7 @@ class DynamoGvnCsePass {
                                 }
                                 emitted = true
                                 changed = true
+                                reducedCount++
                             }
                         }
                         DynamoOpcode.DIV_I64 -> {
@@ -149,6 +172,7 @@ class DynamoGvnCsePass {
                                 }
                                 emitted = true
                                 changed = true
+                                reducedCount++
                             }
                         }
                         DynamoOpcode.REM_I64 -> {
@@ -180,6 +204,7 @@ class DynamoGvnCsePass {
                                 }
                                 emitted = true
                                 changed = true
+                                reducedCount++
                             }
                         }
                         else -> Unit
@@ -231,14 +256,14 @@ class DynamoGvnCsePass {
         }
 
         return if (!changed) {
-            fn
+            fn to 0
         } else {
             fn.copy(
                 blocks = newBlocks,
                 registerCount = regTypes.size,
                 registerTypes = regTypes,
                 constantPool = poolSession.build()
-            )
+            ) to reducedCount
         }
     }
 
@@ -268,15 +293,17 @@ class DynamoGvnCsePass {
 
     private fun isPositivePowerOfTwo(v: Long): Boolean = v > 0L && (v and (v - 1L)) == 0L
 
-    private fun applyDominatorGvnCse(
+    private fun applyDominatorGvnCseTracked(
         fn: DynamoFunctionDecl,
         readonlyStatics: Set<String>,
-        readonlyFields: Set<String>
-    ): DynamoFunctionDecl {
-        val dom = DynamoCfgDomTree(fn)
+        readonlyFields: Set<String>,
+        analysisCache: FunctionAnalysisCache?
+    ): Pair<DynamoFunctionDecl, Int> {
+        val dom = analysisCache?.domTree(fn) ?: DynamoCfgDomTree(fn)
         val outBlocks = fn.blocks.toMutableList()
         var nextVn = 1
         var changed = false
+        var gvnMovesEmitted = 0
 
         // Precompute per-block writes and memory side effects for sound join-point invalidation.
         val blockWrittenRegs = Array(fn.blocks.size) { b ->
@@ -307,6 +334,24 @@ class DynamoGvnCsePass {
                     else -> Unit
                 }
             }
+        }
+        val catchOrFinallyRegionsByBlock = HashMap<Int, ArrayList<DynamoTryRegion>>()
+        for (region in fn.tryRegions) {
+            if (region.catchBlock in fn.blocks.indices) {
+                catchOrFinallyRegionsByBlock.getOrPut(region.catchBlock) { ArrayList(1) }.add(region)
+            }
+            if (region.finallyBlock in fn.blocks.indices && region.finallyBlock != region.catchBlock) {
+                catchOrFinallyRegionsByBlock.getOrPut(region.finallyBlock) { ArrayList(1) }.add(region)
+            }
+        }
+
+        fun isExceptionalDomChild(parentBlock: Int, childBlock: Int): Boolean {
+            val regions = catchOrFinallyRegionsByBlock[childBlock] ?: return false
+            for (r in regions) {
+                if (parentBlock in r.tryStartBlock..r.tryEndBlock) return true
+                if (childBlock == r.finallyBlock && parentBlock == r.catchBlock && r.catchBlock >= 0) return true
+            }
+            return false
         }
 
         fun collectInterveningRegion(b: Int, idomB: Int): Set<Int> {
@@ -342,28 +387,50 @@ class DynamoGvnCsePass {
             var wildcardFieldEpoch = inWildcardFieldEpoch
             val fieldEpochs = HashMap(inFieldEpochs)
 
-            // At join points / loop headers, invalidate any register/epoch clobbered along intervening paths.
+            // At join points / loop headers or exception handler entries, invalidate any register/epoch clobbered along intervening or protected paths.
+            var clobbered: HashSet<Int>? = null
             if (b != 0 && dom.preds[b].size > 1) {
                 val idomB = dom.idom[b]
                 val intervening = collectInterveningRegion(b, idomB)
                 // Also account for instructions inside loop header `b` itself if `b` is a loop header!
                 val isLoopHeader = dom.preds[b].any { dom.dominates(b, it) }
                 val toCheck = if (isLoopHeader) intervening + b else intervening
-                val clobbered = HashSet<Int>()
+                val set = HashSet<Int>()
                 for (x in toCheck) {
-                    clobbered.addAll(blockWrittenRegs[x])
+                    set.addAll(blockWrittenRegs[x])
                     if (blockClobbersStatic[x]) staticEpoch++
                     if (blockClobbersFields[x]) wildcardFieldEpoch++
                 }
-                for (r in clobbered) {
+                clobbered = set
+            }
+            val handlerRegions = catchOrFinallyRegionsByBlock[b]
+            if (handlerRegions != null) {
+                val set = clobbered ?: HashSet<Int>().also { clobbered = it }
+                for (region in handlerRegions) {
+                    val startB = region.tryStartBlock.coerceAtLeast(0)
+                    val endB = region.tryEndBlock.coerceAtMost(fn.blocks.lastIndex)
+                    for (x in startB..endB) {
+                        set.addAll(blockWrittenRegs[x])
+                        if (blockClobbersStatic[x]) staticEpoch++
+                        if (blockClobbersFields[x]) wildcardFieldEpoch++
+                    }
+                    if (b == region.finallyBlock && region.catchBlock in fn.blocks.indices) {
+                        val cx = region.catchBlock
+                        set.addAll(blockWrittenRegs[cx])
+                        if (blockClobbersStatic[cx]) staticEpoch++
+                        if (blockClobbersFields[cx]) wildcardFieldEpoch++
+                    }
+                }
+            }
+            val allClobbered = clobbered
+            if (allClobbered != null && allClobbered.isNotEmpty()) {
+                for (r in allClobbered) {
                     if (r in regVn.indices) regVn[r] = nextVn++
                 }
-                if (clobbered.isNotEmpty()) {
-                    val iter = exprMap.entries.iterator()
-                    while (iter.hasNext()) {
-                        val avail = iter.next().value
-                        if (avail.reg in clobbered) iter.remove()
-                    }
+                val iter = exprMap.entries.iterator()
+                while (iter.hasNext()) {
+                    val avail = iter.next().value
+                    if (avail.reg in allClobbered) iter.remove()
                 }
             }
             for (region in fn.tryRegions) {
@@ -371,6 +438,14 @@ class DynamoGvnCsePass {
                     regVn[region.catchReg] = nextVn++
                 }
             }
+
+            // Snapshot entry state for any dominator child entered via exception edges (not end-of-block fallthrough).
+            val hasExceptionalChild = dom.domChildren[b].any { isExceptionalDomChild(b, it) }
+            val entryRegVn = if (hasExceptionalChild) regVn.copyOf() else null
+            val entryExprMap = if (hasExceptionalChild) HashMap(exprMap) else null
+            val entryStaticEpoch = staticEpoch
+            val entryFieldEpochs = if (hasExceptionalChild) HashMap(fieldEpochs) else null
+            val entryWildcardFieldEpoch = wildcardFieldEpoch
 
             // Local block constants only CSE within the same block to avoid extending cheap immediate lifetimes across blocks.
             val localConstMap = HashMap<TypedGvnKey, GvnAvail>()
@@ -441,6 +516,7 @@ class DynamoGvnCsePass {
                             outInstrs.add(DynamoInstruction(DynamoOpcode.NOP, line = instr.line))
                         } else {
                             outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = avail.reg, line = instr.line))
+                            gvnMovesEmitted++
                         }
                         regVn[instr.dst] = avail.vn
                         changed = true
@@ -460,7 +536,11 @@ class DynamoGvnCsePass {
 
             outBlocks[b] = block.copy(instructions = outInstrs)
             for (child in dom.domChildren[b]) {
-                visit(child, regVn, exprMap, staticEpoch, fieldEpochs, wildcardFieldEpoch)
+                if (entryRegVn != null && isExceptionalDomChild(b, child)) {
+                    visit(child, entryRegVn, entryExprMap!!, entryStaticEpoch, entryFieldEpochs!!, entryWildcardFieldEpoch)
+                } else {
+                    visit(child, regVn, exprMap, staticEpoch, fieldEpochs, wildcardFieldEpoch)
+                }
             }
         }
 
@@ -469,7 +549,7 @@ class DynamoGvnCsePass {
             visit(0, initVns, emptyMap(), 0, emptyMap(), 0)
         }
 
-        return if (!changed) fn else fn.copy(blocks = outBlocks)
+        return if (!changed) fn to 0 else fn.copy(blocks = outBlocks) to gvnMovesEmitted
     }
 
     private fun buildExprKey(

@@ -3,7 +3,7 @@ package com.nexustools.jitdynamo.native
 /**
  * Resizable machine-code byte buffer with label binding and branch relocation patching.
  */
-class NativeCodeBuffer(initialCapacity: Int = 256) {
+internal class NativeCodeBuffer(initialCapacity: Int = 256) {
     enum class RelocationKind {
         X86Rel32,
         Arm64Branch26,

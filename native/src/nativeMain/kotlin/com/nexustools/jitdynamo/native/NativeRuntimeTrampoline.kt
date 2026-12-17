@@ -2,6 +2,7 @@ package com.nexustools.jitdynamo.native
 
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoType
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoShapeObject
 import com.nexustools.jitdynamo.spi.DynamoValueAdapter
@@ -25,17 +26,17 @@ import kotlinx.cinterop.toLong
  * Owns the pinned native `DynamoNativeCallTable` populated with Kotlin/Native `staticCFunction`
  * C-ABI trampolines that recover [NativeExecutionContext] and active frame slots from `framePtr`
  * (`R12`/`X19`) and dispatch dynamic, inline-cached, object, call, closure, environment,
- * precompiled-artifact, type-guard, finally-unwind, and back-edge handle-reset operations.
+ * precompiled-artifact, type-guard, finally-unwind, recursion-guard, and back-edge handle-reset operations.
  */
 @OptIn(ExperimentalForeignApi::class)
-class NativeRuntimeTrampoline : AutoCloseable {
+internal class NativeRuntimeTrampoline : AutoCloseable {
     private val arena = Arena()
     private val callTable: CArrayPointer<LongVar> = arena.allocArray(NativeFrameLayout.CALL_TABLE_ENTRY_COUNT)
     private var closed: Boolean = false
 
     val callTablePtr: COpaquePointer
         get() {
-            check(!closed) { "NativeRuntimeTrampoline has been closed" }
+            if (closed) throw DynamoException(null, "NativeRuntimeTrampoline has been closed")
             return callTable
         }
 
@@ -83,6 +84,7 @@ class NativeRuntimeTrampoline : AutoCloseable {
         callTable[NativeFrameLayout.FN_BOX_RAW] = staticCFunction(::trampolineBoxRaw).toLong()
         callTable[NativeFrameLayout.FN_UNBOX_RAW] = staticCFunction(::trampolineUnboxRaw).toLong()
         callTable[NativeFrameLayout.FN_CLEANUP_DIRECT_RETURN] = staticCFunction(::trampolineCleanupDirectReturn).toLong()
+        callTable[NativeFrameLayout.FN_THROW_STACK_OVERFLOW] = staticCFunction(::trampolineThrowStackOverflow).toLong()
     }
 
     override fun close() {
@@ -93,13 +95,34 @@ class NativeRuntimeTrampoline : AutoCloseable {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun recoverFrameAndContext(ctxPtr: COpaquePointer?): Pair<NativeExecutionContext, CArrayPointer<LongVar>> {
-    val ptr = ctxPtr ?: throw IllegalStateException("Null frame pointer passed to native trampoline")
-    val slots = ptr.reinterpret<LongVar>()
+private fun recoverContextOrNull(slots: CArrayPointer<LongVar>): NativeExecutionContext? {
     val stableRefAddr = slots[NativeFrameLayout.SLOT_CONTEXT_REF]
-    val refPtr = stableRefAddr.toCPointer<COpaque>()
-        ?: throw IllegalStateException("Missing NativeExecutionContext StableRef in native frame")
-    return refPtr.asStableRef<NativeExecutionContext>().get() to slots
+    val refPtr = stableRefAddr.toCPointer<COpaque>() ?: return null
+    return refPtr.asStableRef<NativeExecutionContext>().get()
+}
+
+@OptIn(ExperimentalForeignApi::class)
+private fun recordTrampolineFailureSafely(
+    ctx: NativeExecutionContext?,
+    slots: CArrayPointer<LongVar>,
+    meta: NativeFunctionRuntimeMeta?,
+    t: Throwable
+) {
+    if (ctx == null) {
+        slots[NativeFrameLayout.SLOT_CATCH_BLOCK] = -1L
+        slots[NativeFrameLayout.SLOT_EXC_FLAG] = 1L
+        return
+    }
+    try {
+        ctx.handleTrampolineThrowable(slots, t, meta ?: ctx.activeMeta(slots))
+    } catch (_: Throwable) {
+        // Secondary fallback: never invoke guest hooks again or let a throwable escape C ABI.
+        ctx.pendingException = t
+        ctx.pendingExceptionPayload = t
+        ctx.hasPendingException = 1
+        slots[NativeFrameLayout.SLOT_CATCH_BLOCK] = -1L
+        slots[NativeFrameLayout.SLOT_EXC_FLAG] = 1L
+    }
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -107,12 +130,21 @@ private inline fun runGuarded(
     ctxPtr: COpaquePointer?,
     block: (NativeExecutionContext, CArrayPointer<LongVar>, NativeFunctionRuntimeMeta) -> Unit
 ) {
-    val (ctx, slots) = recoverFrameAndContext(ctxPtr)
-    val meta = ctx.activeMeta(slots)
+    val ptr = ctxPtr ?: return
+    val slots = ptr.reinterpret<LongVar>()
+    var ctx: NativeExecutionContext? = null
+    var meta: NativeFunctionRuntimeMeta? = null
     try {
+        ctx = recoverContextOrNull(slots)
+        if (ctx == null) {
+            slots[NativeFrameLayout.SLOT_CATCH_BLOCK] = -1L
+            slots[NativeFrameLayout.SLOT_EXC_FLAG] = 1L
+            return
+        }
+        meta = ctx.activeMeta(slots)
         block(ctx, slots, meta)
     } catch (t: Throwable) {
-        ctx.handleTrampolineThrowable(slots, t)
+        recordTrampolineFailureSafely(ctx, slots, meta, t)
     }
 }
 
@@ -121,12 +153,21 @@ private inline fun runGuardedLong(
     ctxPtr: COpaquePointer?,
     block: (NativeExecutionContext, CArrayPointer<LongVar>, NativeFunctionRuntimeMeta) -> Long
 ): Long {
-    val (ctx, slots) = recoverFrameAndContext(ctxPtr)
-    val meta = ctx.activeMeta(slots)
+    val ptr = ctxPtr ?: return 0L
+    val slots = ptr.reinterpret<LongVar>()
+    var ctx: NativeExecutionContext? = null
+    var meta: NativeFunctionRuntimeMeta? = null
     return try {
+        ctx = recoverContextOrNull(slots)
+        if (ctx == null) {
+            slots[NativeFrameLayout.SLOT_CATCH_BLOCK] = -1L
+            slots[NativeFrameLayout.SLOT_EXC_FLAG] = 1L
+            return 0L
+        }
+        meta = ctx.activeMeta(slots)
         block(ctx, slots, meta)
     } catch (t: Throwable) {
-        ctx.handleTrampolineThrowable(slots, t)
+        recordTrampolineFailureSafely(ctx, slots, meta, t)
         0L
     }
 }
@@ -138,16 +179,16 @@ private fun trampolineDynBinary(
     regA: Int,
     regB: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val op = DynamoOpcode.entries[opcodeOrdinal]
-    val left = ctx.readBoxed(slots, regA)
-    val right = ctx.readBoxed(slots, regB)
+    val left = ctx.readBoxed(slots, meta, regA)
+    val right = ctx.readBoxed(slots, meta, regB)
     val res = if (op == DynamoOpcode.DYN_CONCAT) {
         ctx.hooks.dynamicConcat(left, right)
     } else {
         ctx.hooks.dynamicBinary(op, left, right)
     }
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -157,10 +198,14 @@ private fun trampolineDynCompare(
     regA: Int,
     regB: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val op = DynamoOpcode.entries[opcodeOrdinal]
-    val res = ctx.hooks.dynamicCompare(op, ctx.readBoxed(slots, regA), ctx.readBoxed(slots, regB))
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    val res = ctx.hooks.dynamicCompare(
+        op,
+        ctx.readBoxed(slots, meta, regA),
+        ctx.readBoxed(slots, meta, regB)
+    )
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -169,15 +214,15 @@ private fun trampolineDynUnary(
     opcodeOrdinal: Int,
     regA: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val op = DynamoOpcode.entries[opcodeOrdinal]
-    val value = ctx.readBoxed(slots, regA)
+    val value = ctx.readBoxed(slots, meta, regA)
     val res: Any? = when (op) {
         DynamoOpcode.DYN_TO_BOOL -> ctx.hooks.isTruthy(value)
         DynamoOpcode.DYN_TYPEOF -> ctx.hooks.typeOf(value)
         else -> ctx.hooks.dynamicUnary(op, value)
     }
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -190,10 +235,10 @@ private fun trampolineGetPropIC(
     val ic = meta.icSlots[icSlotIdx]
     val prevHits = ic.hitCount
     val prevMisses = ic.missCount
-    val res = ic.getProperty(ctx.readBoxed(slots, objReg), ctx.hooks)
+    val res = ic.getProperty(ctx.readBoxed(slots, meta, objReg), ctx.hooks)
     ctx.stats.icHits += (ic.hitCount - prevHits)
     ctx.stats.icMisses += (ic.missCount - prevMisses)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -206,7 +251,11 @@ private fun trampolineSetPropIC(
     val ic = meta.icSlots[icSlotIdx]
     val prevHits = ic.hitCount
     val prevMisses = ic.missCount
-    ic.setProperty(ctx.readBoxed(slots, objReg), ctx.readBoxed(slots, valReg), ctx.hooks)
+    ic.setProperty(
+        ctx.readBoxed(slots, meta, objReg),
+        ctx.readBoxed(slots, meta, valReg),
+        ctx.hooks
+    )
     ctx.stats.icHits += (ic.hitCount - prevHits)
     ctx.stats.icMisses += (ic.missCount - prevMisses)
 }
@@ -221,14 +270,14 @@ private fun trampolineCallDirect(
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     ctx.syncNativeStats()
     val fnName = meta.function.constantPool.symbols[symbolIdx]
-    val callArgs = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+    val callArgs = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val targetFn = ctx.findDirectFunction(fnName)
     val res = if (targetFn != null) {
         targetFn.invoke(callArgs, null)
     } else {
         ctx.hooks.callDirect(fnName, callArgs)
     }
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -242,8 +291,8 @@ private fun trampolineCallMethodIC(
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val ic = meta.icSlots[icSlotIdx]
     val methodName = ic.name
-    val receiverObj = ctx.readBoxed(slots, recvReg)
-    val callArgs = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+    val receiverObj = ctx.readBoxed(slots, meta, recvReg)
+    val callArgs = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val res: Any? = if (receiverObj is DynamoShapeObject &&
         ic.state != DynamoPolymorphicIC.State.MEGAMORPHIC
     ) {
@@ -278,7 +327,7 @@ private fun trampolineCallMethodIC(
         ctx.stats.icMisses++
         ctx.hooks.callMethod(receiverObj, methodName, callArgs)
     }
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -289,12 +338,12 @@ private fun trampolineCallDynamic(
     argCount: Int,
     firstArgIdx: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
-    val callee = ctx.readBoxed(slots, calleeReg)
-    val receiver = if (recvReg >= 0) ctx.readBoxed(slots, recvReg) else null
-    val callArgs = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
+    val callee = ctx.readBoxed(slots, meta, calleeReg)
+    val receiver = if (recvReg >= 0) ctx.readBoxed(slots, meta, recvReg) else null
+    val callArgs = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val res = ctx.hooks.callDynamic(callee, receiver, callArgs)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -304,11 +353,11 @@ private fun trampolineConstruct(
     argCount: Int,
     firstArgIdx: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
-    val callee = ctx.readBoxed(slots, calleeReg)
-    val callArgs = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
+    val callee = ctx.readBoxed(slots, meta, calleeReg)
+    val callArgs = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val res = ctx.hooks.construct(callee, callArgs)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -320,7 +369,7 @@ private fun trampolineNewInstance(
     dstReg: Int
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val className = meta.function.constantPool.symbols[symbolIdx]
-    val callArgs = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+    val callArgs = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val res = ctx.hooks.newInstance(className, callArgs)
     val hierarchy = meta.classHierarchy
     if (hierarchy != null && res is DynamoShapeObject && res.dynamoShapeId > 0) {
@@ -328,7 +377,7 @@ private fun trampolineNewInstance(
             hierarchy.recordShapeMatchesType(res.dynamoShapeId, typeId)
         }
     }
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -339,22 +388,22 @@ private fun trampolineIndexOp(
     idxReg: Int,
     valReg: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
-    val target = ctx.readBoxed(slots, targetReg)
-    val idx = ctx.readBoxed(slots, idxReg)
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
+    val target = ctx.readBoxed(slots, meta, targetReg)
+    val idx = ctx.readBoxed(slots, meta, idxReg)
     when (opKind) {
         NativeFrameLayout.INDEX_OP_GET -> {
             val res = ctx.hooks.getIndex(target, idx)
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
         }
         NativeFrameLayout.INDEX_OP_SET -> {
-            ctx.hooks.setIndex(target, idx, ctx.readBoxed(slots, valReg))
+            ctx.hooks.setIndex(target, idx, ctx.readBoxed(slots, meta, valReg))
         }
         NativeFrameLayout.INDEX_OP_DELETE -> {
             val res = ctx.hooks.deleteIndex(target, idx)
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
         }
-        else -> throw IllegalArgumentException("Unknown index opKind: $opKind")
+        else -> throw DynamoException(null, "Unknown index opKind: $opKind")
     }
 }
 
@@ -368,10 +417,10 @@ private fun trampolineStaticOp(
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val name = meta.function.constantPool.symbols[symbolIdx]
     if (isSet != 0) {
-        ctx.hooks.setStatic(name, ctx.readBoxed(slots, valReg))
+        ctx.hooks.setStatic(name, ctx.readBoxed(slots, meta, valReg))
     } else {
         val res = ctx.hooks.getStatic(name)
-        if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+        if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
     }
 }
 
@@ -386,25 +435,28 @@ private fun trampolineClosureOrCell(
     when (opKind) {
         NativeFrameLayout.CLOSURE_OP_MAKE -> {
             val fnId = meta.function.constantPool.symbols[idxOrReg]
-            val closureDecl = ctx.findClosureFunction(slots, fnId)
-            val captures = ctx.readStagedArgs(slots, auxReg, 0)
+            val closureDecl = ctx.findClosureFunction(meta, fnId)
+            val captures = ctx.readStagedArgs(slots, meta, auxReg, 0)
             val executor = ctx.createClosureExecutor(closureDecl, captures)
             val closureObj = ctx.hooks.createClosure(closureDecl, captures, executor)
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, closureObj)
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, closureObj)
         }
         NativeFrameLayout.CELL_OP_ALLOC -> {
-            val initVal = if (idxOrReg >= 0) ctx.readBoxed(slots, idxOrReg) else null
+            val initVal = if (idxOrReg >= 0) ctx.readBoxed(slots, meta, idxOrReg) else null
             val cell = ctx.hooks.allocCell(initVal)
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, cell)
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, cell)
         }
         NativeFrameLayout.CELL_OP_LOAD -> {
-            val value = ctx.hooks.loadCell(ctx.readBoxed(slots, idxOrReg))
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, value)
+            val value = ctx.hooks.loadCell(ctx.readBoxed(slots, meta, idxOrReg))
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, value)
         }
         NativeFrameLayout.CELL_OP_STORE -> {
-            ctx.hooks.storeCell(ctx.readBoxed(slots, idxOrReg), ctx.readBoxed(slots, auxReg))
+            ctx.hooks.storeCell(
+                ctx.readBoxed(slots, meta, idxOrReg),
+                ctx.readBoxed(slots, meta, auxReg)
+            )
         }
-        else -> throw IllegalArgumentException("Unknown closure/cell opKind: $opKind")
+        else -> throw DynamoException(null, "Unknown closure/cell opKind: $opKind")
     }
 }
 
@@ -426,10 +478,10 @@ private fun trampolineEnvOp(
             } else {
                 ctx.hooks.loadEnv(name)
             }
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
         }
         NativeFrameLayout.ENV_OP_STORE -> {
-            val value = ctx.readBoxed(slots, valReg)
+            val value = ctx.readBoxed(slots, meta, valReg)
             if (capIdx >= 0 && capIdx < ctx.captures.size) {
                 val isByRef = meta.function.captureIsByRef.getOrNull(capIdx) ?: false
                 if (isByRef) {
@@ -442,40 +494,40 @@ private fun trampolineEnvOp(
             }
         }
         NativeFrameLayout.ENV_OP_DEFINE -> {
-            ctx.hooks.defineEnv(name, ctx.readBoxed(slots, valReg))
+            ctx.hooks.defineEnv(name, ctx.readBoxed(slots, meta, valReg))
         }
-        else -> throw IllegalArgumentException("Unknown env opKind: $opKind")
+        else -> throw DynamoException(null, "Unknown env opKind: $opKind")
     }
 }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineConstStr(ctxPtr: COpaquePointer?, strIdx: Int, dstReg: Int) =
     runGuarded(ctxPtr) { ctx, slots, meta ->
-        ctx.writeBoxed(slots, dstReg, meta.function.constantPool.strings[strIdx])
+        ctx.writeBoxed(slots, meta, dstReg, meta.function.constantPool.strings[strIdx])
     }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineConstBytes(ctxPtr: COpaquePointer?, blobIdx: Int, dstReg: Int) =
     runGuarded(ctxPtr) { ctx, slots, meta ->
-        ctx.writeBoxed(slots, dstReg, meta.function.constantPool.byteBlobs[blobIdx].copyOf())
+        ctx.writeBoxed(slots, meta, dstReg, meta.function.constantPool.byteBlobs[blobIdx].copyOf())
     }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineLoadPrecompiledRegex(ctxPtr: COpaquePointer?, constIdx: Int, dstReg: Int) =
     runGuarded(ctxPtr) { ctx, slots, meta ->
-        ctx.writeBoxed(slots, dstReg, meta.resolveRegex(constIdx, ctx.hooks))
+        ctx.writeBoxed(slots, meta, dstReg, meta.resolveRegex(constIdx, ctx.hooks))
     }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineLoadFormatTemplate(ctxPtr: COpaquePointer?, constIdx: Int, dstReg: Int) =
     runGuarded(ctxPtr) { ctx, slots, meta ->
-        ctx.writeBoxed(slots, dstReg, meta.resolveFormatTemplate(constIdx, ctx.hooks))
+        ctx.writeBoxed(slots, meta, dstReg, meta.resolveFormatTemplate(constIdx, ctx.hooks))
     }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineLoadPrecompiledObject(ctxPtr: COpaquePointer?, constIdx: Int, dstReg: Int) =
     runGuarded(ctxPtr) { ctx, slots, meta ->
-        ctx.writeBoxed(slots, dstReg, meta.resolvePrecompiledArtifact(constIdx, ctx.hooks))
+        ctx.writeBoxed(slots, meta, dstReg, meta.resolvePrecompiledArtifact(constIdx, ctx.hooks))
     }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -484,35 +536,31 @@ private fun trampolineStrConcatN(
     argCount: Int,
     firstArgIdx: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
-    val parts = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
+    val parts = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val res = ctx.hooks.concatStrings(parts)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineConstNull(ctxPtr: COpaquePointer?, dstReg: Int) =
-    runGuarded(ctxPtr) { ctx, slots, _ ->
-        ctx.writeBoxed(slots, dstReg, null)
+    runGuarded(ctxPtr) { ctx, slots, meta ->
+        ctx.writeBoxed(slots, meta, dstReg, null)
     }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun trampolineThrow(ctxPtr: COpaquePointer?, errReg: Int) {
-    val (ctx, slots) = recoverFrameAndContext(ctxPtr)
-    try {
-        val payload = ctx.readBoxed(slots, errReg)
-        ctx.dispatchGuestThrow(slots, payload)
-    } catch (t: Throwable) {
-        ctx.handleTrampolineThrowable(slots, t)
+private fun trampolineThrow(ctxPtr: COpaquePointer?, errReg: Int) =
+    runGuarded(ctxPtr) { ctx, slots, meta ->
+        val payload = ctx.readBoxed(slots, meta, errReg)
+        ctx.dispatchGuestThrow(slots, meta, payload)
     }
-}
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineReadCatch(ctxPtr: COpaquePointer?, dstReg: Int) =
-    runGuarded(ctxPtr) { ctx, slots, _ ->
+    runGuarded(ctxPtr) { ctx, slots, meta ->
         val payload = ctx.pendingExceptionPayload
-        ctx.clearCaughtExceptionState()
-        if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, payload)
+        ctx.clearCaughtExceptionState(slots)
+        if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, payload)
     }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -523,7 +571,7 @@ private fun trampolineBox(
     dstReg: Int
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val boxed = boxFromKind(ctx, slots, meta, kind, valRegOrBits)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, boxed)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, boxed)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -552,14 +600,14 @@ private fun boxFromKind(
     NativeFrameLayout.BOX_KIND_I64 -> valRegOrBits
     NativeFrameLayout.BOX_KIND_F32 -> Double.fromBits(valRegOrBits).toFloat()
     NativeFrameLayout.BOX_KIND_F64 -> Double.fromBits(valRegOrBits)
-    NativeFrameLayout.BOX_KIND_NONE -> ctx.readBoxed(slots, valRegOrBits.toInt())
+    NativeFrameLayout.BOX_KIND_NONE -> ctx.readBoxed(slots, meta, valRegOrBits.toInt())
     else -> {
         val typeIdx = kind - NativeFrameLayout.BOX_KIND_TYPE_POOL_BASE
         val targetType = meta.typePool[typeIdx]
         if (targetType == DynamoType.Void) {
             Unit
         } else {
-            DynamoValueCodec.coerceToType(ctx.readBoxed(slots, valRegOrBits.toInt()), targetType)
+            DynamoValueCodec.coerceToType(ctx.readBoxed(slots, meta, valRegOrBits.toInt()), targetType)
         }
     }
 }
@@ -570,7 +618,7 @@ private fun trampolineUnbox(
     kind: Int,
     srcReg: Int
 ): Long = runGuardedLong(ctxPtr) { ctx, slots, meta ->
-    val raw = ctx.readBoxed(slots, srcReg)
+    val raw = ctx.readBoxed(slots, meta, srcReg)
     unboxValueByKind(ctx, meta, kind, raw)
 }
 
@@ -609,8 +657,8 @@ private fun unboxValueByKind(
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineIsTruthy(ctxPtr: COpaquePointer?, srcReg: Int): Long =
-    runGuardedLong(ctxPtr) { ctx, slots, _ ->
-        if (ctx.hooks.isTruthy(ctx.readBoxed(slots, srcReg))) 1L else 0L
+    runGuardedLong(ctxPtr) { ctx, slots, meta ->
+        if (ctx.hooks.isTruthy(ctx.readBoxed(slots, meta, srcReg))) 1L else 0L
     }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -648,20 +696,20 @@ private fun trampolineInstanceOf(
     knownTypeId: Int,
     dstReg: Int
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
-    val value = ctx.readBoxed(slots, objReg)
+    val value = ctx.readBoxed(slots, meta, objReg)
     val typeName = if (symbolIdx >= 0) meta.function.constantPool.symbols[symbolIdx] else null
     val fastResult = checkClassHierarchyMatch(meta, value, knownTypeId, typeName)
     val res = if (fastResult != null) {
         fastResult
     } else {
-        val target = if (targetReg >= 0) ctx.readBoxed(slots, targetReg) else null
+        val target = if (targetReg >= 0) ctx.readBoxed(slots, meta, targetReg) else null
         val hookResult = ctx.hooks.instanceOf(value, target, typeName)
         if (hookResult && knownTypeId >= 0 && value is DynamoShapeObject && value.dynamoShapeId > 0) {
             meta.classHierarchy?.recordShapeMatchesType(value.dynamoShapeId, knownTypeId)
         }
         hookResult
     }
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -672,7 +720,7 @@ private fun trampolineGuardType(
     knownTypeId: Int
 ): Long = runGuardedLong(ctxPtr) { ctx, slots, meta ->
     val targetType = meta.typePool[typeIdx]
-    val value = ctx.readBoxed(slots, srcReg)
+    val value = ctx.readBoxed(slots, meta, srcReg)
     val typeName = when (targetType) {
         is DynamoType.Ref -> targetType.fqn
         is DynamoType.GenericRef -> targetType.fqn
@@ -699,8 +747,8 @@ private fun trampolineCast(
     dstReg: Int
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val targetType = meta.typePool[typeIdx]
-    val res = ctx.hooks.cast(ctx.readBoxed(slots, srcReg), targetType)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    val res = ctx.hooks.cast(ctx.readBoxed(slots, meta, srcReg), targetType)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -716,7 +764,7 @@ private fun trampolineNewObject(
             meta.classHierarchy.recordShapeMatchesType(obj.dynamoShapeId, typeId)
         }
     }
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, obj)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, obj)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -725,10 +773,10 @@ private fun trampolineNewArray(
     argCount: Int,
     firstArgIdx: Int,
     dstReg: Int
-) = runGuarded(ctxPtr) { ctx, slots, _ ->
-    val elements = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+) = runGuarded(ctxPtr) { ctx, slots, meta ->
+    val elements = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val arr = ctx.hooks.newArray(elements)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, arr)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, arr)
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -741,20 +789,20 @@ private fun trampolineFieldOp(
     dstReg: Int
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val name = meta.function.constantPool.symbols[symbolIdx]
-    val obj = ctx.readBoxed(slots, objReg)
+    val obj = ctx.readBoxed(slots, meta, objReg)
     when (opKind) {
         NativeFrameLayout.FIELD_OP_GET -> {
             val res = ctx.hooks.getProperty(obj, name)
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
         }
         NativeFrameLayout.FIELD_OP_SET -> {
-            ctx.hooks.setProperty(obj, name, ctx.readBoxed(slots, valReg))
+            ctx.hooks.setProperty(obj, name, ctx.readBoxed(slots, meta, valReg))
         }
         NativeFrameLayout.FIELD_OP_DELETE -> {
             val res = ctx.hooks.deleteProperty(obj, name)
-            if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+            if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
         }
-        else -> throw IllegalArgumentException("Unknown field opKind: $opKind")
+        else -> throw DynamoException(null, "Unknown field opKind: $opKind")
     }
 }
 
@@ -768,47 +816,59 @@ private fun trampolineCallVirtual(
     dstReg: Int
 ) = runGuarded(ctxPtr) { ctx, slots, meta ->
     val methodName = meta.function.constantPool.symbols[symbolIdx]
-    val receiver = ctx.readBoxed(slots, recvReg)
-    val callArgs = ctx.readStagedArgs(slots, argCount, firstArgIdx)
+    val receiver = ctx.readBoxed(slots, meta, recvReg)
+    val callArgs = ctx.readStagedArgs(slots, meta, argCount, firstArgIdx)
     val res = ctx.hooks.callMethod(receiver, methodName, callArgs)
-    if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
 }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineAwait(ctxPtr: COpaquePointer?, srcReg: Int, dstReg: Int) =
-    runGuarded(ctxPtr) { ctx, slots, _ ->
-        val res = ctx.hooks.awaitValue(ctx.readBoxed(slots, srcReg))
-        if (dstReg >= 0) ctx.writeBoxed(slots, dstReg, res)
+    runGuarded(ctxPtr) { ctx, slots, meta ->
+        val res = ctx.hooks.awaitValue(ctx.readBoxed(slots, meta, srcReg))
+        if (dstReg >= 0) ctx.writeBoxed(slots, meta, dstReg, res)
     }
 
-private fun trampolineRemF64(aBits: Long, bBits: Long): Long {
+private fun trampolineRemF64(aBits: Long, bBits: Long): Long = try {
     val a = Double.fromBits(aBits)
     val b = Double.fromBits(bBits)
-    return (a % b).toRawBits()
+    (a % b).toRawBits()
+} catch (_: Throwable) {
+    Double.NaN.toRawBits()
 }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun trampolineThrowDivZero(ctxPtr: COpaquePointer?) {
-    val (ctx, slots) = recoverFrameAndContext(ctxPtr)
-    ctx.handleTrampolineThrowable(slots, ArithmeticException("/ by zero"))
-}
+private fun trampolineThrowDivZero(ctxPtr: COpaquePointer?) =
+    runGuarded(ctxPtr) { ctx, slots, meta ->
+        ctx.handleTrampolineThrowable(slots, ArithmeticException("/ by zero"), meta)
+    }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun trampolineResetBackEdgeHandles(ctxPtr: COpaquePointer?, targetBlockId: Int) {
-    val (ctx, slots) = recoverFrameAndContext(ctxPtr)
-    ctx.resetBackEdgeHandles(slots, targetBlockId)
-}
+private fun trampolineThrowStackOverflow(ctxPtr: COpaquePointer?) =
+    runGuarded(ctxPtr) { ctx, slots, meta ->
+        ctx.handleTrampolineThrowable(
+            slots,
+            DynamoException(null, "Native call stack depth limit (${NativeFrameLayout.MAX_NATIVE_CALL_DEPTH}) exceeded"),
+            meta
+        )
+    }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun trampolineCleanupDirectReturn(ctxPtr: COpaquePointer?, watermark: Int) {
-    val (ctx, _) = recoverFrameAndContext(ctxPtr)
-    ctx.cleanupDirectReturn(watermark)
-}
+private fun trampolineResetBackEdgeHandles(ctxPtr: COpaquePointer?, targetBlockId: Int) =
+    runGuarded(ctxPtr) { ctx, slots, meta ->
+        ctx.resetBackEdgeHandles(slots, meta, targetBlockId)
+    }
+
+@OptIn(ExperimentalForeignApi::class)
+private fun trampolineCleanupDirectReturn(ctxPtr: COpaquePointer?, watermark: Int) =
+    runGuarded(ctxPtr) { ctx, _, _ ->
+        ctx.cleanupDirectReturn(watermark)
+    }
 
 @OptIn(ExperimentalForeignApi::class)
 private fun trampolineFinallyBranch(ctxPtr: COpaquePointer?, fromBlock: Int, nextBlock: Int): Long =
-    runGuardedLong(ctxPtr) { ctx, slots, _ ->
-        ctx.finallyBranch(slots, fromBlock, nextBlock)
+    runGuardedLong(ctxPtr) { ctx, slots, meta ->
+        ctx.finallyBranch(slots, meta, fromBlock, nextBlock)
     }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -818,12 +878,12 @@ private fun trampolineFinallyReturn(
     rawRetVal: Long,
     retKind: Long,
     isVoid: Int
-): Long = runGuardedLong(ctxPtr) { ctx, slots, _ ->
-    ctx.finallyReturn(slots, fromBlock, rawRetVal, retKind, isVoid != 0)
+): Long = runGuardedLong(ctxPtr) { ctx, slots, meta ->
+    ctx.finallyReturn(slots, meta, fromBlock, rawRetVal, retKind, isVoid != 0)
 }
 
 @OptIn(ExperimentalForeignApi::class)
-private fun trampolineUnwindFrame(ctxPtr: COpaquePointer?, blockId: Int, pcOffset: Int) {
-    val (ctx, slots) = recoverFrameAndContext(ctxPtr)
-    ctx.unwindCallerFrame(slots, blockId, pcOffset)
-}
+private fun trampolineUnwindFrame(ctxPtr: COpaquePointer?, blockId: Int, pcOffset: Int) =
+    runGuarded(ctxPtr) { ctx, slots, meta ->
+        ctx.unwindCallerFrame(slots, meta, blockId, pcOffset)
+    }

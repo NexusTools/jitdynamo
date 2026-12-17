@@ -9,7 +9,7 @@ import com.nexustools.jitdynamo.spi.DynamoStackTraceLine
  * Compiled native machine-code artifact and frame metadata produced by [NativeIrCompiler]
  * for a single [DynamoFunctionDecl].
  */
-class NativeCompiledUnit(
+class NativeCompiledUnit internal constructor(
     val originalFunction: DynamoFunctionDecl,
     val compiledFunction: DynamoFunctionDecl,
     val abi: NativeCallingConvention,
@@ -19,7 +19,7 @@ class NativeCompiledUnit(
     val typePool: Array<DynamoType>,
     val paramSlotTypes: Array<DynamoType>,
     val maxArgStagingSlots: Int,
-    val pcTable: List<NativePcFrameEntry> = emptyList(),
+    internal val pcTable: List<NativePcFrameEntry> = emptyList(),
     val frameSlotMap: IntArray = IntArray(compiledFunction.registerCount) { it },
     val frameRegSlotCount: Int = compiledFunction.registerCount,
     val liveObjRegsByBlock: Array<IntArray> = emptyArray(),
@@ -28,7 +28,7 @@ class NativeCompiledUnit(
     /**
      * Resolves the closest preceding [NativePcFrameEntry] for a compiled machine-code byte offset.
      */
-    fun findFrameEntryForPc(pcOffset: Int): NativePcFrameEntry? {
+    internal fun findFrameEntryForPc(pcOffset: Int): NativePcFrameEntry? {
         if (pcTable.isEmpty()) return null
         if (pcOffset < 0) return pcTable.firstOrNull()
         var lo = 0

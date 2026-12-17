@@ -10,7 +10,7 @@ import com.nexustools.jitdynamo.ir.DynamoRegisterClass
  * Linear-scan register allocator for native machine-code lowering with **spill-slot reuse**
  * and compacted per-register frame-slot assignment across disjoint live intervals.
  */
-class NativeSpillSlotAllocator(
+internal class NativeSpillSlotAllocator(
     val maxIntGprs: Int,
     val maxFpRegs: Int
 ) {
@@ -69,6 +69,8 @@ class NativeSpillSlotAllocator(
             return slot
         }
 
+        val spilledIntervals = ArrayList<DynamoLiveInterval>()
+
         fun allocateClass(regClass: DynamoRegisterClass, maxPhysical: Int): Int {
             val classIntervals = intervals.filter { it.registerClass == regClass }.sorted()
             val active = ArrayList<DynamoLiveInterval>()
@@ -115,11 +117,11 @@ class NativeSpillSlotAllocator(
                 } else if (active.isNotEmpty() && active.last().endPos > current.endPos) {
                     val spill = active.removeAt(active.lastIndex)
                     val stolenReg = virtualToPhysical.remove(spill.virtualReg)!!
-                    assignSpillSlot(spill)
+                    spilledIntervals.add(spill)
                     virtualToPhysical[current.virtualReg] = stolenReg
                     insertActiveSorted(current)
                 } else {
-                    assignSpillSlot(current)
+                    spilledIntervals.add(current)
                 }
             }
 
@@ -130,6 +132,10 @@ class NativeSpillSlotAllocator(
         val fpCount = allocateClass(DynamoRegisterClass.FP_REG, maxFpRegs)
         // OBJ_REF intervals remain frame-backed and share disjoint spill slots.
         allocateClass(DynamoRegisterClass.OBJ_REF, 0)
+
+        for (interval in spilledIntervals.sorted()) {
+            assignSpillSlot(interval)
+        }
 
         // Assign compacted native frame slots:
         // - Spilled registers (including OBJ_REF) share their reused spill slot directly.

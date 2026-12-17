@@ -33,7 +33,9 @@ open class JitDynamoKlibManifestInfo(
                         val entry = zip.getEntry("default/manifest") ?: zip.getEntry("manifest")
                         entry?.let { zip.getInputStream(it).bufferedReader(Charsets.UTF_8).readText() }
                     }
-                } catch (_: Throwable) {
+                } catch (_: java.util.zip.ZipException) {
+                    null
+                } catch (_: java.io.IOException) {
                     null
                 }
             } else {

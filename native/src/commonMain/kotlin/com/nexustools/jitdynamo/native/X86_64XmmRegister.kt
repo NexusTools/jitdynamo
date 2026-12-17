@@ -3,7 +3,7 @@ package com.nexustools.jitdynamo.native
 /**
  * x86_64 SSE2 128-bit XMM registers (XMM0..XMM15) with hardware encoding indices (0..15).
  */
-enum class X86_64XmmRegister(val code: Int) {
+internal enum class X86_64XmmRegister(val code: Int) {
     XMM0(0),
     XMM1(1),
     XMM2(2),

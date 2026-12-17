@@ -21,8 +21,10 @@ import com.nexustools.jitdynamo.ir.DynamoMethodDecl
 import com.nexustools.jitdynamo.ir.DynamoModifier
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoNamespaceDecl
+import com.nexustools.jitdynamo.ir.DynamoNumericKind
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoParamDecl
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
 import com.nexustools.jitdynamo.ir.DynamoReExportDecl
 import com.nexustools.jitdynamo.ir.DynamoReflectionMetadata
@@ -264,66 +266,68 @@ object DynamoModuleCodec {
         }
 
         fun writeAny(value: Any?) {
-            when (value) {
-                null -> writeByte(0)
-                is Boolean -> {
-                    writeByte(1)
-                    writeBoolean(value)
-                }
-                is Byte -> {
+            when (DynamoPlatformNumbers.numericKindOrNull(value)) {
+                DynamoNumericKind.BYTE -> {
                     writeByte(2)
-                    writeByte(value.toInt())
+                    writeByte((value as Number).toInt())
                 }
-                is Short -> {
+                DynamoNumericKind.SHORT -> {
                     writeByte(3)
-                    writeInt(value.toInt())
+                    writeInt((value as Number).toInt())
                 }
-                is Int -> {
+                DynamoNumericKind.INT -> {
                     writeByte(4)
-                    writeInt(value)
+                    writeInt((value as Number).toInt())
                 }
-                is Long -> {
+                DynamoNumericKind.LONG -> {
                     writeByte(5)
-                    writeLong(value)
+                    writeLong(value as Long)
                 }
-                is Float -> {
+                DynamoNumericKind.FLOAT -> {
                     writeByte(6)
-                    writeFloat(value)
+                    writeFloat((value as Number).toFloat())
                 }
-                is Double -> {
+                DynamoNumericKind.DOUBLE -> {
                     writeByte(7)
-                    writeDouble(value)
+                    writeDouble((value as Number).toDouble())
                 }
-                is Char -> {
-                    writeByte(8)
-                    writeInt(value.code)
-                }
-                is String -> {
-                    writeByte(9)
-                    writeString(value)
-                }
-                is ByteArray -> {
-                    writeByte(10)
-                    writeByteArray(value)
-                }
-                is List<*> -> {
-                    writeByte(11)
-                    writeInt(value.size)
-                    for (item in value) {
-                        writeAny(item)
+                null -> when (value) {
+                    null -> writeByte(0)
+                    is Boolean -> {
+                        writeByte(1)
+                        writeBoolean(value)
                     }
-                }
-                is Map<*, *> -> {
-                    writeByte(12)
-                    writeInt(value.size)
-                    for ((k, v) in value) {
-                        writeAny(k)
-                        writeAny(v)
+                    is Char -> {
+                        writeByte(8)
+                        writeInt(value.code)
                     }
-                }
-                else -> {
-                    writeByte(9)
-                    writeString(value.toString())
+                    is String -> {
+                        writeByte(9)
+                        writeString(value)
+                    }
+                    is ByteArray -> {
+                        writeByte(10)
+                        writeByteArray(value)
+                    }
+                    is List<*> -> {
+                        writeByte(11)
+                        writeInt(value.size)
+                        for (item in value) {
+                            writeAny(item)
+                        }
+                    }
+                    is Map<*, *> -> {
+                        writeByte(12)
+                        writeInt(value.size)
+                        for ((k, v) in value) {
+                            writeAny(k)
+                            writeAny(v)
+                        }
+                    }
+                    else -> {
+                        writeByte(9)
+                        writeString(value.toString())
+                    }
                 }
             }
         }

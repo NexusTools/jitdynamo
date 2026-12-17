@@ -1,13 +1,18 @@
 package com.nexustools.jitdynamo.interpreter
 
+import com.nexustools.jitdynamo.ir.DynamoClassDecl
+import com.nexustools.jitdynamo.ir.DynamoConstructorDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.opt.DynamoIrOptimizationPass
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
+import com.nexustools.jitdynamo.ir.opt.DynamoPureIntrinsicRegistry
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
+import com.nexustools.jitdynamo.spi.DynamoStackTraceLine
 import com.nexustools.jitdynamo.spi.DynamoStackTraceSupport
 import com.nexustools.jitdynamo.spi.DynamoTieringPolicy
 
@@ -19,14 +24,36 @@ class DynamoInterpreter(
     val tieringPolicy: DynamoTieringPolicy = DynamoTieringPolicy(),
     val stats: DynamoExecutionStats = DynamoExecutionStats(),
     val onTierPromotionRequested: ((DynamoFunctionDecl) -> Unit)? = null,
-    val optimizationLevel: DynamoOptimizationLevel = DynamoOptimizationLevel.O3
-) {
-    private val globalFunctionRegistry = LinkedHashMap<String, DynamoInterpretedFunction>()
-    val stackTrace: DynamoStackTraceSupport = DynamoStackTraceSupport()
+    val optimizationLevel: DynamoOptimizationLevel = DynamoOptimizationLevel.O3,
+    val intrinsicRegistry: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry.DEFAULT,
+    val customPasses: List<DynamoIrOptimizationPass> = emptyList()
+) : AutoCloseable {
+    private val globalFunctionRegistry = InterpreterConcurrentMap<String, DynamoInterpretedFunction>()
+    private val compiledModules = InterpreterConcurrentMap<String, DynamoInterpretedModule>()
+    private val compiledClassesByName = InterpreterConcurrentMap<String, CompiledClassEntry>()
+    private val threadLocalStackTrace = InterpreterThreadLocal { DynamoStackTraceSupport() }
+
+    internal class CompiledClassEntry(
+        val decl: DynamoClassDecl,
+        val constructors: List<Pair<DynamoConstructorDecl, DynamoInterpretedFunction>>
+    )
+
+    val stackTrace: DynamoStackTraceSupport
+        get() = threadLocalStackTrace.get()
+
+    fun currentStackTrace(): List<String> =
+        stackTrace.snapshot().map { it.format() }
+
+    fun captureStackTrace(): List<DynamoStackTraceLine> =
+        stackTrace.snapshot()
 
     fun compileModule(module: DynamoModule): DynamoInterpretedModule {
-        val effectiveModule = if (optimizationLevel != DynamoOptimizationLevel.O0) {
-            DynamoOptimizationPipeline(optimizationLevel).optimizeModule(module)
+        val effectiveModule = if (optimizationLevel != DynamoOptimizationLevel.O0 || customPasses.isNotEmpty()) {
+            DynamoOptimizationPipeline(
+                level = optimizationLevel,
+                intrinsicRegistry = intrinsicRegistry,
+                customPasses = customPasses
+            ).optimizeModule(module)
         } else {
             module
         }
@@ -43,27 +70,50 @@ class DynamoInterpreter(
                 lookup[fnDecl.name] = compiled
             }
             globalFunctionRegistry[fnDecl.id] = compiled
-            if (fnDecl.name !in globalFunctionRegistry) {
+            if (globalFunctionRegistry[fnDecl.name] == null) {
                 globalFunctionRegistry[fnDecl.name] = compiled
             }
         }
 
+        fun registerClass(cls: DynamoClassDecl) {
+            val ctors = cls.constructors.mapNotNull { ctor ->
+                byId[ctor.function.id]?.let { compiledCtor -> ctor to compiledCtor }
+            }
+            val entry = CompiledClassEntry(cls, ctors)
+            compiledClassesByName[cls.qualifiedName] = entry
+            if (compiledClassesByName[cls.name] == null) {
+                compiledClassesByName[cls.name] = entry
+            }
+            for (nested in cls.nestedClasses) {
+                registerClass(nested)
+            }
+        }
+        for (cls in effectiveModule.classes) {
+            registerClass(cls)
+        }
+
         val topInit = effectiveModule.topLevelInit?.let { byId[it.id] }
-        return DynamoInterpretedModule(
+        val compiledModule = DynamoInterpretedModule(
             declaration = effectiveModule,
             interpreter = this,
             compiledFunctionsById = byId,
             compiledFunctionsByName = byName,
             topLevelInitFn = topInit
         )
+        compiledModules[effectiveModule.name] = compiledModule
+        return compiledModule
     }
 
     fun compileFunction(fn: DynamoFunctionDecl): DynamoInterpretedFunction {
         globalFunctionRegistry[fn.id]?.let { existing ->
             if (existing.sourceDeclaration === fn || existing.declaration === fn) return existing
         }
-        val effectiveFn = if (optimizationLevel != DynamoOptimizationLevel.O0) {
-            DynamoOptimizationPipeline(optimizationLevel).optimizeFunction(fn)
+        val effectiveFn = if (optimizationLevel != DynamoOptimizationLevel.O0 || customPasses.isNotEmpty()) {
+            DynamoOptimizationPipeline(
+                level = optimizationLevel,
+                intrinsicRegistry = intrinsicRegistry,
+                customPasses = customPasses
+            ).optimizeFunction(fn)
         } else {
             fn
         }
@@ -78,7 +128,7 @@ class DynamoInterpreter(
         lookup[effectiveFn.name] = compiled
         registerNestedFunctions(effectiveFn, lookup)
         globalFunctionRegistry[effectiveFn.id] = compiled
-        if (effectiveFn.name !in globalFunctionRegistry) {
+        if (globalFunctionRegistry[effectiveFn.name] == null) {
             globalFunctionRegistry[effectiveFn.name] = compiled
         }
         return compiled
@@ -99,8 +149,48 @@ class DynamoInterpreter(
         }
     }
 
+    internal fun findCompiledClass(className: String): CompiledClassEntry? =
+        compiledClassesByName[className] ?: compiledClassesByName[className.substringAfterLast('.')]
+
     fun findCompiledFunction(idOrName: String): DynamoInterpretedFunction? =
         globalFunctionRegistry[idOrName]
+
+    fun evictModule(key: String): Boolean {
+        var evicted = false
+        val module = compiledModules.remove(key)
+        if (module != null) {
+            evicted = true
+            untrackModule(module)
+            module.close()
+        }
+        if (globalFunctionRegistry.remove(key) != null) {
+            evicted = true
+        }
+        return evicted
+    }
+
+    internal fun untrackModule(module: DynamoInterpretedModule) {
+        compiledModules.removeIfSame(module.declaration.name, module)
+        fun unregisterClass(cls: DynamoClassDecl) {
+            compiledClassesByName.remove(cls.qualifiedName)
+            compiledClassesByName.remove(cls.name)
+            for (nested in cls.nestedClasses) unregisterClass(nested)
+        }
+        for (cls in module.declaration.classes) {
+            unregisterClass(cls)
+        }
+        for ((id, fn) in module.compiledFunctionsById) {
+            globalFunctionRegistry.removeIfSame(id, fn)
+            globalFunctionRegistry.removeIfSame(fn.declaration.name, fn)
+        }
+    }
+
+    override fun close() {
+        compiledModules.clear()
+        compiledClassesByName.clear()
+        globalFunctionRegistry.clear()
+        threadLocalStackTrace.removeCurrent()
+    }
 
     internal fun executeCompiled(
         compiled: DynamoInterpretedFunction,
@@ -110,7 +200,8 @@ class DynamoInterpreter(
         functionLookup: Map<String, DynamoInterpretedFunction>
     ): Any? {
         val decl = compiled.declaration
-        hooks.onCallEnter(stackTrace.depth())
+        val activeStack = stackTrace
+        hooks.onCallEnter(activeStack.depth())
         if (decl.isGenerator) {
             val genFrame = DynamoExecutionFrame(
                 fn = decl,
@@ -122,18 +213,19 @@ class DynamoInterpreter(
                 icSlots = compiled.icSlots,
                 interpreter = this,
                 functionLookup = functionLookup,
-                interpretedFunction = compiled
+                interpretedFunction = compiled,
+                layout = compiled.layout
             )
             return DynamoGenerator(genFrame)
         }
         val frame = compiled.rentFrame(args, receiver, captures)
-        val savedDepth = stackTrace.depth()
-        stackTrace.pushFrame(decl.frameDescriptor, decl.name, decl.sourceSpan?.startLine ?: -1)
+        val savedDepth = activeStack.depth()
+        activeStack.pushFrame(decl.frameDescriptor, decl.name, decl.sourceSpan?.startLine ?: -1)
         return try {
             frame.runUntilYieldOrReturn(null)
             frame.returnValue
         } finally {
-            stackTrace.truncate(savedDepth)
+            activeStack.truncate(savedDepth)
             compiled.returnFrame(frame)
         }
     }
@@ -149,7 +241,8 @@ class DynamoInterpreter(
         if (compiled != null && (compiled.sourceDeclaration === fn || compiled.declaration === fn)) {
             return compiled.invokeWithCaptures(args, receiver, captures)
         }
-        hooks.onCallEnter(stackTrace.depth())
+        val activeStack = stackTrace
+        hooks.onCallEnter(activeStack.depth())
         val icSlots = fn.icSlotNames.map { DynamoPolymorphicIC(it) }
         val frame = DynamoExecutionFrame(
             fn = fn,
@@ -166,19 +259,26 @@ class DynamoInterpreter(
         if (fn.isGenerator) {
             return DynamoGenerator(frame)
         }
-        val savedDepth = stackTrace.depth()
-        stackTrace.pushFrame(fn.frameDescriptor, fn.name, fn.sourceSpan?.startLine ?: -1)
+        val savedDepth = activeStack.depth()
+        activeStack.pushFrame(fn.frameDescriptor, fn.name, fn.sourceSpan?.startLine ?: -1)
         return try {
             frame.runUntilYieldOrReturn(null)
             frame.returnValue
         } finally {
-            stackTrace.truncate(savedDepth)
+            activeStack.truncate(savedDepth)
         }
     }
 
     internal fun notifyPromotion(fn: DynamoFunctionDecl) {
-        stats.tierPromotions++
-        onTierPromotionRequested?.invoke(fn)
+        val callback = onTierPromotionRequested
+        try {
+            callback?.invoke(fn)
+            stats.recordTierPromotion()
+        } catch (t: Throwable) {
+            if (isNonCatchableFatal(t)) throw t
+            stats.recordPromotionFailure()
+            tieringPolicy.onPromotionFailure?.invoke(fn.name, t)
+        }
     }
 
     private fun registerNestedFunctions(

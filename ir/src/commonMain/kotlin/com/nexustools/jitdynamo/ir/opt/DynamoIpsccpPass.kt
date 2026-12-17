@@ -7,6 +7,7 @@ import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.DynamoVisibility
 
@@ -45,6 +46,12 @@ private class IpsccpSolution(
     val resolveCallee: (String) -> DynamoFunctionDecl?
 )
 
+internal class IpsccpRunResult(
+    val module: DynamoModule,
+    val knownConstants: Map<String, Map<Int, Any?>>,
+    val constantsPrecomputed: Int
+)
+
 /**
  * Worklist-based Interprocedural Sparse Conditional Constant Propagation (IPSCCP) using an optimistic
  * lattice (`Top -> Const(v) -> Overdefined`) across branches, loop back-edges, and `CALL_DIRECT` boundaries.
@@ -61,15 +68,23 @@ class DynamoIpsccpPass(
     }
 
     internal fun runModuleWithFacts(module: DynamoModule): Pair<DynamoModule, Map<String, Map<Int, Any?>>> {
-        val solution = solveModule(module) ?: return module to emptyMap()
+        val res = runModuleTracked(module)
+        return res.module to res.knownConstants
+    }
+
+    internal fun runModuleTracked(module: DynamoModule): IpsccpRunResult {
+        val solution = solveModule(module) ?: return IpsccpRunResult(module, emptyMap(), 0)
+        var constantsPrecomputed = 0
         val rewritten = module.rewriteAllFunctions { fn ->
             val exec = solution.fnExecutable[fn.id] ?: return@rewriteAllFunctions fn
             val preds = solution.fnPreds[fn.id] ?: return@rewriteAllFunctions fn
             val outStates = solution.fnOutState[fn.id] ?: return@rewriteAllFunctions fn
             val fnParams = solution.paramLattice[fn.id] ?: return@rewriteAllFunctions fn
-            rewriteFunctionWithFacts(fn, exec, preds, outStates, fnParams, solution.resolveCallee)
+            val (nextFn, folded) = rewriteFunctionWithFactsTracked(fn, exec, preds, outStates, fnParams, solution.resolveCallee)
+            constantsPrecomputed += folded
+            nextFn
         }
-        return rewritten to extractKnownConstants(rewritten, solution)
+        return IpsccpRunResult(rewritten, extractKnownConstants(rewritten, solution), constantsPrecomputed)
     }
 
     private fun extractKnownConstants(module: DynamoModule, solution: IpsccpSolution): Map<String, Map<Int, Any?>> {
@@ -447,17 +462,18 @@ class DynamoIpsccpPass(
         }
     }
 
-    private fun rewriteFunctionWithFacts(
+    private fun rewriteFunctionWithFactsTracked(
         fn: DynamoFunctionDecl,
         exec: BooleanArray,
         preds: Array<ArrayList<Int>>,
         outStates: Array<Array<IpsccpValue>?>,
         fnParams: Array<IpsccpValue>,
         resolveCallee: (String) -> DynamoFunctionDecl?
-    ): DynamoFunctionDecl {
-        if (fn.blocks.isEmpty() || !exec[0]) return fn
+    ): Pair<DynamoFunctionDecl, Int> {
+        if (fn.blocks.isEmpty() || !exec[0]) return fn to 0
         val poolSession = DynamoConstantPoolSession(fn.constantPool)
         var changed = false
+        var constantsPrecomputed = 0
 
         val newBlocks = fn.blocks.mapIndexed { bIdx, block ->
             if (!exec[bIdx]) return@mapIndexed block
@@ -619,7 +635,14 @@ class DynamoIpsccpPass(
                 }
 
                 val finalInstr = emitted ?: instr
-                if (finalInstr != instr) changed = true
+                if (finalInstr != instr) {
+                    changed = true
+                    if (!isAlreadyConstantOpcode(instr.opcode) && instr.opcode != DynamoOpcode.NOP &&
+                        (isAlreadyConstantOpcode(finalInstr.opcode) || finalInstr.opcode == DynamoOpcode.NOP)
+                    ) {
+                        constantsPrecomputed++
+                    }
+                }
                 outInstrs.add(finalInstr)
 
                 if (dst in state.indices && normalizedEval != null) {
@@ -629,7 +652,7 @@ class DynamoIpsccpPass(
             block.copy(instructions = outInstrs)
         }
 
-        return if (!changed) fn else fn.copy(blocks = newBlocks, constantPool = poolSession.build())
+        return if (!changed) fn to 0 else fn.copy(blocks = newBlocks, constantPool = poolSession.build()) to constantsPrecomputed
     }
 
     private fun canReplacePureCall(
@@ -773,15 +796,14 @@ class DynamoIpsccpPass(
         }
     }
 
-    private fun rawToIpsccp(v: Any?): IpsccpValue = when (v) {
-        null -> IpsccpValue.Const(IpsccpLiteral.NullLit)
-        is Boolean -> IpsccpValue.Const(IpsccpLiteral.BoolLit(v))
-        is Int -> IpsccpValue.Const(IpsccpLiteral.I32Lit(v))
-        is Long -> IpsccpValue.Const(IpsccpLiteral.I64Lit(v))
-        is Double -> IpsccpValue.Const(IpsccpLiteral.F64Lit(v))
-        is Float -> IpsccpValue.Const(IpsccpLiteral.F64Lit(v.toDouble()))
-        is String -> IpsccpValue.Const(IpsccpLiteral.StrLit(v))
-        is ByteArray -> IpsccpValue.Const(IpsccpLiteral.BytesLit(v))
+    private fun rawToIpsccp(v: Any?): IpsccpValue = when {
+        v == null -> IpsccpValue.Const(IpsccpLiteral.NullLit)
+        v is Boolean -> IpsccpValue.Const(IpsccpLiteral.BoolLit(v))
+        DynamoPlatformNumbers.isFloatingPoint(v) -> IpsccpValue.Const(IpsccpLiteral.F64Lit((v as Number).toDouble()))
+        v is Int -> IpsccpValue.Const(IpsccpLiteral.I32Lit(v))
+        v is Long -> IpsccpValue.Const(IpsccpLiteral.I64Lit(v))
+        v is String -> IpsccpValue.Const(IpsccpLiteral.StrLit(v))
+        v is ByteArray -> IpsccpValue.Const(IpsccpLiteral.BytesLit(v))
         else -> IpsccpValue.Overdefined
     }
 

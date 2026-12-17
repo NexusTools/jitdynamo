@@ -141,10 +141,16 @@ val dynamoPipelineBranchCoverageSuite = jestSuite("DynamoPipelineBranchCoverageT
 
         val mod = DynamoModule("pipe_cov", functions = listOf(fn), exports = listOf("sum_fn"))
 
-        val o0 = DynamoOptimizationPipeline(level = DynamoOptimizationLevel.O0, customPasses = passes)
-        expect(o0.optimizeModule(mod)).toBe(mod)
-        expect(o0.lastStats.roundsExecuted).toBe(0)
-        expect(observedOrder.isEmpty()).toBe(true)
+        val o0Empty = DynamoOptimizationPipeline(level = DynamoOptimizationLevel.O0)
+        expect(o0Empty.optimizeModule(mod)).toBe(mod)
+        expect(o0Empty.lastStats.roundsExecuted).toBe(0)
+
+        val o0WithCustom = DynamoOptimizationPipeline(level = DynamoOptimizationLevel.O0, customPasses = passes)
+        o0WithCustom.optimizeModule(mod)
+        expect(o0WithCustom.lastStats.roundsExecuted).toBe(1)
+        expect(observedOrder.size).toBe(passes.size)
+        expect("PRE_SIMPLIFY:a-early" in observedOrder).toBe(true)
+        observedOrder.clear()
 
         val o1 = DynamoOptimizationPipeline(level = DynamoOptimizationLevel.O1, customPasses = passes)
         o1.optimizeModule(mod)
@@ -163,7 +169,7 @@ val dynamoPipelineBranchCoverageSuite = jestSuite("DynamoPipelineBranchCoverageT
 
         val emptyFn = DynamoFunctionDecl("empty_fn", "empty_fn", blocks = emptyList(), registerCount = 0, registerTypes = emptyList())
         expect(o2.optimizeFunction(emptyFn)).toBe(emptyFn)
-        expect(o0.optimizeFunction(fn)).toBe(fn)
+        expect(o0Empty.optimizeFunction(fn)).toBe(fn)
         val optSingle = DynamoOptimizationPipeline(DynamoOptimizationLevel.O3).optimizeFunction(fn)
         expect(optSingle.id).toBe("sum_fn")
     }

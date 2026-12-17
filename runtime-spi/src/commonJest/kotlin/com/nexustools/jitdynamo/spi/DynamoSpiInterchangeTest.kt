@@ -69,7 +69,7 @@ val dynamoSpiInterchangeTestSuite = jestSuite("DynamoSpiInterchangeTest") {
         }
         val fCall = TestForeignValue("js", callableVal = callable)
 
-        expect(DynamoValueCodec.toBool(fBool)).toBe(true)
+        expect(DynamoValueCodec.toBoolean(fBool)).toBe(true)
         expect(DynamoValueCodec.asBooleanOrNull(fBool)).toBe(true)
         expect(DynamoValueCodec.asBooleanOrNull(fStr)).toBeNull()
         expect(DynamoValueCodec.toLong(fLong)).toBe(42L)

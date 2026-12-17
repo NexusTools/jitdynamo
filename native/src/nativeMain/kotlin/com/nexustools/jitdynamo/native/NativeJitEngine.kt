@@ -2,7 +2,6 @@ package com.nexustools.jitdynamo.native
 
 import com.nexustools.jitdynamo.interpreter.DynamoInterpreter
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
-import com.nexustools.jitdynamo.ir.DynamoIrVerifier
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.opt.DynamoIrOptimizationPass
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
@@ -19,14 +18,15 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.LongVar
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.set
+import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * Tiered Native JIT execution engine coordinating Tier 0 [DynamoInterpreter] warm-up,
  * default `O3` IR optimization, hotness-driven Tier 1 promotion via [NativeIrCompiler] +
- * [NativeExecutableMemory], direct native-to-native `CALL_DIRECT` dispatch, C-ABI runtime
- * dispatch via [NativeRuntimeTrampoline], and deterministic module/file eviction.
+ * module-scoped [NativeCodeSlab] / [NativeExecutableMemory], direct native-to-native `CALL_DIRECT`
+ * dispatch, C-ABI runtime dispatch via [NativeRuntimeTrampoline], and deterministic module/file eviction.
  */
 @OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 class NativeJitEngine(
@@ -45,27 +45,29 @@ class NativeJitEngine(
         intrinsicRegistry = intrinsicRegistry,
         customPasses = customPasses
     )
-    private val verifier = DynamoIrVerifier()
     private val trampoline = NativeRuntimeTrampoline()
+    private val engineLock = NativeConditionLock()
     private val ownedFunctions = ArrayList<NativeCompiledFunction>()
     private val ownedModules = ArrayList<NativeCompiledModule>()
     private val modulesByKey = LinkedHashMap<String, NativeCompiledModule>()
     private val generationCounter = AtomicLong(0L)
-    private var closed: Boolean = false
+    private val closedFlag = AtomicInt(0)
 
     val activeModuleCount: Int
-        get() = ownedModules.size
+        get() = engineLock.withLock { ownedModules.size }
 
     fun compileModule(
         module: DynamoModule,
         hooks: DynamoRuntimeHooks,
         moduleKey: String = module.name
     ): NativeCompiledModule {
-        check(!closed) { "NativeJitEngine has been closed" }
+        if (closedFlag.load() != 0) {
+            throw DynamoException(null, "NativeJitEngine has been closed")
+        }
         validatePolicy()
 
         // Deterministically evict & free any superseded module registered under the same key.
-        if (moduleKey in modulesByKey) {
+        if (engineLock.withLock { moduleKey in modulesByKey }) {
             evictModule(moduleKey)
         }
 
@@ -79,6 +81,7 @@ class NativeJitEngine(
         val byName = LinkedHashMap<String, NativeCompiledFunction>()
         val moduleOwned = ArrayList<NativeCompiledFunction>()
 
+        val codeSlab = NativeCodeSlab()
         val directTableArena = Arena()
         val slotCount = moduleCompileContext.functionCount.coerceAtLeast(1)
         val directCallTable: CArrayPointer<LongVar> = directTableArena.allocArray(
@@ -88,159 +91,263 @@ class NativeJitEngine(
             directCallTable[i] = 0L
         }
 
-        // Interpreter runs with O0 because effectiveModule is already optimized once by compiler.
-        val interpreter = if (!eagerNative) {
-            createInterpreter(hooks, functionLookup, byId)
-        } else {
-            null
-        }
-        val interpretedModule = interpreter?.compileModule(effectiveModule)
+        var publishedModule: NativeCompiledModule? = null
 
-        fun getOrCompileClosure(decl: DynamoFunctionDecl): NativeCompiledFunction {
-            byId[decl.id]?.let { return it }
-            val interpFn = interpreter?.compileFunction(decl)
-            val slot = moduleCompileContext.slotOf(decl.id) ?: -1
-            val created = NativeCompiledFunction(
-                declaration = decl,
-                hooks = hooks,
-                policy = policy,
-                stats = stats,
-                trampoline = trampoline,
-                compiler = compiler,
-                targetArchitecture = targetArchitecture,
-                functionLookup = functionLookup,
-                closureCompiler = ::getOrCompileClosure,
-                interpretedFn = interpFn,
-                moduleCompileContext = moduleCompileContext,
-                classHierarchy = moduleCompileContext.classHierarchy,
-                directCallTable = directCallTable,
-                moduleCalleeSlot = slot
-            )
-            byId[decl.id] = created
-            if (decl.name !in byName) byName[decl.name] = created
-            functionLookup[decl.id] = created
-            if (decl.name !in functionLookup) functionLookup[decl.name] = created
-            moduleOwned.add(created)
-            ownedFunctions.add(created)
+        try {
+            // Interpreter runs with O0 because effectiveModule is already optimized once by compiler.
+            val interpreter = if (!eagerNative) {
+                createInterpreter(hooks, functionLookup, byId)
+            } else {
+                null
+            }
+            val interpretedModule = interpreter?.compileModule(effectiveModule)
+
+            fun getOrCompileClosure(decl: DynamoFunctionDecl): NativeCompiledFunction {
+                val existing = engineLock.withLock { byId[decl.id] }
+                if (existing != null) return existing
+                val interpFn = interpreter?.compileFunction(decl)
+                val slot = moduleCompileContext.slotOf(decl.id) ?: -1
+                val created = NativeCompiledFunction(
+                    declaration = decl,
+                    hooks = hooks,
+                    policy = policy,
+                    stats = stats,
+                    trampoline = trampoline,
+                    compiler = compiler,
+                    targetArchitecture = targetArchitecture,
+                    functionLookup = functionLookup,
+                    closureCompiler = ::getOrCompileClosure,
+                    interpretedFn = interpFn,
+                    moduleCompileContext = moduleCompileContext,
+                    classHierarchy = moduleCompileContext.classHierarchy,
+                    directCallTable = directCallTable,
+                    moduleCalleeSlot = slot,
+                    ownerSlab = codeSlab
+                )
+                val winner = engineLock.withLock {
+                    byId[decl.id]?.let { return@withLock it }
+                    byId[decl.id] = created
+                    if (decl.name !in byName) byName[decl.name] = created
+                    functionLookup[decl.id] = created
+                    if (decl.name !in functionLookup) functionLookup[decl.name] = created
+                    moduleOwned.add(created)
+                    ownedFunctions.add(created)
+                    publishedModule?.let { mod ->
+                        created.attachOwnerModule(mod)
+                        mod.registerDynamicFunction(created)
+                    }
+                    created
+                }
+                if (winner === created && eagerNative) {
+                    created.compileNativeNow(deferSlabSeal = false)
+                }
+                return winner
+            }
+
+            for (fnDecl in effectiveModule.allFunctions()) {
+                val interpFn = interpretedModule?.compiledFunctionsById?.get(fnDecl.id)
+                val slot = moduleCompileContext.slotOf(fnDecl.id) ?: -1
+                val compiledFn = NativeCompiledFunction(
+                    declaration = fnDecl,
+                    hooks = hooks,
+                    policy = policy,
+                    stats = stats,
+                    trampoline = trampoline,
+                    compiler = compiler,
+                    targetArchitecture = targetArchitecture,
+                    functionLookup = functionLookup,
+                    closureCompiler = ::getOrCompileClosure,
+                    interpretedFn = interpFn,
+                    moduleCompileContext = moduleCompileContext,
+                    classHierarchy = moduleCompileContext.classHierarchy,
+                    directCallTable = directCallTable,
+                    moduleCalleeSlot = slot,
+                    ownerSlab = codeSlab
+                )
+                byId[fnDecl.id] = compiledFn
+                byName[fnDecl.name] = compiledFn
+                functionLookup[fnDecl.id] = compiledFn
+                if (fnDecl.name !in functionLookup) {
+                    functionLookup[fnDecl.name] = compiledFn
+                }
+                moduleOwned.add(compiledFn)
+            }
+
             if (eagerNative) {
-                created.compileNativeNow()
+                for (compiledFn in moduleOwned) {
+                    compiledFn.compileNativeNow(deferSlabSeal = true)
+                }
+                codeSlab.sealPendingChunks()
             }
-            return created
-        }
 
-        for (fnDecl in effectiveModule.allFunctions()) {
-            val interpFn = interpretedModule?.compiledFunctionsById?.get(fnDecl.id)
-            val slot = moduleCompileContext.slotOf(fnDecl.id) ?: -1
-            val compiledFn = NativeCompiledFunction(
-                declaration = fnDecl,
-                hooks = hooks,
-                policy = policy,
-                stats = stats,
-                trampoline = trampoline,
-                compiler = compiler,
-                targetArchitecture = targetArchitecture,
-                functionLookup = functionLookup,
-                closureCompiler = ::getOrCompileClosure,
-                interpretedFn = interpFn,
-                moduleCompileContext = moduleCompileContext,
-                classHierarchy = moduleCompileContext.classHierarchy,
+            val topInit = effectiveModule.topLevelInit?.let { byId[it.id] }
+            val defaultTier = if (eagerNative) DynamoExecutionTier.NATIVE_JIT else DynamoExecutionTier.INTERPRETER
+            val compiledModule = NativeCompiledModule(
+                declaration = effectiveModule,
+                moduleKey = moduleKey,
+                generation = generation,
+                compiledFunctionsById = byId,
+                compiledFunctionsByName = byName,
+                topLevelInitFn = topInit,
+                allOwnedFunctions = moduleOwned,
+                defaultTier = defaultTier,
                 directCallTable = directCallTable,
-                moduleCalleeSlot = slot
+                directCallTableSlotCount = slotCount,
+                directCallTableArena = directTableArena,
+                codeSlab = codeSlab,
+                classHierarchyTable = moduleCompileContext.classHierarchy,
+                functionLookup = functionLookup,
+                onCloseCallback = { closedMod, closedFns ->
+                    if (closedFlag.load() == 0) {
+                        engineLock.withLock {
+                            if (closedFlag.load() == 0) {
+                                ownedModules.remove(closedMod)
+                                if (modulesByKey[closedMod.moduleKey] === closedMod) {
+                                    modulesByKey.remove(closedMod.moduleKey)
+                                }
+                                if (closedFns.isNotEmpty()) {
+                                    ownedFunctions.removeAll(closedFns.toSet())
+                                }
+                            }
+                        }
+                    }
+                }
             )
-            byId[fnDecl.id] = compiledFn
-            byName[fnDecl.name] = compiledFn
-            functionLookup[fnDecl.id] = compiledFn
-            if (fnDecl.name !in functionLookup) {
-                functionLookup[fnDecl.name] = compiledFn
-            }
-            moduleOwned.add(compiledFn)
-            ownedFunctions.add(compiledFn)
-        }
-
-        if (eagerNative) {
             for (compiledFn in moduleOwned) {
-                compiledFn.compileNativeNow()
+                compiledFn.attachOwnerModule(compiledModule)
             }
-        }
 
-        val topInit = effectiveModule.topLevelInit?.let { byId[it.id] }
-        val defaultTier = if (eagerNative) DynamoExecutionTier.NATIVE_JIT else DynamoExecutionTier.INTERPRETER
-        val compiledModule = NativeCompiledModule(
-            declaration = effectiveModule,
-            moduleKey = moduleKey,
-            generation = generation,
-            compiledFunctionsById = byId,
-            compiledFunctionsByName = byName,
-            topLevelInitFn = topInit,
-            allOwnedFunctions = moduleOwned,
-            defaultTier = defaultTier,
-            directCallTableArena = directTableArena,
-            classHierarchyTable = moduleCompileContext.classHierarchy,
-            functionLookup = functionLookup,
-            onCloseCallback = { closedMod ->
-                ownedModules.remove(closedMod)
-                if (modulesByKey[closedMod.moduleKey] === closedMod) {
-                    modulesByKey.remove(closedMod.moduleKey)
+            var displaced: NativeCompiledModule? = null
+            engineLock.withLock {
+                if (closedFlag.load() != 0) {
+                    throw DynamoException(null, "NativeJitEngine has been closed")
                 }
-                val closedFns = closedMod.ownedFunctionsSnapshot()
-                if (closedFns.isNotEmpty()) {
-                    ownedFunctions.removeAll(closedFns.toSet())
+                publishedModule = compiledModule
+                displaced = modulesByKey[moduleKey]
+                if (displaced != null) {
+                    ownedModules.remove(displaced)
+                    ownedFunctions.removeAll(displaced!!.ownedFunctionsSnapshot().toSet())
                 }
+                ownedModules.add(compiledModule)
+                modulesByKey[moduleKey] = compiledModule
+                ownedFunctions.addAll(moduleOwned)
             }
-        )
-        ownedModules.add(compiledModule)
-        modulesByKey[moduleKey] = compiledModule
-        return compiledModule
+            displaced?.close()
+            return compiledModule
+        } catch (t: Throwable) {
+            if (publishedModule == null) {
+                engineLock.withLock {
+                    if (moduleOwned.isNotEmpty()) {
+                        ownedFunctions.removeAll(moduleOwned.toSet())
+                    }
+                }
+                for (fn in moduleOwned) {
+                    fn.reclaimFromModule()
+                }
+                moduleCompileContext.classHierarchy.clear()
+                codeSlab.close()
+                directTableArena.clear()
+            }
+            throw t
+        }
     }
 
     fun evictModule(key: String): Boolean {
-        val target = modulesByKey.remove(key)
-            ?: ownedModules.firstOrNull { it.moduleKey == key || it.declaration.name == key }
-            ?: return false
-        val fnSnapshot = target.ownedFunctionsSnapshot().toSet()
-        ownedModules.remove(target)
+        val target = engineLock.withLock {
+            val found = modulesByKey.remove(key)
+                ?: ownedModules.firstOrNull { it.moduleKey == key || it.declaration.name == key }
+                ?: return false
+            ownedModules.remove(found)
+            if (found.moduleKey != key && modulesByKey[found.moduleKey] === found) {
+                modulesByKey.remove(found.moduleKey)
+            }
+            val fnSnapshot = found.ownedFunctionsSnapshot()
+            if (fnSnapshot.isNotEmpty()) {
+                ownedFunctions.removeAll(fnSnapshot.toSet())
+            }
+            found
+        }
         target.close()
-        ownedFunctions.removeAll(fnSnapshot)
         return true
     }
 
     fun invalidateFile(path: String): Int {
         val normalizedTarget = normalizePath(path)
-        val matches = ownedModules.filter { mod ->
-            normalizePath(mod.declaration.sourceFile) == normalizedTarget
+        val matches = engineLock.withLock {
+            val found = ownedModules.filter { mod ->
+                normalizePath(mod.declaration.sourceFile) == normalizedTarget
+            }
+            if (found.isEmpty()) return 0
+            for (mod in found) {
+                if (modulesByKey[mod.moduleKey] === mod) {
+                    modulesByKey.remove(mod.moduleKey)
+                }
+                ownedModules.remove(mod)
+                val fnSnapshot = mod.ownedFunctionsSnapshot()
+                if (fnSnapshot.isNotEmpty()) {
+                    ownedFunctions.removeAll(fnSnapshot.toSet())
+                }
+            }
+            found
         }
-        if (matches.isEmpty()) return 0
         for (mod in matches) {
-            val fnSnapshot = mod.ownedFunctionsSnapshot().toSet()
-            modulesByKey.remove(mod.moduleKey)
-            ownedModules.remove(mod)
             mod.close()
-            ownedFunctions.removeAll(fnSnapshot)
         }
         return matches.size
     }
 
     fun compileFunction(fn: DynamoFunctionDecl, hooks: DynamoRuntimeHooks): NativeCompiledFunction {
-        check(!closed) { "NativeJitEngine has been closed" }
+        if (closedFlag.load() != 0) {
+            throw DynamoException(null, "NativeJitEngine has been closed")
+        }
         validatePolicy()
         val effectiveFn = compiler.optimizeFunction(fn)
 
         val eagerNative = shouldCompileEagerly()
         val functionLookup = LinkedHashMap<String, DynamoCompiledFunction>()
         val byId = LinkedHashMap<String, NativeCompiledFunction>()
+        val localOwned = ArrayList<NativeCompiledFunction>()
 
-        val interpreter = if (!eagerNative) {
-            createInterpreter(hooks, functionLookup, byId)
-        } else {
-            null
-        }
-        val interpFn = interpreter?.compileFunction(effectiveFn)
+        try {
+            val interpreter = if (!eagerNative) {
+                createInterpreter(hooks, functionLookup, byId)
+            } else {
+                null
+            }
+            val interpFn = interpreter?.compileFunction(effectiveFn)
 
-        fun getOrCompileClosure(decl: DynamoFunctionDecl): NativeCompiledFunction {
-            byId[decl.id]?.let { return it }
-            val nestedInterp = interpreter?.compileFunction(decl)
-            val nestedCompiled = NativeCompiledFunction(
-                declaration = decl,
+            fun getOrCompileClosure(decl: DynamoFunctionDecl): NativeCompiledFunction {
+                engineLock.withLock { byId[decl.id] }?.let { return it }
+                val nestedInterp = interpreter?.compileFunction(decl)
+                val nestedCompiled = NativeCompiledFunction(
+                    declaration = decl,
+                    hooks = hooks,
+                    policy = policy,
+                    stats = stats,
+                    trampoline = trampoline,
+                    compiler = compiler,
+                    targetArchitecture = targetArchitecture,
+                    functionLookup = functionLookup,
+                    closureCompiler = ::getOrCompileClosure,
+                    interpretedFn = nestedInterp
+                )
+                val winner = engineLock.withLock {
+                    byId[decl.id]?.let { return@withLock it }
+                    byId[decl.id] = nestedCompiled
+                    functionLookup[decl.id] = nestedCompiled
+                    if (decl.name !in functionLookup) functionLookup[decl.name] = nestedCompiled
+                    localOwned.add(nestedCompiled)
+                    ownedFunctions.add(nestedCompiled)
+                    nestedCompiled
+                }
+                if (winner === nestedCompiled && eagerNative) {
+                    nestedCompiled.compileNativeNow()
+                }
+                return winner
+            }
+
+            val compiled = NativeCompiledFunction(
+                declaration = effectiveFn,
                 hooks = hooks,
                 policy = policy,
                 stats = stats,
@@ -249,40 +356,46 @@ class NativeJitEngine(
                 targetArchitecture = targetArchitecture,
                 functionLookup = functionLookup,
                 closureCompiler = ::getOrCompileClosure,
-                interpretedFn = nestedInterp
+                interpretedFn = interpFn
             )
-            byId[decl.id] = nestedCompiled
-            functionLookup[decl.id] = nestedCompiled
-            if (decl.name !in functionLookup) functionLookup[decl.name] = nestedCompiled
-            ownedFunctions.add(nestedCompiled)
-            if (eagerNative) {
-                nestedCompiled.compileNativeNow()
+            byId[effectiveFn.id] = compiled
+            functionLookup[effectiveFn.id] = compiled
+            functionLookup[effectiveFn.name] = compiled
+            localOwned.add(compiled)
+            registerNestedEntries(
+                effectiveFn,
+                hooks,
+                functionLookup,
+                byId,
+                localOwned,
+                interpreter,
+                ::getOrCompileClosure
+            )
+
+            engineLock.withLock {
+                if (closedFlag.load() != 0) {
+                    throw DynamoException(null, "NativeJitEngine has been closed")
+                }
+                ownedFunctions.addAll(localOwned)
             }
-            return nestedCompiled
-        }
 
-        val compiled = NativeCompiledFunction(
-            declaration = effectiveFn,
-            hooks = hooks,
-            policy = policy,
-            stats = stats,
-            trampoline = trampoline,
-            compiler = compiler,
-            targetArchitecture = targetArchitecture,
-            functionLookup = functionLookup,
-            closureCompiler = ::getOrCompileClosure,
-            interpretedFn = interpFn
-        )
-        byId[effectiveFn.id] = compiled
-        functionLookup[effectiveFn.id] = compiled
-        functionLookup[effectiveFn.name] = compiled
-        registerNestedEntries(effectiveFn, hooks, functionLookup, byId, interpreter, ::getOrCompileClosure, eagerNative)
-        ownedFunctions.add(compiled)
-
-        if (eagerNative) {
-            compiled.compileNativeNow()
+            if (eagerNative) {
+                for (ownedFn in localOwned) {
+                    ownedFn.compileNativeNow()
+                }
+            }
+            return compiled
+        } catch (t: Throwable) {
+            engineLock.withLock {
+                if (localOwned.isNotEmpty()) {
+                    ownedFunctions.removeAll(localOwned.toSet())
+                }
+            }
+            for (ownedFn in localOwned) {
+                ownedFn.close()
+            }
+            throw t
         }
-        return compiled
     }
 
     private fun registerNestedEntries(
@@ -290,9 +403,9 @@ class NativeJitEngine(
         hooks: DynamoRuntimeHooks,
         functionLookup: MutableMap<String, DynamoCompiledFunction>,
         byId: MutableMap<String, NativeCompiledFunction>,
+        localOwned: MutableList<NativeCompiledFunction>,
         interpreter: DynamoInterpreter?,
-        closureCompiler: (DynamoFunctionDecl) -> NativeCompiledFunction,
-        eagerNative: Boolean
+        closureCompiler: (DynamoFunctionDecl) -> NativeCompiledFunction
     ) {
         for (nested in parent.nestedFunctions) {
             val nestedInterp = interpreter?.findCompiledFunction(nested.id)
@@ -313,11 +426,16 @@ class NativeJitEngine(
             if (nested.name !in functionLookup) {
                 functionLookup[nested.name] = nestedCompiled
             }
-            ownedFunctions.add(nestedCompiled)
-            if (eagerNative) {
-                nestedCompiled.compileNativeNow()
-            }
-            registerNestedEntries(nested, hooks, functionLookup, byId, interpreter, closureCompiler, eagerNative)
+            localOwned.add(nestedCompiled)
+            registerNestedEntries(
+                nested,
+                hooks,
+                functionLookup,
+                byId,
+                localOwned,
+                interpreter,
+                closureCompiler
+            )
         }
     }
 
@@ -330,7 +448,9 @@ class NativeJitEngine(
         tieringPolicy = policy,
         stats = stats,
         onTierPromotionRequested = { promotedDecl ->
-            val target = byId[promotedDecl.id] ?: (functionLookup[promotedDecl.id] as? NativeCompiledFunction)
+            val target = engineLock.withLock {
+                byId[promotedDecl.id] ?: (functionLookup[promotedDecl.id] as? NativeCompiledFunction)
+            }
             target?.tryPromoteToNative()
         },
         optimizationLevel = DynamoOptimizationLevel.O0
@@ -359,16 +479,18 @@ class NativeJitEngine(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        val modsSnapshot = ownedModules.toList()
-        ownedModules.clear()
-        modulesByKey.clear()
+        if (!closedFlag.compareAndSet(0, 1)) return
+        val (modsSnapshot, fnsSnapshot) = engineLock.withLock {
+            val mods = ownedModules.toList()
+            val fns = ownedFunctions.toList()
+            ownedModules.clear()
+            modulesByKey.clear()
+            ownedFunctions.clear()
+            mods to fns
+        }
         for (mod in modsSnapshot) {
             mod.close()
         }
-        val fnsSnapshot = ownedFunctions.toList()
-        ownedFunctions.clear()
         for (fn in fnsSnapshot) {
             fn.close()
         }

@@ -38,6 +38,7 @@ import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.DynamoVisibility
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationLevel
 import com.nexustools.jitdynamo.spi.DynamoDefaultRuntimeHooks
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.expect
@@ -524,14 +525,14 @@ val classWrapperWave2CoverageSuite = jestSuite("ClassWrapperWave2CoverageTest") 
         expect(ctrl.invokeStatic("EnumTarget", "eStat")).toBe("enumStat")
         expect(ctrl.readStaticField("OverloadTarget", "CONST_ONLY")).toBe("const_val")
         expect(ctrl.readStaticField("OverloadTarget", "MISSING")).toBeNull()
-        expect { ctrl.invokeStatic("MissingCls", "missingFn") }.toThrow(UnsupportedOperationException::class)
+        expect { ctrl.invokeStatic("MissingCls", "missingFn") }.toThrow(DynamoException::class)
 
         ctrl.writeDynamicProperty(handle, "dynK", 123)
         expect(ctrl.readDynamicProperty(handle, "dynK")).toBe(123)
         expect(handle.readDynamoSlot(999)).toBeNull()
         handle.writeDynamoSlot(999, "ignored")
         val rawHandle = DynamoInstanceHandle("RawOnly", hooks)
-        expect { rawHandle.invokeMethod("noSuchMethod") }.toThrow(UnsupportedOperationException::class)
+        expect { rawHandle.invokeMethod("noSuchMethod") }.toThrow(DynamoException::class)
 
         ctrl.hotReload(module)
         expect(ctrl.reloadVersion).toBe(1L)

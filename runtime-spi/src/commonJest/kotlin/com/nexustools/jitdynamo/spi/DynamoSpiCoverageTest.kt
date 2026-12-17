@@ -440,22 +440,22 @@ val dynamoSpiCoverageTestSuite = jestSuite("DynamoSpiCoverageTest") {
         expect(DynamoValueCodec.toDouble(CovForeignValue(strVal = "8.5"))).toBe(8.5)
         expect { DynamoValueCodec.toDouble(minimalForeign) }.toThrow(DynamoException::class)
 
-        expect(DynamoValueCodec.toBool(1.toUByte())).toBe(true)
-        expect(DynamoValueCodec.toBool(0.toUByte())).toBe(false)
-        expect(DynamoValueCodec.toBool(1.toUShort())).toBe(true)
-        expect(DynamoValueCodec.toBool(0.toUShort())).toBe(false)
-        expect(DynamoValueCodec.toBool(1u)).toBe(true)
-        expect(DynamoValueCodec.toBool(0u)).toBe(false)
-        expect(DynamoValueCodec.toBool(1uL)).toBe(true)
-        expect(DynamoValueCodec.toBool(0uL)).toBe(false)
-        expect(DynamoValueCodec.toBool(CovForeignValue(prim = true))).toBe(true)
-        expect(DynamoValueCodec.toBool(CovForeignValue(longVal = 2L))).toBe(true)
-        expect(DynamoValueCodec.toBool(CovForeignValue(longVal = 0L))).toBe(false)
-        expect(DynamoValueCodec.toBool(CovForeignValue(doubleVal = 1.5))).toBe(true)
-        expect(DynamoValueCodec.toBool(CovForeignValue(doubleVal = Double.NaN))).toBe(false)
-        expect(DynamoValueCodec.toBool(CovForeignValue(strVal = "ok"))).toBe(true)
-        expect(DynamoValueCodec.toBool(CovForeignValue(strVal = ""))).toBe(false)
-        expect(DynamoValueCodec.toBool(minimalForeign)).toBe(true)
+        expect(DynamoValueCodec.toBoolean(1.toUByte())).toBe(true)
+        expect(DynamoValueCodec.toBoolean(0.toUByte())).toBe(false)
+        expect(DynamoValueCodec.toBoolean(1.toUShort())).toBe(true)
+        expect(DynamoValueCodec.toBoolean(0.toUShort())).toBe(false)
+        expect(DynamoValueCodec.toBoolean(1u)).toBe(true)
+        expect(DynamoValueCodec.toBoolean(0u)).toBe(false)
+        expect(DynamoValueCodec.toBoolean(1uL)).toBe(true)
+        expect(DynamoValueCodec.toBoolean(0uL)).toBe(false)
+        expect(DynamoValueCodec.toBoolean(CovForeignValue(prim = true))).toBe(true)
+        expect(DynamoValueCodec.toBoolean(CovForeignValue(longVal = 2L))).toBe(true)
+        expect(DynamoValueCodec.toBoolean(CovForeignValue(longVal = 0L))).toBe(false)
+        expect(DynamoValueCodec.toBoolean(CovForeignValue(doubleVal = 1.5))).toBe(true)
+        expect(DynamoValueCodec.toBoolean(CovForeignValue(doubleVal = Double.NaN))).toBe(false)
+        expect(DynamoValueCodec.toBoolean(CovForeignValue(strVal = "ok"))).toBe(true)
+        expect(DynamoValueCodec.toBoolean(CovForeignValue(strVal = ""))).toBe(false)
+        expect(DynamoValueCodec.toBoolean(minimalForeign)).toBe(true)
 
         expect(DynamoValueCodec.asStringOrNull(CovForeignValue(prim = "x"))).toBe("x")
         expect(DynamoValueCodec.asStringOrNull(selfPrim)).toBeNull()
@@ -485,7 +485,7 @@ val dynamoSpiCoverageTestSuite = jestSuite("DynamoSpiCoverageTest") {
     }
 
     it("exercisesAllDynamoDefaultRuntimeHooksAndStackTraceSupportPaths") {
-        val hooks = DynamoDefaultRuntimeHooks.INSTANCE
+        val hooks = DynamoDefaultRuntimeHooks()
 
         // Float/Double binary ops + unsupported
         expect(hooks.dynamicBinary(DynamoOpcode.DYN_ADD, 2.5, 3L)).toBe(5.5)
@@ -496,7 +496,7 @@ val dynamoSpiCoverageTestSuite = jestSuite("DynamoSpiCoverageTest") {
         expect(hooks.dynamicBinary(DynamoOpcode.DYN_POW, 2L, 3L)).toBe(8.0)
         expect {
             hooks.dynamicBinary(DynamoOpcode.DYN_BIT_AND, 1.5, 2.0)
-        }.toThrow(UnsupportedOperationException::class)
+        }.toThrow(DynamoException::class)
 
         // Integer binary ops + unsupported
         expect(hooks.dynamicBinary(DynamoOpcode.DYN_ADD, 7L, 3L)).toBe(10L)
@@ -512,7 +512,7 @@ val dynamoSpiCoverageTestSuite = jestSuite("DynamoSpiCoverageTest") {
         expect(hooks.dynamicBinary(DynamoOpcode.DYN_USHR, -16L, 2L)).toBe((-16L ushr 2))
         expect {
             hooks.dynamicBinary(DynamoOpcode.NOP, 1L, 2L)
-        }.toThrow(UnsupportedOperationException::class)
+        }.toThrow(DynamoException::class)
 
         // Compare ops + unsupported
         expect(hooks.dynamicCompare(DynamoOpcode.DYN_EQ, 5L, 5L)).toBe(true)
@@ -526,7 +526,7 @@ val dynamoSpiCoverageTestSuite = jestSuite("DynamoSpiCoverageTest") {
         expect(hooks.dynamicCompare(DynamoOpcode.DYN_SPACESHIP, 1L, 2L)).toBe(-1)
         expect {
             hooks.dynamicCompare(DynamoOpcode.NOP, 1L, 2L)
-        }.toThrow(UnsupportedOperationException::class)
+        }.toThrow(DynamoException::class)
 
         // Unary ops + unsupported
         expect(hooks.dynamicUnary(DynamoOpcode.DYN_NEG, 2.5)).toBe(-2.5)
@@ -539,7 +539,7 @@ val dynamoSpiCoverageTestSuite = jestSuite("DynamoSpiCoverageTest") {
         expect(hooks.dynamicUnary(DynamoOpcode.DYN_NOT, 0L)).toBe(true)
         expect {
             hooks.dynamicUnary(DynamoOpcode.NOP, 1L)
-        }.toThrow(UnsupportedOperationException::class)
+        }.toThrow(DynamoException::class)
 
         expect(hooks.dynamicConcat("a", "b")).toBe("ab")
         expect(hooks.isTruthy("yes")).toBe(true)
@@ -604,16 +604,15 @@ val dynamoSpiCoverageTestSuite = jestSuite("DynamoSpiCoverageTest") {
         expect(hooks.deleteIndex(idxMap, "b")).toBe(true)
 
         // Calls, closures, cells, exceptions, await
-        expect { hooks.callDirect("missing", emptyArray()) }.toThrow(UnsupportedOperationException::class)
-        expect { hooks.callMethod(Any(), "missing", emptyArray()) }.toThrow(UnsupportedOperationException::class)
-        expect { hooks.callDynamic("not-callable", null, emptyArray()) }.toThrow(UnsupportedOperationException::class)
-        expect { hooks.construct("not-callable", emptyArray()) }.toThrow(UnsupportedOperationException::class)
-        expect { hooks.newInstance("MissingCls", emptyArray()) }.toThrow(UnsupportedOperationException::class)
+        expect { hooks.callDirect("missing", emptyArray()) }.toThrow(DynamoException::class)
+        expect { hooks.callMethod(Any(), "missing", emptyArray()) }.toThrow(DynamoException::class)
+        expect { hooks.callDynamic("not-callable", null, emptyArray()) }.toThrow(DynamoException::class)
+        expect { hooks.construct("not-callable", emptyArray()) }.toThrow(DynamoException::class)
+        expect { hooks.newInstance("MissingCls", emptyArray()) }.toThrow(DynamoException::class)
 
         val fnDecl = DynamoFunctionDecl("c", "c", blocks = emptyList(), registerCount = 0, registerTypes = emptyList())
         val closure = hooks.createClosure(fnDecl, emptyArray()) { a -> a.size }
-        @Suppress("UNCHECKED_CAST")
-        expect((closure as (Array<Any?>) -> Any?).invoke(arrayOf(1, 2))).toBe(2)
+        expect((closure as DynamoCallable).callArray(null, arrayOf(1, 2))).toBe(2)
         expect(hooks.construct(closure, arrayOf("x"))).toBe(1)
         val targetWithMethod = mutableMapOf<String, Any?>("fn" to closure)
         expect(hooks.callMethod(targetWithMethod, "fn", arrayOf(1, 2))).toBe(2)

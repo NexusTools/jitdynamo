@@ -18,7 +18,13 @@ private data class BoxOrigin(val srcReg: Int, val boxedType: DynamoType)
  * and eliminates statically proven `GUARD_TYPE` checks.
  */
 class DynamoTypeSpecializerPass {
-    fun runModule(module: DynamoModule): DynamoModule {
+    fun runModule(module: DynamoModule): DynamoModule =
+        runModuleTracked(module, null).first
+
+    internal fun runModuleTracked(
+        module: DynamoModule,
+        analysisCache: FunctionAnalysisCache? = null
+    ): Pair<DynamoModule, Int> {
         val allClasses = module.collectAllClasses()
         val classMap = LinkedHashMap<String, DynamoClassDecl>()
         val methodOwnerMap = HashMap<String, String>()
@@ -42,9 +48,13 @@ class DynamoTypeSpecializerPass {
         }
         fun resolveCallee(sym: String): DynamoFunctionDecl? = fnById[sym] ?: fnByUniqueName[sym]
 
-        return module.rewriteAllFunctions { fn ->
-            run(fn, methodOwnerMap[fn.id], classMap, ::resolveCallee)
+        var totalSpecialized = 0
+        val updated = module.rewriteAllFunctions { fn ->
+            val (nextFn, count) = runTracked(fn, methodOwnerMap[fn.id], classMap, ::resolveCallee, analysisCache)
+            totalSpecialized += count
+            nextFn
         }
+        return updated to totalSpecialized
     }
 
     fun collectInferredTypes(module: DynamoModule): Map<String, Map<Int, DynamoType>> {
@@ -99,25 +109,34 @@ class DynamoTypeSpecializerPass {
         ownerClassFqn: String? = null,
         classMap: Map<String, DynamoClassDecl> = emptyMap(),
         resolveCallee: (String) -> DynamoFunctionDecl? = { null }
-    ): DynamoFunctionDecl {
-        if (fn.blocks.isEmpty()) return fn
+    ): DynamoFunctionDecl = runTracked(fn, ownerClassFqn, classMap, resolveCallee, null).first
+
+    private fun runTracked(
+        fn: DynamoFunctionDecl,
+        ownerClassFqn: String?,
+        classMap: Map<String, DynamoClassDecl>,
+        resolveCallee: (String) -> DynamoFunctionDecl?,
+        analysisCache: FunctionAnalysisCache?
+    ): Pair<DynamoFunctionDecl, Int> {
+        if (fn.blocks.isEmpty()) return fn to 0
 
         val poolSession = DynamoConstantPoolSession(fn.constantPool)
         val regTypes = fn.registerTypes.toMutableList()
-        val dom = DynamoCfgDomTree(fn)
+        val dom = analysisCache?.domTree(fn) ?: DynamoCfgDomTree(fn)
         val preds = dom.preds
 
         // Count how many times each register is written so single-def Dynamic regs can be narrowed in place.
-        val defCounts = IntArray(fn.registerCount)
-        for (block in fn.blocks) {
-            for (instr in block.instructions) {
-                if (instr.dst in 0 until fn.registerCount) {
-                    defCounts[instr.dst]++
+        val defCounts = analysisCache?.defUse(fn)?.defCounts ?: IntArray(fn.registerCount).also { counts ->
+            for (block in fn.blocks) {
+                for (instr in block.instructions) {
+                    if (instr.dst in 0 until fn.registerCount) {
+                        counts[instr.dst]++
+                    }
                 }
             }
-        }
-        for (r in fn.tryRegions) {
-            if (r.catchReg in 0 until fn.registerCount) defCounts[r.catchReg]++
+            for (r in fn.tryRegions) {
+                if (r.catchReg in 0 until fn.registerCount) counts[r.catchReg]++
+            }
         }
 
         val tryHandlers = HashSet<Int>()
@@ -129,6 +148,7 @@ class DynamoTypeSpecializerPass {
         val outTypeMaps = arrayOfNulls<Array<DynamoType>>(fn.blocks.size)
         val outBlocks = arrayOfNulls<DynamoBasicBlock>(fn.blocks.size)
         var changed = false
+        var specializedOps = 0
 
         fun allocTemp(type: DynamoType): Int {
             val id = regTypes.size
@@ -435,7 +455,9 @@ class DynamoTypeSpecializerPass {
                     else -> Unit
                 }
 
-                if (!handled) {
+                if (handled) {
+                    specializedOps++
+                } else {
                     outInstrs.add(instr)
                     inferredDstType = inferOutputType(instr, fn, ownerClassFqn, classMap, resolveCallee, ::knownTypeOf)
                 }
@@ -460,14 +482,14 @@ class DynamoTypeSpecializerPass {
 
         val finalBlocks = outBlocks.mapIndexed { idx, b -> b ?: fn.blocks[idx] }
         return if (!changed) {
-            fn
+            fn to 0
         } else {
             fn.copy(
                 blocks = finalBlocks,
                 registerCount = regTypes.size,
                 registerTypes = regTypes,
                 constantPool = poolSession.build()
-            )
+            ) to specializedOps
         }
     }
 

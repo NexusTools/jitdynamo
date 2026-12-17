@@ -138,12 +138,17 @@ val kotlinStaticHooksTestSuite = jestSuite("KotlinStaticHooksTest") {
         }.build()
 
         val mod = DynamoModule("EdgeMod", "com.example.edge", functions = listOf(fn))
+        val emitterO0NoCustom = KotlinSourceEmitter(optimizationLevel = DynamoOptimizationLevel.O0)
+        emitterO0NoCustom.emitModule(mod)
+        expect(customPassCalls).toBe(0)
+
         val emitterO0Custom = KotlinSourceEmitter(
             optimizationLevel = DynamoOptimizationLevel.O0,
             customPasses = listOf(pass)
         )
         val out = emitterO0Custom.emitModule(mod)
-        expect(customPassCalls).toBe(0) // O0 short-circuits optimization pipeline
+        expect(customPassCalls >= 1).toBe(true) // M1: customPasses execute even at O0
+        val callsAfterO0 = customPassCalls
         val scriptKt = out.getValue("com/example/edge/EdgeModModule.kt")
         expect(scriptKt.contains("suspend (Long) -> String") || scriptKt.contains("(Long) -> String")).toBe(true)
 

@@ -11,11 +11,11 @@ import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
  * Per-function runtime metadata shared between direct native-to-native frames and
  * C-ABI trampolines, including IC slots, type pool, try regions, PC table, and precompiled artifact caches.
  */
-class NativeFunctionRuntimeMeta(
+internal class NativeFunctionRuntimeMeta(
     val unit: NativeCompiledUnit,
     val icSlots: Array<DynamoPolymorphicIC>,
     val classHierarchy: NativeClassHierarchyTable? = null
-) {
+) : AutoCloseable {
     val function: DynamoFunctionDecl = unit.compiledFunction
     val typePool: Array<DynamoType> = unit.typePool
     val sortedTryRegions: List<DynamoTryRegion> =
@@ -29,37 +29,58 @@ class NativeFunctionRuntimeMeta(
         }
     }
 
+    private val cacheLock = NativeConditionLock()
     private var regexCache: Array<Any?>? = null
     private var formatTemplateCache: Array<Any?>? = null
     private var precompiledArtifactCache: Array<Any?>? = null
 
     fun resolveRegex(constIndex: Int, hooks: DynamoRuntimeHooks): Any {
+        val cached = cacheLock.withLock { regexCache?.get(constIndex) }
+        if (cached != null) return cached
         val descriptors = function.constantPool.regexDescriptors
-        val cache = regexCache ?: arrayOfNulls<Any?>(descriptors.size).also { regexCache = it }
-        cache[constIndex]?.let { return it }
         val resolved = hooks.resolvePrecompiledRegex(descriptors[constIndex])
-        cache[constIndex] = resolved
-        return resolved
+        return cacheLock.withLock {
+            val cache = regexCache ?: arrayOfNulls<Any?>(descriptors.size).also { regexCache = it }
+            val existing = cache[constIndex]
+            if (existing != null) existing else {
+                cache[constIndex] = resolved
+                resolved
+            }
+        }
     }
 
     fun resolveFormatTemplate(constIndex: Int, hooks: DynamoRuntimeHooks): Any {
+        val cached = cacheLock.withLock { formatTemplateCache?.get(constIndex) }
+        if (cached != null) return cached
         val descriptors = function.constantPool.formatTemplates
-        val cache = formatTemplateCache ?: arrayOfNulls<Any?>(descriptors.size).also { formatTemplateCache = it }
-        cache[constIndex]?.let { return it }
         val resolved = hooks.resolveFormatTemplate(descriptors[constIndex])
-        cache[constIndex] = resolved
-        return resolved
+        return cacheLock.withLock {
+            val cache = formatTemplateCache ?: arrayOfNulls<Any?>(descriptors.size).also {
+                formatTemplateCache = it
+            }
+            val existing = cache[constIndex]
+            if (existing != null) existing else {
+                cache[constIndex] = resolved
+                resolved
+            }
+        }
     }
 
     fun resolvePrecompiledArtifact(constIndex: Int, hooks: DynamoRuntimeHooks): Any {
+        val cached = cacheLock.withLock { precompiledArtifactCache?.get(constIndex) }
+        if (cached != null) return cached
         val descriptors = function.constantPool.precompiledArtifacts
-        val cache = precompiledArtifactCache ?: arrayOfNulls<Any?>(descriptors.size).also {
-            precompiledArtifactCache = it
-        }
-        cache[constIndex]?.let { return it }
         val resolved = hooks.resolvePrecompiledArtifact(descriptors[constIndex])
-        cache[constIndex] = resolved
-        return resolved
+        return cacheLock.withLock {
+            val cache = precompiledArtifactCache ?: arrayOfNulls<Any?>(descriptors.size).also {
+                precompiledArtifactCache = it
+            }
+            val existing = cache[constIndex]
+            if (existing != null) existing else {
+                cache[constIndex] = resolved
+                resolved
+            }
+        }
     }
 
     fun blockHasCatchInstruction(targetBlockId: Int): Boolean {
@@ -71,8 +92,15 @@ class NativeFunctionRuntimeMeta(
     }
 
     fun clearCaches() {
-        regexCache = null
-        formatTemplateCache = null
-        precompiledArtifactCache = null
+        cacheLock.withLock {
+            regexCache = null
+            formatTemplateCache = null
+            precompiledArtifactCache = null
+        }
+    }
+
+    override fun close() {
+        clearCaches()
+        cacheLock.close()
     }
 }

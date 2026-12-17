@@ -52,7 +52,7 @@ private class FrameFinallyState {
  * (pinned via `framePtr` in `R12`/`X19`) and C-ABI runtime trampolines.
  */
 @OptIn(ExperimentalForeignApi::class)
-class NativeExecutionContext(
+internal class NativeExecutionContext(
     val hooks: DynamoRuntimeHooks,
     val primaryMeta: NativeFunctionRuntimeMeta,
     val stats: DynamoExecutionStats,
@@ -80,6 +80,9 @@ class NativeExecutionContext(
         private set
     private val nativeStackTrace = ArrayList<DynamoStackTraceLine>(8)
     private val finallyStatesByFrame = LinkedHashMap<Long, FrameFinallyState>()
+    private val backEdgeRemap = HashMap<Int, Int>(16)
+    private val backEdgeRetained = ArrayList<Any?>(16)
+    private var scratchArgsBuffer = LongArray(16)
 
     private val arena = Arena()
     private val totalFrameSlots =
@@ -92,7 +95,7 @@ class NativeExecutionContext(
 
     val framePtr: COpaquePointer
         get() {
-            check(!closed) { "NativeExecutionContext has been closed" }
+            if (closed) throw DynamoException(null, "NativeExecutionContext has been closed")
             return frameSlots
         }
 
@@ -117,11 +120,18 @@ class NativeExecutionContext(
         frameSlots[NativeFrameLayout.SLOT_HANDLE_WATERMARK] = 1L
         frameSlots[NativeFrameLayout.SLOT_HANDLE_LIMIT] = 17L
         frameSlots[NativeFrameLayout.SLOT_HANDLE_COUNT_PTR] = handleCountCell.toLong()
-        frameSlots[NativeFrameLayout.SLOT_RESERVED_2] = 0L
+        frameSlots[NativeFrameLayout.SLOT_CALL_DEPTH] = 0L
+    }
+
+    fun ensureScratchArgsBuffer(minSlots: Int): LongArray {
+        if (scratchArgsBuffer.size < minSlots) {
+            scratchArgsBuffer = LongArray(maxOf(minSlots, scratchArgsBuffer.size * 2))
+        }
+        return scratchArgsBuffer
     }
 
     fun prepareForCall(receiver: Any?, captures: Array<Any?>) {
-        check(!closed) { "NativeExecutionContext has been closed" }
+        if (closed) throw DynamoException(null, "NativeExecutionContext has been closed")
         this.captures = captures
         objectHandles.clear()
         objectHandles.add(null) // Handle 0 always represents null.
@@ -130,6 +140,8 @@ class NativeExecutionContext(
         nativeStatsCounter[0] = 0L
         nativeStackTrace.clear()
         finallyStatesByFrame.clear()
+        backEdgeRemap.clear()
+        backEdgeRetained.clear()
         pendingException = null
         pendingExceptionPayload = null
         hasPendingException = 0
@@ -140,6 +152,7 @@ class NativeExecutionContext(
         frameSlots[NativeFrameLayout.SLOT_CUR_PC] = 0L
         frameSlots[NativeFrameLayout.SLOT_HANDLE_WATERMARK] = 1L
         frameSlots[NativeFrameLayout.SLOT_HANDLE_LIMIT] = 17L
+        frameSlots[NativeFrameLayout.SLOT_CALL_DEPTH] = 0L
         for (i in 0 until primaryMeta.unit.frameRegSlotCount) {
             frameSlots[NativeFrameLayout.HEADER_SLOT_COUNT + i] = 0L
         }
@@ -155,6 +168,8 @@ class NativeExecutionContext(
         objectHandles.add(null)
         handleCountCell[0] = 1L
         finallyStatesByFrame.clear()
+        backEdgeRemap.clear()
+        backEdgeRetained.clear()
     }
 
     fun syncNativeStats() {
@@ -190,8 +205,11 @@ class NativeExecutionContext(
     fun resolveObjectHandle(handle: Int): Any? =
         if (handle in objectHandles.indices) objectHandles[handle] else null
 
-    fun resetBackEdgeHandles(activeFrameSlots: CArrayPointer<LongVar>, targetBlockId: Int) {
-        val meta = activeMeta(activeFrameSlots)
+    fun resetBackEdgeHandles(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
+        targetBlockId: Int
+    ) {
         val watermark = activeFrameSlots[NativeFrameLayout.SLOT_HANDLE_WATERMARK].toInt().coerceAtLeast(1)
         if (objectHandles.size <= watermark) {
             activeFrameSlots[NativeFrameLayout.SLOT_HANDLE_LIMIT] = (watermark + 16).toLong()
@@ -199,17 +217,17 @@ class NativeExecutionContext(
         }
 
         val liveObjRegs = meta.unit.liveObjRegsByBlock.getOrNull(targetBlockId) ?: IntArray(0)
-        val remap = HashMap<Int, Int>(liveObjRegs.size + 1)
-        val retained = ArrayList<Any?>(liveObjRegs.size + 1)
+        backEdgeRemap.clear()
+        backEdgeRetained.clear()
 
         fun relocateHandle(oldHandle: Int): Int {
             if (oldHandle < watermark) return oldHandle
-            remap[oldHandle]?.let { return it }
+            backEdgeRemap[oldHandle]?.let { return it }
             val obj = if (oldHandle in objectHandles.indices) objectHandles[oldHandle] else null
             if (obj == null) return 0
-            val newHandle = watermark + retained.size
-            retained.add(obj)
-            remap[oldHandle] = newHandle
+            val newHandle = watermark + backEdgeRetained.size
+            backEdgeRetained.add(obj)
+            backEdgeRemap[oldHandle] = newHandle
             return newHandle
         }
 
@@ -231,9 +249,11 @@ class NativeExecutionContext(
         while (objectHandles.size > watermark) {
             objectHandles.removeAt(objectHandles.lastIndex)
         }
-        for (obj in retained) {
+        for (obj in backEdgeRetained) {
             objectHandles.add(obj)
         }
+        backEdgeRemap.clear()
+        backEdgeRetained.clear()
         handleCountCell[0] = objectHandles.size.toLong()
         activeFrameSlots[NativeFrameLayout.SLOT_HANDLE_LIMIT] = (objectHandles.size + 16).toLong()
     }
@@ -246,8 +266,11 @@ class NativeExecutionContext(
         handleCountCell[0] = objectHandles.size.toLong()
     }
 
-    fun readBoxed(activeFrameSlots: CArrayPointer<LongVar>, reg: Int): Any? {
-        val meta = activeMeta(activeFrameSlots)
+    fun readBoxed(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
+        reg: Int
+    ): Any? {
         val fn = meta.function
         if (reg !in 0 until fn.registerCount) return null
         val type = fn.registerTypes[reg]
@@ -265,8 +288,12 @@ class NativeExecutionContext(
         }
     }
 
-    fun writeBoxed(activeFrameSlots: CArrayPointer<LongVar>, reg: Int, value: Any?) {
-        val meta = activeMeta(activeFrameSlots)
+    fun writeBoxed(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
+        reg: Int,
+        value: Any?
+    ) {
         val fn = meta.function
         if (reg !in 0 until fn.registerCount) return
         val type = fn.registerTypes[reg]
@@ -296,43 +323,49 @@ class NativeExecutionContext(
         else -> internObjectHandle(value).toLong()
     }
 
-    fun readStagedArgs(activeFrameSlots: CArrayPointer<LongVar>, argCount: Int, firstArgIdx: Int): Array<Any?> {
+    fun readStagedArgs(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
+        argCount: Int,
+        firstArgIdx: Int
+    ): Array<Any?> {
         if (argCount <= 0) return emptyArray()
-        val meta = activeMeta(activeFrameSlots)
         val baseSlot = NativeFrameLayout.HEADER_SLOT_COUNT + meta.unit.frameRegSlotCount + firstArgIdx
         return Array(argCount) { i ->
             val regIdx = activeFrameSlots[baseSlot + i].toInt()
-            readBoxed(activeFrameSlots, regIdx)
+            readBoxed(activeFrameSlots, meta, regIdx)
         }
     }
 
     fun findDirectFunction(nameOrId: String): DynamoCompiledFunction? =
         functionLookup[nameOrId]
 
-    fun findClosureFunction(activeFrameSlots: CArrayPointer<LongVar>, fnId: String): DynamoFunctionDecl {
-        val meta = activeMeta(activeFrameSlots)
+    fun findClosureFunction(meta: NativeFunctionRuntimeMeta, fnId: String): DynamoFunctionDecl {
         return meta.nestedLookup[fnId]
             ?: functionLookup[fnId]?.declaration
-            ?: throw IllegalStateException("Closure target function '$fnId' not found")
+            ?: throw DynamoException(null, "Closure target function '$fnId' not found")
     }
 
     fun createClosureExecutor(decl: DynamoFunctionDecl, captures: Array<Any?>): (Array<Any?>) -> Any? =
         closureExecutorFactory(decl, captures)
 
-    fun clearCaughtExceptionState() {
+    fun clearCaughtExceptionState(activeFrameSlots: CArrayPointer<LongVar>) {
         pendingExceptionPayload = null
         pendingException = null
         hasPendingException = 0
         nativeStackTrace.clear()
-        frameSlots[NativeFrameLayout.SLOT_EXC_FLAG] = 0L
+        activeFrameSlots[NativeFrameLayout.SLOT_EXC_FLAG] = 0L
     }
 
     fun materializeStackTrace(): List<DynamoStackTraceLine> =
         nativeStackTrace.toList()
 
-    fun dispatchGuestThrow(activeFrameSlots: CArrayPointer<LongVar>, payload: Any?) {
+    fun dispatchGuestThrow(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
+        payload: Any?
+    ) {
         stats.exceptionsThrown++
-        val meta = activeMeta(activeFrameSlots)
         var searchFrom = activeFrameSlots[NativeFrameLayout.SLOT_CUR_BLOCK].toInt()
         if (meta.hasFinallyRegions) {
             val state = finallyStatesByFrame[activeFrameSlots.toLong()]
@@ -345,12 +378,15 @@ class NativeExecutionContext(
             }
         }
         val throwable = hooks.toThrowable(payload)
-        dispatchException(activeFrameSlots, payload, throwable, searchFrom)
+        dispatchException(activeFrameSlots, meta, payload, throwable, searchFrom)
     }
 
-    fun handleTrampolineThrowable(activeFrameSlots: CArrayPointer<LongVar>, t: Throwable) {
+    fun handleTrampolineThrowable(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        t: Throwable,
+        meta: NativeFunctionRuntimeMeta = activeMeta(activeFrameSlots)
+    ) {
         stats.exceptionsThrown++
-        val meta = activeMeta(activeFrameSlots)
         var searchFrom = activeFrameSlots[NativeFrameLayout.SLOT_CUR_BLOCK].toInt()
         if (meta.hasFinallyRegions) {
             val state = finallyStatesByFrame[activeFrameSlots.toLong()]
@@ -363,19 +399,28 @@ class NativeExecutionContext(
             }
         }
         val payload = hooks.wrapException(t)
-        dispatchException(activeFrameSlots, payload, t, searchFrom)
+        dispatchException(activeFrameSlots, meta, payload, t, searchFrom)
     }
 
-    fun unwindCallerFrame(activeFrameSlots: CArrayPointer<LongVar>, blockId: Int, pcOffset: Int) {
+    fun unwindCallerFrame(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
+        blockId: Int,
+        pcOffset: Int
+    ) {
         activeFrameSlots[NativeFrameLayout.SLOT_CUR_BLOCK] = blockId.toLong()
         activeFrameSlots[NativeFrameLayout.SLOT_CUR_PC] = pcOffset.toLong()
         val payload = pendingExceptionPayload
         val throwable = pendingException ?: hooks.toThrowable(payload)
-        dispatchException(activeFrameSlots, payload, throwable, blockId)
+        dispatchException(activeFrameSlots, meta, payload, throwable, blockId)
     }
 
-    fun finallyBranch(activeFrameSlots: CArrayPointer<LongVar>, fromBlock: Int, nextBlock: Int): Long {
-        val meta = activeMeta(activeFrameSlots)
+    fun finallyBranch(
+        activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
+        fromBlock: Int,
+        nextBlock: Int
+    ): Long {
         val frameKey = activeFrameSlots.toLong()
         val state = finallyStatesByFrame.getOrPut(frameKey) { FrameFinallyState() }
 
@@ -405,12 +450,12 @@ class NativeExecutionContext(
 
     fun finallyReturn(
         activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
         fromBlock: Int,
         rawRetVal: Long,
         retKind: Long,
         isVoid: Boolean
     ): Long {
-        val meta = activeMeta(activeFrameSlots)
         val frameKey = activeFrameSlots.toLong()
         val state = finallyStatesByFrame.getOrPut(frameKey) { FrameFinallyState() }
 
@@ -518,7 +563,7 @@ class NativeExecutionContext(
                 }
                 val payload = pending.exceptionPayload
                 val t = pending.exceptionThrowable ?: hooks.toThrowable(payload)
-                if (dispatchException(activeFrameSlots, payload, t, pending.originBlock)) {
+                if (dispatchException(activeFrameSlots, meta, payload, t, pending.originBlock)) {
                     activeFrameSlots[NativeFrameLayout.SLOT_EXC_FLAG] = 0L
                     activeFrameSlots[NativeFrameLayout.SLOT_CATCH_BLOCK]
                 } else {
@@ -583,11 +628,11 @@ class NativeExecutionContext(
 
     private fun dispatchException(
         activeFrameSlots: CArrayPointer<LongVar>,
+        meta: NativeFunctionRuntimeMeta,
         payload: Any?,
         originalThrowable: Throwable?,
         searchFromBlock: Int
     ): Boolean {
-        val meta = activeMeta(activeFrameSlots)
         val frameKey = activeFrameSlots.toLong()
         val state = if (meta.hasFinallyRegions) finallyStatesByFrame[frameKey] else null
 
@@ -627,7 +672,7 @@ class NativeExecutionContext(
                 pendingExceptionPayload = payload
                 pendingException = originalThrowable ?: hooks.toThrowable(payload)
                 if (region.catchReg >= 0) {
-                    writeBoxed(activeFrameSlots, region.catchReg, payload)
+                    writeBoxed(activeFrameSlots, meta, region.catchReg, payload)
                 }
                 activeFrameSlots[NativeFrameLayout.SLOT_CATCH_BLOCK] = region.catchBlock.toLong()
                 hasPendingException = 1

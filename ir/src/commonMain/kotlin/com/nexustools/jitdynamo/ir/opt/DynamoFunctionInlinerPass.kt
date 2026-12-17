@@ -23,9 +23,15 @@ class DynamoFunctionInlinerPass(
 ) {
     private val verifier = DynamoIrVerifier()
 
-    fun runModule(module: DynamoModule): DynamoModule {
+    fun runModule(module: DynamoModule): DynamoModule =
+        runModuleTracked(module, null).first
+
+    internal fun runModuleTracked(
+        module: DynamoModule,
+        analysisCache: FunctionAnalysisCache? = null
+    ): Pair<DynamoModule, Int> {
         val allFns = module.allFunctions()
-        if (allFns.isEmpty()) return module
+        if (allFns.isEmpty()) return module to 0
 
         val byId = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
         val nameCounts = HashMap<String, Int>()
@@ -55,24 +61,36 @@ class DynamoFunctionInlinerPass(
             }
         }
 
-        return module.rewriteAllFunctions { caller ->
-            inlineIntoCaller(caller, ::resolveCallee, callSiteCounts)
+        var inlinedCount = 0
+        val updated = module.rewriteAllFunctions { caller ->
+            val (nextCaller, count) = inlineIntoCallerTracked(caller, ::resolveCallee, callSiteCounts, analysisCache)
+            inlinedCount += count
+            nextCaller
         }
+        return updated to inlinedCount
     }
 
     fun inlineIntoCaller(
         initialCaller: DynamoFunctionDecl,
         resolveCallee: (String) -> DynamoFunctionDecl?,
         callSiteCounts: Map<String, Int> = emptyMap()
-    ): DynamoFunctionDecl {
-        if (initialCaller.blocks.isEmpty()) return initialCaller
+    ): DynamoFunctionDecl = inlineIntoCallerTracked(initialCaller, resolveCallee, callSiteCounts, null).first
+
+    private fun inlineIntoCallerTracked(
+        initialCaller: DynamoFunctionDecl,
+        resolveCallee: (String) -> DynamoFunctionDecl?,
+        callSiteCounts: Map<String, Int>,
+        analysisCache: FunctionAnalysisCache?
+    ): Pair<DynamoFunctionDecl, Int> {
+        if (initialCaller.blocks.isEmpty()) return initialCaller to 0
 
         var caller = initialCaller
         var blockOriginStacks = List(caller.blocks.size) { emptySet<String>() }
+        var inlinedCount = 0
 
         for (round in 0 until maxInlineDepth) {
-            val dom = DynamoCfgDomTree(caller)
-            val loopDepth = dom.computeLoopNestingDepth(caller)
+            val loopDepth = analysisCache?.loopDepths(caller)
+                ?: DynamoCfgDomTree(caller).computeLoopNestingDepth(caller)
             var callerInstrCount = caller.blocks.sumOf { it.instructions.size }
             var inlinedAnyThisRound = false
 
@@ -111,6 +129,7 @@ class DynamoFunctionInlinerPass(
                         verifier.verify(caller)
                     }
                     inlinedAnyThisRound = true
+                    inlinedCount++
                     spliced = true
                     break
                 }
@@ -122,7 +141,7 @@ class DynamoFunctionInlinerPass(
             if (!inlinedAnyThisRound) break
         }
 
-        return caller
+        return caller to inlinedCount
     }
 
     private fun isEligibleToInline(

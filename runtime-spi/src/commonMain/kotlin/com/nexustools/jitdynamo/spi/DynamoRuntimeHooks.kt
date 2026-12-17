@@ -3,6 +3,7 @@ package com.nexustools.jitdynamo.spi
 import com.nexustools.jitdynamo.ir.DynamoFormatTemplateDescriptor
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
 import com.nexustools.jitdynamo.ir.DynamoRegexDescriptor
 import com.nexustools.jitdynamo.ir.DynamoType
@@ -106,13 +107,15 @@ interface DynamoRuntimeHooks {
             DynamoType.Void -> hostVal == null || hostVal === Unit
             DynamoType.Dynamic -> true
             DynamoType.Bool -> hostVal is Boolean
-            DynamoType.I8 -> hostVal is Byte
-            DynamoType.U8 -> hostVal is UByte || (hostVal is Int && hostVal in 0..255) || (hostVal is Byte && hostVal >= 0)
-            DynamoType.I16 -> hostVal is Short || hostVal is Byte
-            DynamoType.I32 -> hostVal is Int || hostVal is Short || hostVal is Byte
-            DynamoType.I64 -> hostVal is Long || hostVal is Int || hostVal is Short || hostVal is Byte
-            DynamoType.F32 -> hostVal is Float
-            DynamoType.F64 -> hostVal is Double || hostVal is Float
+            DynamoType.I8 -> DynamoPlatformNumbers.isByte(hostVal)
+            DynamoType.U8 -> hostVal is UByte ||
+                (DynamoPlatformNumbers.isInt(hostVal) && (hostVal as Number).toInt() in 0..255) ||
+                (DynamoPlatformNumbers.isByte(hostVal) && (hostVal as Number).toInt() >= 0)
+            DynamoType.I16 -> DynamoPlatformNumbers.isShort(hostVal) || DynamoPlatformNumbers.isByte(hostVal)
+            DynamoType.I32 -> DynamoPlatformNumbers.isIntegral32OrSmaller(hostVal)
+            DynamoType.I64 -> hostVal is Long || DynamoPlatformNumbers.isIntegral32OrSmaller(hostVal)
+            DynamoType.F32 -> DynamoPlatformNumbers.isFloat(hostVal)
+            DynamoType.F64 -> DynamoPlatformNumbers.isDoubleOrFloat(hostVal)
             DynamoType.Str -> hostVal is String
             is DynamoType.Nullable -> hostVal == null || matchesGuardType(hostVal, targetType.inner)
             is DynamoType.ByRef -> hostVal != null

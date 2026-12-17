@@ -20,9 +20,12 @@ import com.nexustools.jitdynamo.ir.DynamoVisibility
  * or hierarchy analysis proves a unique concrete implementer.
  */
 class DynamoDevirtualizerPass {
-    fun runModule(module: DynamoModule): DynamoModule {
+    fun runModule(module: DynamoModule): DynamoModule =
+        runModuleTracked(module).first
+
+    internal fun runModuleTracked(module: DynamoModule): Pair<DynamoModule, Int> {
         val allClasses = module.collectAllClasses()
-        if (allClasses.isEmpty()) return module
+        if (allClasses.isEmpty()) return module to 0
 
         val classByName = LinkedHashMap<String, DynamoClassDecl>()
         val subclasses = HashMap<String, MutableList<DynamoClassDecl>>()
@@ -140,6 +143,8 @@ class DynamoDevirtualizerPass {
             return bridgeId
         }
 
+        var devirtCount = 0
+
         fun transformFn(fn: DynamoFunctionDecl): DynamoFunctionDecl {
             if (fn.blocks.isEmpty()) return fn
             val poolSession = DynamoConstantPoolSession(fn.constantPool)
@@ -205,6 +210,7 @@ class DynamoDevirtualizerPass {
                                         )
                                     }
                                     changed = true
+                                    devirtCount++
                                 }
                             }
                         }
@@ -251,6 +257,7 @@ class DynamoDevirtualizerPass {
                                         )
                                     }
                                     changed = true
+                                    devirtCount++
                                 }
                             }
                         }
@@ -279,10 +286,11 @@ class DynamoDevirtualizerPass {
         }
 
         val rewritten = module.rewriteAllFunctions(::transformFn)
-        return if (devirtBridges.isEmpty()) {
+        val resultModule = if (devirtBridges.isEmpty()) {
             rewritten
         } else {
             rewritten.copy(functions = rewritten.functions + devirtBridges.values)
         }
+        return resultModule to devirtCount
     }
 }

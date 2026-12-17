@@ -163,7 +163,7 @@ tasks.register("checkNoFrameworkFastpaths") {
             .filter { it.isFile && it.extension == "kt" }
             .filter { file ->
                 val norm = file.invariantSeparatorsPath
-                norm.contains("/src/") && norm.contains("Main/") && !norm.contains("/build/")
+                norm.contains("/src/") && (norm.contains("Main/") || norm.contains("/src/main/")) && !norm.contains("/build/")
             }
             .forEach { file ->
                 val text = file.readText()

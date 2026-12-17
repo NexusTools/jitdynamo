@@ -6,6 +6,7 @@ import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoType
 
 private sealed class PrecompVal {
@@ -37,7 +38,13 @@ class DynamoConstantPrecomputerPass(
     private val maxCtfeSteps: Int = 10_000,
     private val maxCtfeDepth: Int = 32
 ) {
-    fun runModule(module: DynamoModule): DynamoModule {
+    fun runModule(module: DynamoModule): DynamoModule =
+        runModuleTracked(module, null).first
+
+    internal fun runModuleTracked(
+        module: DynamoModule,
+        analysisCache: FunctionAnalysisCache? = null
+    ): Pair<DynamoModule, Int> {
         val allFns = module.allFunctions()
         val byId = LinkedHashMap<String, DynamoFunctionDecl>(allFns.size)
         val nameCounts = HashMap<String, Int>()
@@ -53,25 +60,37 @@ class DynamoConstantPrecomputerPass(
         }
         fun resolveCallee(sym: String): DynamoFunctionDecl? = byId[sym] ?: byUniqueName[sym]
 
-        return module.rewriteAllFunctions { fn ->
-            run(fn, ::resolveCallee)
+        var totalFolded = 0
+        val updated = module.rewriteAllFunctions { fn ->
+            val (nextFn, folded) = runTracked(fn, ::resolveCallee, analysisCache)
+            totalFolded += folded
+            nextFn
         }
+        return updated to totalFolded
     }
 
     fun run(
         fn: DynamoFunctionDecl,
         resolveCallee: (String) -> DynamoFunctionDecl? = { null }
-    ): DynamoFunctionDecl {
-        if (fn.blocks.isEmpty()) return fn
+    ): DynamoFunctionDecl = runTracked(fn, resolveCallee, null).first
+
+    private fun runTracked(
+        fn: DynamoFunctionDecl,
+        resolveCallee: (String) -> DynamoFunctionDecl?,
+        analysisCache: FunctionAnalysisCache?
+    ): Pair<DynamoFunctionDecl, Int> {
+        if (fn.blocks.isEmpty()) return fn to 0
 
         val poolSession = DynamoConstantPoolSession(fn.constantPool)
         val regTypes = fn.registerTypes.toMutableList()
         var changed = false
+        var foldedCount = 0
 
         val blockCount = fn.blocks.size
+        val dom = analysisCache?.domTree(fn) ?: DynamoCfgDomTree(fn)
         val preds = Array(blockCount) { ArrayList<Int>() }
         for (b in fn.blocks.indices) {
-            for (s in fn.blocks[b].allSuccessorIds()) {
+            fn.blocks[b].forEachAllSuccessorId { s ->
                 if (s in 0 until blockCount) preds[s].add(b)
             }
         }
@@ -81,7 +100,6 @@ class DynamoConstantPrecomputerPass(
             if (r.finallyBlock >= 0) tryHandlers.add(r.finallyBlock)
         }
 
-        val dom = DynamoCfgDomTree(fn)
         val outConstMaps = arrayOfNulls<Map<Int, PrecompVal>>(blockCount)
         val outBlocks = arrayOfNulls<DynamoBasicBlock>(blockCount)
 
@@ -98,13 +116,83 @@ class DynamoConstantPrecomputerPass(
                 }
             }
 
-            // Track local DYN_CONCAT chains inside the block so adjacent concat ops can coalesce.
+            // Track local DYN_CONCAT chains and same-type MOVE aliases inside the block.
             val dynConcatOrigin = HashMap<Int, Pair<Int, Int>>()
+            val copyMap = HashMap<Int, Int>()
             val outInstrs = ArrayList<DynamoInstruction>(block.instructions.size)
 
+            fun resolveCopyReg(reg: Int): Int {
+                if (reg < 0) return reg
+                var cur = reg
+                var steps = 0
+                while (cur in copyMap && steps < 16) {
+                    val next = copyMap.getValue(cur)
+                    if (next == cur) break
+                    cur = next
+                    steps++
+                }
+                return cur
+            }
+
+            fun invalidateCopyReg(reg: Int) {
+                if (reg < 0) return
+                copyMap.remove(reg)
+                if (copyMap.isNotEmpty()) {
+                    val iter = copyMap.entries.iterator()
+                    while (iter.hasNext()) {
+                        if (iter.next().value == reg) iter.remove()
+                    }
+                }
+            }
+
+            fun rewriteInputs(ins: DynamoInstruction): DynamoInstruction {
+                if (copyMap.isEmpty()) return ins
+                val newSrcA = resolveCopyReg(ins.srcA)
+                val newSrcB = resolveCopyReg(ins.srcB)
+                val newSrcC = resolveCopyReg(ins.srcC)
+                var argsChanged = false
+                val newArgs = if (ins.argRegs.isEmpty()) {
+                    ins.argRegs
+                } else {
+                    IntArray(ins.argRegs.size) { i ->
+                        val r = resolveCopyReg(ins.argRegs[i])
+                        if (r != ins.argRegs[i]) argsChanged = true
+                        r
+                    }
+                }
+                return if (newSrcA == ins.srcA && newSrcB == ins.srcB && newSrcC == ins.srcC && !argsChanged) {
+                    ins
+                } else {
+                    changed = true
+                    ins.copy(srcA = newSrcA, srcB = newSrcB, srcC = newSrcC, argRegs = newArgs)
+                }
+            }
+
             for (rawInstr in block.instructions) {
-                var instr = rawInstr
+                var instr = rewriteInputs(rawInstr)
                 var extraEmitted = false
+
+                if (instr.opcode == DynamoOpcode.MOVE && instr.dst >= 0) {
+                    if (instr.dst == instr.srcA) {
+                        instr = DynamoInstruction(DynamoOpcode.NOP, line = instr.line)
+                        changed = true
+                        foldedCount++
+                    } else {
+                        val srcConst = constMap[instr.srcA]
+                        val dstType = regTypes.getOrNull(instr.dst)
+                        if (srcConst != null && dstType != null &&
+                            srcConst !is PrecompVal.BytesVal &&
+                            dstType == regTypes.getOrNull(instr.srcA)
+                        ) {
+                            val mat = rawToConstInstr(instr.dst, toRawValue(srcConst), instr.line, poolSession, dstType)
+                            if (mat != null) {
+                                instr = mat
+                                changed = true
+                                foldedCount++
+                            }
+                        }
+                    }
+                }
 
                 when (instr.opcode) {
                     DynamoOpcode.STR_CONCAT_N -> {
@@ -115,6 +203,7 @@ class DynamoConstantPrecomputerPass(
                             }
                             instr = poolSession.constStr(instr.dst, combined, instr.line)
                             changed = true
+                            foldedCount++
                         } else {
                             // Coarsen adjacent constant segments inside STR_CONCAT_N.
                             val coarsenedArgs = ArrayList<Int>(instr.argRegs.size)
@@ -163,6 +252,7 @@ class DynamoConstantPrecomputerPass(
                         if (sa != null && sb != null && instr.dst >= 0) {
                             instr = poolSession.constStr(instr.dst, sa + sb, instr.line)
                             changed = true
+                            foldedCount++
                         } else if (sb != null && instr.dst >= 0) {
                             // Reassociate (x + "a") + "b" -> x + "ab"
                             val prev = dynConcatOrigin[instr.srcA]
@@ -212,6 +302,7 @@ class DynamoConstantPrecomputerPass(
                                 if (folded != null) {
                                     instr = folded
                                     changed = true
+                                    foldedCount++
                                 }
                             }
                         }
@@ -258,10 +349,13 @@ class DynamoConstantPrecomputerPass(
                         }
                     }
                     else -> {
-                        val folded = foldLocalTypedInstr(instr, constMap, poolSession, regTypes.getOrNull(instr.dst))
+                        val folded = foldLocalTypedInstr(instr, constMap, poolSession, regTypes, regTypes.getOrNull(instr.dst))
                         if (folded != null) {
                             instr = folded
                             changed = true
+                            if (folded.opcode != DynamoOpcode.MOVE) {
+                                foldedCount++
+                            }
                         }
                     }
                 }
@@ -276,6 +370,7 @@ class DynamoConstantPrecomputerPass(
 
                 if (instr.dst >= 0) {
                     constMap.remove(instr.dst)
+                    invalidateCopyReg(instr.dst)
                     val dstType = regTypes.getOrNull(instr.dst)
                     when (instr.opcode) {
                         DynamoOpcode.CONST_BOOL -> constMap[instr.dst] = PrecompVal.BoolVal(instr.immBool)
@@ -302,6 +397,9 @@ class DynamoConstantPrecomputerPass(
                         }
                         DynamoOpcode.MOVE -> {
                             constMap[instr.srcA]?.let { constMap[instr.dst] = normalizePrecompForType(it, dstType) }
+                            if (instr.srcA >= 0 && instr.srcA != instr.dst && dstType != null && dstType == regTypes.getOrNull(instr.srcA)) {
+                                copyMap[instr.dst] = resolveCopyReg(instr.srcA)
+                            }
                         }
                         else -> Unit
                     }
@@ -320,14 +418,14 @@ class DynamoConstantPrecomputerPass(
         }
 
         return if (!changed) {
-            fn
+            fn to 0
         } else {
             fn.copy(
                 blocks = resultBlocks,
                 registerCount = regTypes.size,
                 registerTypes = regTypes,
                 constantPool = poolSession.build()
-            )
+            ) to foldedCount
         }
     }
 
@@ -646,15 +744,18 @@ class DynamoConstantPrecomputerPass(
                     DynamoOpcode.STR_CONCAT_N -> {
                         val sb = StringBuilder()
                         for (r in instr.argRegs) {
-                            val s = scalarToString(regs[r]) ?: return DynamoConstantEvalResult.Leave
+                            val s = scalarToString(regs[r], target.registerTypes.getOrNull(r))
+                                ?: return DynamoConstantEvalResult.Leave
                             sb.append(s)
                         }
                         regs[instr.dst] = sb.toString()
                         ip++
                     }
                     DynamoOpcode.DYN_CONCAT -> {
-                        val sa = scalarToString(regs[instr.srcA]) ?: return DynamoConstantEvalResult.Leave
-                        val sb = scalarToString(regs[instr.srcB]) ?: return DynamoConstantEvalResult.Leave
+                        val sa = scalarToString(regs[instr.srcA], target.registerTypes.getOrNull(instr.srcA))
+                            ?: return DynamoConstantEvalResult.Leave
+                        val sb = scalarToString(regs[instr.srcB], target.registerTypes.getOrNull(instr.srcB))
+                            ?: return DynamoConstantEvalResult.Leave
                         regs[instr.dst] = sa + sb
                         ip++
                     }
@@ -740,6 +841,7 @@ class DynamoConstantPrecomputerPass(
         instr: DynamoInstruction,
         constMap: Map<Int, PrecompVal>,
         pool: DynamoConstantPoolSession,
+        regTypes: List<DynamoType>,
         dstType: DynamoType? = null
     ): DynamoInstruction? {
         if (instr.dst < 0) return null
@@ -759,6 +861,13 @@ class DynamoConstantPrecomputerPass(
         fun foldDouble(v: Double): DynamoInstruction =
             pool.constF64(instr.dst, if (dstType == DynamoType.F32) v.toFloat().toDouble() else v, instr.line)
 
+        fun moveIfCompatible(srcReg: Int): DynamoInstruction? =
+            if (srcReg >= 0 && regTypes.getOrNull(srcReg) == dstType) {
+                DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = srcReg, line = instr.line)
+            } else {
+                null
+            }
+
         return when (instr.opcode) {
             DynamoOpcode.NEG_I64 -> if (aLong != null) foldLong(-aLong) else null
             DynamoOpcode.NEG_F64 -> if (aDouble != null) foldDouble(-aDouble) else null
@@ -766,22 +875,87 @@ class DynamoConstantPrecomputerPass(
             DynamoOpcode.CONV_F64_I64 -> if (aDouble != null) foldLong(aDouble.toLong()) else null
             DynamoOpcode.CONV_I32_I64 -> if (aLong != null) foldLong(aLong.toInt().toLong()) else null
             DynamoOpcode.CONV_I64_I32 -> if (aLong != null) pool.constI32(instr.dst, aLong.toInt(), instr.line) else null
-            DynamoOpcode.ADD_I64 -> if (aLong != null && bLong != null) foldLong(aLong + bLong) else null
-            DynamoOpcode.SUB_I64 -> if (aLong != null && bLong != null) foldLong(aLong - bLong) else null
-            DynamoOpcode.MUL_I64 -> if (aLong != null && bLong != null) foldLong(aLong * bLong) else null
-            DynamoOpcode.DIV_I64 -> if (aLong != null && bLong != null && bLong != 0L) foldLong(aLong / bLong) else null
-            DynamoOpcode.REM_I64 -> if (aLong != null && bLong != null && bLong != 0L) foldLong(aLong % bLong) else null
-            DynamoOpcode.AND_I64 -> if (aLong != null && bLong != null) foldLong(aLong and bLong) else null
-            DynamoOpcode.OR_I64 -> if (aLong != null && bLong != null) foldLong(aLong or bLong) else null
-            DynamoOpcode.XOR_I64 -> if (aLong != null && bLong != null) foldLong(aLong xor bLong) else null
-            DynamoOpcode.SHL_I64 -> if (aLong != null && bLong != null) foldLong(aLong shl bLong.toInt()) else null
-            DynamoOpcode.SHR_I64 -> if (aLong != null && bLong != null) foldLong(aLong shr bLong.toInt()) else null
-            DynamoOpcode.USHR_I64 -> if (aLong != null && bLong != null) foldLong(aLong ushr bLong.toInt()) else null
+            DynamoOpcode.ADD_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong + bLong)
+                bLong == 0L -> moveIfCompatible(instr.srcA)
+                aLong == 0L -> moveIfCompatible(instr.srcB)
+                else -> null
+            }
+            DynamoOpcode.SUB_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong - bLong)
+                bLong == 0L -> moveIfCompatible(instr.srcA)
+                instr.srcA == instr.srcB && instr.srcA >= 0 -> foldLong(0L)
+                else -> null
+            }
+            DynamoOpcode.MUL_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong * bLong)
+                aLong == 0L || bLong == 0L -> foldLong(0L)
+                bLong == 1L -> moveIfCompatible(instr.srcA)
+                aLong == 1L -> moveIfCompatible(instr.srcB)
+                else -> null
+            }
+            DynamoOpcode.DIV_I64 -> when {
+                aLong != null && bLong != null && bLong != 0L -> foldLong(aLong / bLong)
+                bLong == 1L -> moveIfCompatible(instr.srcA)
+                else -> null
+            }
+            DynamoOpcode.REM_I64 -> when {
+                aLong != null && bLong != null && bLong != 0L -> foldLong(aLong % bLong)
+                bLong == 1L || bLong == -1L -> foldLong(0L)
+                else -> null
+            }
+            DynamoOpcode.AND_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong and bLong)
+                aLong == 0L || bLong == 0L -> foldLong(0L)
+                bLong == -1L -> moveIfCompatible(instr.srcA)
+                aLong == -1L -> moveIfCompatible(instr.srcB)
+                instr.srcA == instr.srcB && instr.srcA >= 0 -> moveIfCompatible(instr.srcA)
+                else -> null
+            }
+            DynamoOpcode.OR_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong or bLong)
+                aLong == -1L || bLong == -1L -> foldLong(-1L)
+                bLong == 0L -> moveIfCompatible(instr.srcA)
+                aLong == 0L -> moveIfCompatible(instr.srcB)
+                instr.srcA == instr.srcB && instr.srcA >= 0 -> moveIfCompatible(instr.srcA)
+                else -> null
+            }
+            DynamoOpcode.XOR_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong xor bLong)
+                bLong == 0L -> moveIfCompatible(instr.srcA)
+                aLong == 0L -> moveIfCompatible(instr.srcB)
+                instr.srcA == instr.srcB && instr.srcA >= 0 -> foldLong(0L)
+                else -> null
+            }
+            DynamoOpcode.SHL_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong shl bLong.toInt())
+                bLong != null && (bLong and 63L) == 0L -> moveIfCompatible(instr.srcA)
+                else -> null
+            }
+            DynamoOpcode.SHR_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong shr bLong.toInt())
+                bLong != null && (bLong and 63L) == 0L -> moveIfCompatible(instr.srcA)
+                else -> null
+            }
+            DynamoOpcode.USHR_I64 -> when {
+                aLong != null && bLong != null -> foldLong(aLong ushr bLong.toInt())
+                bLong != null && (bLong and 63L) == 0L -> moveIfCompatible(instr.srcA)
+                else -> null
+            }
             DynamoOpcode.CMP_I64 -> if (aLong != null && bLong != null) pool.constBool(instr.dst, evalCmpLong(aLong, bLong, instr.predicate), instr.line) else null
             DynamoOpcode.ADD_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble + bDouble) else null
             DynamoOpcode.SUB_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble - bDouble) else null
-            DynamoOpcode.MUL_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble * bDouble) else null
-            DynamoOpcode.DIV_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble / bDouble) else null
+            DynamoOpcode.MUL_F64 -> when {
+                aDouble != null && bDouble != null -> foldDouble(aDouble * bDouble)
+                bDouble == 1.0 -> moveIfCompatible(instr.srcA)
+                aDouble == 1.0 -> moveIfCompatible(instr.srcB)
+                else -> null
+            }
+            DynamoOpcode.DIV_F64 -> when {
+                aDouble != null && bDouble != null -> foldDouble(aDouble / bDouble)
+                bDouble == 1.0 -> moveIfCompatible(instr.srcA)
+                else -> null
+            }
             DynamoOpcode.REM_F64 -> if (aDouble != null && bDouble != null) foldDouble(aDouble % bDouble) else null
             DynamoOpcode.CMP_F64 -> if (aDouble != null && bDouble != null) pool.constBool(instr.dst, evalCmpDouble(aDouble, bDouble, instr.predicate), instr.line) else null
             else -> null
@@ -794,15 +968,18 @@ class DynamoConstantPrecomputerPass(
         line: Int,
         pool: DynamoConstantPoolSession,
         regType: DynamoType
-    ): DynamoInstruction? = when (value) {
-        null -> pool.constNull(dst, line)
-        is Boolean -> pool.constBool(dst, value, line)
-        is Int -> if (regType == DynamoType.I64) pool.constI64(dst, value.toLong(), line) else pool.constI32(dst, value, line)
-        is Long -> if (regType == DynamoType.I32) pool.constI32(dst, value.toInt(), line) else pool.constI64(dst, value, line)
-        is Double -> pool.constF64(dst, value, line)
-        is Float -> pool.constF64(dst, value.toDouble(), line)
-        is String -> pool.constStr(dst, value, line)
-        is ByteArray -> pool.constBytes(dst, value, line)
+    ): DynamoInstruction? = when {
+        value == null -> pool.constNull(dst, line)
+        value is Boolean -> pool.constBool(dst, value, line)
+        DynamoPlatformNumbers.isFloatingPoint(value) -> pool.constF64(dst, (value as Number).toDouble(), line)
+        value is Int -> when (regType) {
+            DynamoType.I64 -> pool.constI64(dst, value.toLong(), line)
+            DynamoType.F64, DynamoType.F32 -> pool.constF64(dst, value.toDouble(), line)
+            else -> pool.constI32(dst, value, line)
+        }
+        value is Long -> if (regType == DynamoType.I32) pool.constI32(dst, value.toInt(), line) else pool.constI64(dst, value, line)
+        value is String -> pool.constStr(dst, value, line)
+        value is ByteArray -> pool.constBytes(dst, value, line)
         else -> null
     }
 
@@ -820,15 +997,20 @@ class DynamoConstantPrecomputerPass(
         is PrecompVal.StrVal -> v.value
         is PrecompVal.I32Val -> v.value.toString()
         is PrecompVal.I64Val -> v.value.toString()
-        is PrecompVal.F64Val -> v.value.toString()
+        is PrecompVal.F64Val -> DynamoPlatformNumbers.formatF64Canonical(v.value)
         is PrecompVal.BoolVal -> v.value.toString()
         is PrecompVal.NullVal -> "null"
         is PrecompVal.BytesVal -> null
     }
 
-    private fun scalarToString(v: Any?): String? = when (v) {
-        null -> "null"
-        is String, is Int, is Long, is Double, is Float, is Boolean -> v.toString()
+    private fun scalarToString(v: Any?, declaredType: DynamoType? = null): String? = when {
+        v == null -> "null"
+        v is String || v is Boolean -> v.toString()
+        (declaredType == DynamoType.F64 || declaredType == DynamoType.F32) && v is Number ->
+            DynamoPlatformNumbers.formatF64Canonical(v.toDouble())
+        v is Double -> if (DynamoPlatformNumbers.isFloatingPoint(v)) DynamoPlatformNumbers.formatF64Canonical(v) else v.toString()
+        v is Float -> DynamoPlatformNumbers.formatF64Canonical(v.toDouble())
+        v is Int || v is Long -> v.toString()
         else -> null
     }
 
@@ -854,15 +1036,17 @@ class DynamoConstantPrecomputerPass(
         null -> null
     }
 
-    private fun rawTruthiness(v: Any?): Boolean? = when (v) {
-        null -> false
-        is Boolean -> v
-        is Int -> v != 0
-        is Long -> v != 0L
-        is Double -> v != 0.0 && !v.isNaN()
-        is Float -> v != 0.0f && !v.isNaN()
-        is String -> v.isNotEmpty()
-        is ByteArray -> true
+    private fun rawTruthiness(v: Any?): Boolean? = when {
+        v == null -> false
+        v is Boolean -> v
+        DynamoPlatformNumbers.isFloatingPoint(v) -> {
+            val d = (v as Number).toDouble()
+            d != 0.0 && !d.isNaN()
+        }
+        v is Int -> v != 0
+        v is Long -> v != 0L
+        v is String -> v.isNotEmpty()
+        v is ByteArray -> true
         else -> null
     }
 
@@ -873,12 +1057,10 @@ class DynamoConstantPrecomputerPass(
         else -> null
     }
 
-    private fun asLong(v: Any?): Long? = when (v) {
-        is Long -> v
-        is Int -> v.toLong()
-        is Short -> v.toLong()
-        is Byte -> v.toLong()
-        is Boolean -> if (v) 1L else 0L
+    private fun asLong(v: Any?): Long? = when {
+        v is Long -> v
+        DynamoPlatformNumbers.isIntegral32OrSmaller(v) -> (v as Number).toLong()
+        v is Boolean -> if (v) 1L else 0L
         else -> null
     }
 

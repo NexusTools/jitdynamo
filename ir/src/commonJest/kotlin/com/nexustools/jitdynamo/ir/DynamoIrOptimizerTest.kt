@@ -1,5 +1,7 @@
 package com.nexustools.jitdynamo.ir
 
+import com.nexustools.jitdynamo.ir.opt.DynamoGvnCsePass
+import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.it
@@ -8,7 +10,7 @@ import com.nexustools.knode.jest.dsl.jestSuite
 @JestSuite
 val dynamoIrOptimizerSuite = jestSuite("DynamoIrOptimizerTest") {
     val verifier = DynamoIrVerifier()
-    val optimizer = DynamoIrOptimizer()
+    val optimizer = DynamoOptimizationPipeline()
 
     it("foldsConstantsPropagatesCopiesAndEliminatesDeadBranchesAndBlocks") {
         val builder = DynamoIrBuilder("fold_and_prune", returnType = DynamoType.I64)
@@ -43,12 +45,10 @@ val dynamoIrOptimizerSuite = jestSuite("DynamoIrOptimizerTest") {
         val optimized = optimizer.optimizeFunction(builder.build())
         verifier.verify(optimized)
 
-        expect(optimized.blocks.size).toBe(2)
-        expect(optimized.blocks[0].instructions.last().opcode).toBe(DynamoOpcode.JUMP)
-        expect(optimized.blocks[0].instructions.last().targetBlock).toBe(1)
-        expect(optimized.blocks[0].instructions.size).toBe(1)
-        val retBlockInstrs = optimized.blocks[1].instructions
+        expect(optimized.blocks.size).toBe(1)
+        val retBlockInstrs = optimized.blocks[0].instructions
         expect(retBlockInstrs.any { it.opcode == DynamoOpcode.CONST_I64 && it.immLong == 42L }).toBe(true)
+        expect(retBlockInstrs.last().opcode).toBe(DynamoOpcode.RETURN)
     }
 
     it("appliesAlgebraicIdentitiesPreservingDynamicValues") {
@@ -128,5 +128,38 @@ val dynamoIrOptimizerSuite = jestSuite("DynamoIrOptimizerTest") {
         expect(optimized.tryRegions[0].tryStartBlock).toBe(0)
         expect(optimized.tryRegions[0].tryEndBlock).toBe(0)
         expect(optimized.tryRegions[0].catchBlock).toBe(1)
+    }
+
+    it("doesNotCsePostThrowTryConstantsIntoCatchHandler") {
+        val builder = DynamoIrBuilder("gvn_try_catch_soundness", isGenerator = true, returnType = DynamoType.Dynamic)
+        val rErr = builder.allocReg(DynamoType.Dynamic)
+        val rThrown = builder.allocReg(DynamoType.Dynamic)
+        val rYieldRes = builder.allocReg(DynamoType.Dynamic)
+        val rTryStr = builder.allocReg(DynamoType.Str)
+        val rCatchStr = builder.allocReg(DynamoType.Str)
+
+        val tryBlock = builder.createBlock("try_entry")
+        val catchBlock = builder.createBlock("try_catch")
+
+        builder.switchToBlock(tryBlock)
+        builder.constNull(rThrown)
+        builder.yieldValue(rYieldRes, rThrown)
+        builder.constStr(rTryStr, "fin")
+        builder.ret(rTryStr)
+
+        builder.switchToBlock(catchBlock)
+        builder.catchException(rErr)
+        builder.constStr(rCatchStr, "fin")
+        builder.ret(rCatchStr)
+
+        builder.addTryRegion(tryStartBlock = tryBlock, tryEndBlock = tryBlock, catchBlock = catchBlock, catchReg = rErr)
+
+        val built = builder.build()
+        val gvnOptimized = DynamoGvnCsePass().run(built)
+        verifier.verify(gvnOptimized)
+
+        val optimizedCatch = gvnOptimized.blocks.first { it.label == "try_catch" }
+        expect(optimizedCatch.instructions.any { it.opcode == DynamoOpcode.CONST_STR }).toBe(true)
+        expect(optimizedCatch.instructions.any { it.opcode == DynamoOpcode.MOVE && it.srcA == rTryStr }).toBe(false)
     }
 }

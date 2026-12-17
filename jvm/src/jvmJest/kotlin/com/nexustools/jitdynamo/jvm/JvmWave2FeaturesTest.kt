@@ -997,16 +997,22 @@ val jvmWave2FeaturesSuite = jestSuite("JvmWave2FeaturesTest") {
         val shapes = (1..5).map { id ->
             Wave2Shape(id, mapOf("x" to 0, "fn" to 1), arrayOf(10L * id, callable))
         }
-        expect(compiled.invokeFunction("dexOps", arrayOf(shapes[0], 5L, 4L))).toBe(22L)
-        expect(compiled.invokeFunction("dexOps", arrayOf(shapes[0], 5L, 4L))).toBe(21L)
-        val ic = compiled.getFunction("dexOps")!!.icSlots[0]
-        expect(ic.hitCount).toBe(1L)
-        expect(ic.missCount).toBe(1L)
+        val prevTrack = JvmHooksContext.trackIcHitStats
+        JvmHooksContext.trackIcHitStats = true
+        try {
+            expect(compiled.invokeFunction("dexOps", arrayOf(shapes[0], 5L, 4L))).toBe(22L)
+            expect(compiled.invokeFunction("dexOps", arrayOf(shapes[0], 5L, 4L))).toBe(21L)
+            val ic = compiled.getFunction("dexOps")!!.icSlots[0]
+            expect(ic.hitCount).toBe(1L)
+            expect(ic.missCount).toBe(1L)
 
-        for (i in 1..4) {
-            expect(compiled.invokeFunction("dexOps", arrayOf(shapes[i], 2L, 3L)) is Long).toBe(true)
+            for (i in 1..4) {
+                expect(compiled.invokeFunction("dexOps", arrayOf(shapes[i], 2L, 3L)) is Long).toBe(true)
+            }
+            expect(ic.state).toBe(DynamoPolymorphicIC.State.MEGAMORPHIC)
+        } finally {
+            JvmHooksContext.trackIcHitStats = prevTrack
         }
-        expect(ic.state).toBe(DynamoPolymorphicIC.State.MEGAMORPHIC)
     }
 
     it("testSpeedupsHooksElisionSlotReuseFieldCacheAndPrimitiveIndy") {

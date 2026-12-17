@@ -3,7 +3,7 @@ package com.nexustools.jitdynamo.native
 /**
  * Label token representing a code offset in a [NativeCodeBuffer] for forward and backward branches.
  */
-class NativeLabel(val name: String? = null) {
+internal class NativeLabel(val name: String? = null) {
     internal var boundOffset: Int = -1
         private set
 

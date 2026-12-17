@@ -6,12 +6,16 @@ import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.jvm.JvmCompiledModule
 import com.nexustools.jitdynamo.jvm.JvmDynamoEngine
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
+import com.nexustools.jitdynamo.spi.DynamoShapeObject
 import com.nexustools.jitdynamo.spi.DynamoTieringPolicy
 import com.nexustools.jitdynamo.spi.DynamoValueCodec
+import java.lang.invoke.SwitchPoint
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
+import java.lang.reflect.Modifier
 
 internal actual object DynamoBackendBridge {
     actual fun defaultTier(): DynamoExecutionTier = DynamoExecutionTier.JVM_BYTECODE
@@ -23,28 +27,70 @@ internal actual object DynamoBackendBridge {
             DynamoExecutionTier.JVM_JAVAC
         )
 
+    actual fun createBackendSession(
+        tier: DynamoExecutionTier,
+        tieringPolicy: DynamoTieringPolicy
+    ): Any? = when (tier) {
+        DynamoExecutionTier.INTERPRETER -> null
+        DynamoExecutionTier.JVM_BYTECODE -> JvmDynamoEngine(
+            policy = tieringPolicy.copy(
+                forceTier = DynamoExecutionTier.JVM_BYTECODE,
+                allowInterpreterFallback = false
+            )
+        )
+        DynamoExecutionTier.JVM_JAVAC -> JvmDynamoEngine(
+            policy = tieringPolicy.copy(
+                forceTier = DynamoExecutionTier.JVM_JAVAC,
+                allowInterpreterFallback = false
+            )
+        )
+        DynamoExecutionTier.NATIVE_JIT -> {
+            throw UnsupportedOperationException("Execution tier NATIVE_JIT is not supported on JVM")
+        }
+    }
+
+    actual fun closeBackendSession(session: Any?) {
+        if (session is JvmDynamoEngine) {
+            session.bytecodeCache.clear()
+        }
+        (session as? AutoCloseable)?.close()
+    }
+
+    actual fun createDispatchToken(): Any? = SwitchPoint()
+
+    actual fun invalidateDispatchToken(token: Any?) {
+        if (token is SwitchPoint) {
+            SwitchPoint.invalidateAll(arrayOf(token))
+        }
+    }
+
     actual fun compileModule(
         module: DynamoModule,
         hooks: DynamoRuntimeHooks,
         tier: DynamoExecutionTier,
-        tieringPolicy: DynamoTieringPolicy
+        tieringPolicy: DynamoTieringPolicy,
+        session: Any?
     ): DynamoCompiledModule = when (tier) {
         DynamoExecutionTier.INTERPRETER -> {
             DynamoInterpreter(hooks = hooks, tieringPolicy = tieringPolicy).compileModule(module)
         }
         DynamoExecutionTier.JVM_BYTECODE -> {
-            val policy = tieringPolicy.copy(
-                forceTier = DynamoExecutionTier.JVM_BYTECODE,
-                allowInterpreterFallback = false
+            val engine = (session as? JvmDynamoEngine) ?: JvmDynamoEngine(
+                policy = tieringPolicy.copy(
+                    forceTier = DynamoExecutionTier.JVM_BYTECODE,
+                    allowInterpreterFallback = false
+                )
             )
-            JvmDynamoEngine(policy = policy).compileModule(module, hooks)
+            engine.compileModule(module, hooks)
         }
         DynamoExecutionTier.JVM_JAVAC -> {
-            val policy = tieringPolicy.copy(
-                forceTier = DynamoExecutionTier.JVM_JAVAC,
-                allowInterpreterFallback = false
+            val engine = (session as? JvmDynamoEngine) ?: JvmDynamoEngine(
+                policy = tieringPolicy.copy(
+                    forceTier = DynamoExecutionTier.JVM_JAVAC,
+                    allowInterpreterFallback = false
+                )
             )
-            JvmDynamoEngine(policy = policy).compileModule(module, hooks)
+            engine.compileModule(module, hooks)
         }
         DynamoExecutionTier.NATIVE_JIT -> {
             throw UnsupportedOperationException("Execution tier NATIVE_JIT is not supported on JVM")
@@ -82,7 +128,7 @@ internal actual object DynamoBackendBridge {
             return jvmObj
         }
         if (classDecl != null && classDecl.constructors.isNotEmpty()) {
-            val ctor = classDecl.constructors.firstOrNull { it.function.params.size == args.size }
+            val ctor = DynamoClassController.selectBestConstructor(classDecl.constructors, args)
                 ?: classDecl.constructors.first()
             compiledModule.invokeFunction(ctor.function.id, args, handle)
         }
@@ -156,17 +202,41 @@ internal actual object DynamoBackendBridge {
 
     actual fun readCompiledProperty(target: Any?, name: String): Pair<Boolean, Any?> {
         if (target == null) return false to null
+        if (target is DynamoShapeObject) {
+            val slot = target.resolveDynamoSlot(name)
+            return if (slot >= 0) {
+                true to target.readDynamoSlot(slot)
+            } else {
+                false to null
+            }
+        }
         val field = findField(target.javaClass, name) ?: return false to null
-        field.isAccessible = true
+        ensureFieldAccessible(field, target.javaClass)
         return true to field.get(target)
     }
 
     actual fun writeCompiledProperty(target: Any?, name: String, value: Any?): Boolean {
         if (target == null) return false
+        if (target is DynamoShapeObject) {
+            val slot = target.resolveDynamoSlot(name)
+            if (slot < 0) return false
+            target.writeDynamoSlot(slot, value)
+            return true
+        }
         val field = findField(target.javaClass, name) ?: return false
-        field.isAccessible = true
+        ensureFieldAccessible(field, target.javaClass)
         field.set(target, coerceArg(value, field.type))
         return true
+    }
+
+    private fun ensureFieldAccessible(field: Field, targetClass: Class<*>) {
+        val isPublic = Modifier.isPublic(field.modifiers) && Modifier.isPublic(field.declaringClass.modifiers)
+        if (!isPublic && !field.trySetAccessible()) {
+            throw DynamoException(
+                null,
+                "Field '${field.name}' on '${targetClass.name}' is not accessible"
+            )
+        }
     }
 
     private fun createJvmInstance(
@@ -177,9 +247,7 @@ internal actual object DynamoBackendBridge {
         val loadedClass = compiledModule.loadedClasses[classDecl.qualifiedName]
             ?: compiledModule.loadedClasses[classDecl.name]
             ?: compiledModule.classLoader.loadClass(classDecl.qualifiedName)
-        val ctors = loadedClass.declaredConstructors
-        val ctor = selectConstructor(ctors, args)
-        ctor.isAccessible = true
+        val ctor = findConstructor(loadedClass, args)
         val paramTypes = ctor.parameterTypes
         val coerced = Array<Any?>(paramTypes.size) { idx ->
             val raw = if (idx < args.size) args[idx] else null
@@ -188,13 +256,30 @@ internal actual object DynamoBackendBridge {
         return ctor.newInstance(*coerced)
     }
 
+    private fun findConstructor(loadedClass: Class<*>, args: Array<Any?>): Constructor<*> {
+        val publicCtors = loadedClass.constructors
+        val candidates = if (publicCtors.isNotEmpty()) publicCtors else loadedClass.declaredConstructors
+        val ctor = selectConstructor(candidates, args)
+        val isPublic = Modifier.isPublic(ctor.modifiers) && Modifier.isPublic(loadedClass.modifiers)
+        if (!isPublic && !ctor.trySetAccessible()) {
+            throw DynamoException(
+                null,
+                "Constructor on '${loadedClass.name}' is not accessible"
+            )
+        }
+        return ctor
+    }
+
     private fun selectConstructor(ctors: Array<Constructor<*>>, args: Array<Any?>): Constructor<*> {
         val exactArity = ctors.filter { it.parameterCount == args.size }
         if (exactArity.size == 1) return exactArity[0]
         if (exactArity.size > 1) {
-            return exactArity.maxByOrNull { ctor -> scoreConstructorArgs(ctor.parameterTypes, args) }
-                ?: exactArity[0]
+            return exactArity.maxByOrNull { ctor ->
+                val pubBonus = if (Modifier.isPublic(ctor.modifiers)) 1 else 0
+                scoreConstructorArgs(ctor.parameterTypes, args) * 2 + pubBonus
+            } ?: exactArity[0]
         }
+        ctors.firstOrNull { it.parameterCount == 0 && Modifier.isPublic(it.modifiers) }?.let { return it }
         ctors.firstOrNull { it.parameterCount == 0 }?.let { return it }
         return ctors.first()
     }
@@ -219,11 +304,32 @@ internal actual object DynamoBackendBridge {
     }
 
     private fun syncJvmObjectToSlots(jvmObj: Any, handle: DynamoInstanceHandle) {
+        if (jvmObj is DynamoShapeObject) {
+            val fieldNames = extractDynamoFieldNames(jvmObj)
+            if (fieldNames != null) {
+                for (name in fieldNames) {
+                    val srcSlot = jvmObj.resolveDynamoSlot(name)
+                    if (srcSlot >= 0) {
+                        val dstSlot = handle.resolveDynamoSlot(name)
+                        handle.writeDynamoSlot(dstSlot, jvmObj.readDynamoSlot(srcSlot))
+                    }
+                }
+            } else {
+                for ((name, dstSlot) in handle.snapshotSlots()) {
+                    val srcSlot = jvmObj.resolveDynamoSlot(name)
+                    if (srcSlot >= 0) {
+                        handle.writeDynamoSlot(dstSlot, jvmObj.readDynamoSlot(srcSlot))
+                    }
+                }
+            }
+            return
+        }
         var cur: Class<*>? = jvmObj.javaClass
         while (cur != null && cur != Any::class.java) {
             for (field in cur.declaredFields) {
-                if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
-                field.isAccessible = true
+                if (Modifier.isStatic(field.modifiers)) continue
+                val isPublic = Modifier.isPublic(field.modifiers) && Modifier.isPublic(cur.modifiers)
+                if (!isPublic && !field.trySetAccessible()) continue
                 val slot = handle.resolveDynamoSlot(field.name)
                 handle.writeDynamoSlot(slot, field.get(jvmObj))
             }
@@ -232,10 +338,20 @@ internal actual object DynamoBackendBridge {
     }
 
     private fun syncSlotsToJvmObject(handle: DynamoInstanceHandle, jvmObj: Any) {
+        if (jvmObj is DynamoShapeObject) {
+            for ((name, slot) in handle.snapshotSlots()) {
+                val targetSlot = jvmObj.resolveDynamoSlot(name)
+                if (targetSlot >= 0) {
+                    jvmObj.writeDynamoSlot(targetSlot, handle.readDynamoSlot(slot))
+                }
+            }
+            return
+        }
         for ((name, slot) in handle.snapshotSlots()) {
             val field = findField(jvmObj.javaClass, name) ?: continue
-            if (java.lang.reflect.Modifier.isStatic(field.modifiers)) continue
-            field.isAccessible = true
+            if (Modifier.isStatic(field.modifiers)) continue
+            val isPublic = Modifier.isPublic(field.modifiers) && Modifier.isPublic(field.declaringClass.modifiers)
+            if (!isPublic && !field.trySetAccessible()) continue
             val v = handle.readDynamoSlot(slot)
             if (v != null || !field.type.isPrimitive) {
                 field.set(jvmObj, coerceArg(v, field.type))
@@ -243,12 +359,24 @@ internal actual object DynamoBackendBridge {
         }
     }
 
+    private fun extractDynamoFieldNames(target: DynamoShapeObject): Array<String>? =
+        try {
+            val method = target.javaClass.getMethod("__dynamoFieldNames")
+            val raw = method.invoke(target)
+            @Suppress("UNCHECKED_CAST")
+            raw as? Array<String>
+        } catch (_: NoSuchMethodException) {
+            null
+        }
+
     private fun findField(clazz: Class<*>, name: String): Field? {
         var cur: Class<*>? = clazz
         while (cur != null && cur != Any::class.java) {
-            val found = runCatching { cur.getDeclaredField(name) }.getOrNull()
-            if (found != null) return found
-            cur = cur.superclass
+            try {
+                return cur.getDeclaredField(name)
+            } catch (_: NoSuchFieldException) {
+                cur = cur.superclass
+            }
         }
         return null
     }

@@ -2,6 +2,7 @@ package com.nexustools.jitdynamo.aot.kotlin
 
 import com.nexustools.jitdynamo.ir.DynamoAnnotation
 import com.nexustools.jitdynamo.ir.DynamoBasicBlock
+import com.nexustools.jitdynamo.ir.DynamoCfgStructurer
 import com.nexustools.jitdynamo.ir.DynamoClassDecl
 import com.nexustools.jitdynamo.ir.DynamoCmpPredicate
 import com.nexustools.jitdynamo.ir.DynamoConstructorDecl
@@ -14,8 +15,10 @@ import com.nexustools.jitdynamo.ir.DynamoMethodDecl
 import com.nexustools.jitdynamo.ir.DynamoModifier
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoNamespaceDecl
+import com.nexustools.jitdynamo.ir.DynamoNumericKind
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoParamDecl
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.DynamoVisibility
 import com.nexustools.jitdynamo.ir.opt.DynamoIrOptimizationPass
@@ -33,7 +36,7 @@ class KotlinSourceEmitter(
     val intrinsicRegistry: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry.DEFAULT,
     val customPasses: List<DynamoIrOptimizationPass> = emptyList()
 ) {
-    private val cfgStructurer = KotlinCfgStructurer()
+    private val cfgStructurer = DynamoCfgStructurer()
 
     fun emitModule(module: DynamoModule): Map<String, String> {
         val optimized = if (optimizationLevel == DynamoOptimizationLevel.O0 && customPasses.isEmpty()) {
@@ -353,6 +356,7 @@ class KotlinSourceEmitter(
                 emitProperty(sb, sf, isOpenClass = false, ownerClass = cls, context = context, indent = compIndent)
             }
             if (needsHooks) {
+                sb.append(compIndent).append("@kotlin.concurrent.Volatile\n")
                 sb.append(compIndent).append("private var __staticDynamoHooks: com.nexustools.jitdynamo.spi.DynamoRuntimeHooks? = null\n\n")
                 sb.append(compIndent).append("fun setStaticDynamoHooks(hooks: com.nexustools.jitdynamo.spi.DynamoRuntimeHooks?) {\n")
                 sb.append(compIndent).append("    __staticDynamoHooks = hooks\n")
@@ -664,6 +668,7 @@ class KotlinSourceEmitter(
             isStatic = isStatic,
             isConstructor = false,
             isGenerator = isGen,
+            isSuspend = isSuspend,
             context = context,
             indent = "$indent    "
         )
@@ -699,6 +704,7 @@ class KotlinSourceEmitter(
             isStatic = true,
             isConstructor = false,
             isGenerator = isGen,
+            isSuspend = fn.isAsync && !isGen,
             context = context,
             indent = "$indent    "
         )
@@ -712,6 +718,7 @@ class KotlinSourceEmitter(
         isStatic: Boolean,
         isConstructor: Boolean,
         isGenerator: Boolean,
+        isSuspend: Boolean = false,
         context: ModuleEmitContext,
         indent: String
     ) {
@@ -727,6 +734,7 @@ class KotlinSourceEmitter(
                 hasCaptures = fn.captureNames.isNotEmpty(),
                 isGenerator = true,
                 generatorElemType = if (fn.returnType == DynamoType.Void) DynamoType.Dynamic else fn.returnType,
+                isSuspend = false,
                 context = context,
                 indent = "$indent    "
             )
@@ -740,6 +748,7 @@ class KotlinSourceEmitter(
             isStatic = isStatic,
             isConstructor = isConstructor,
             hasCaptures = fn.captureNames.isNotEmpty(),
+            isSuspend = isSuspend,
             context = context,
             indent = indent
         )
@@ -780,6 +789,7 @@ class KotlinSourceEmitter(
         indent: String
     ) {
         if (instanceMember) {
+            sb.append(indent).append("@kotlin.concurrent.Volatile\n")
             sb.append(indent).append("private var __dynamoHooks: com.nexustools.jitdynamo.spi.DynamoRuntimeHooks? = null\n\n")
             sb.append(indent).append("fun setDynamoHooks(hooks: com.nexustools.jitdynamo.spi.DynamoRuntimeHooks?) {\n")
             sb.append(indent).append("    this.__dynamoHooks = hooks\n")
@@ -787,6 +797,7 @@ class KotlinSourceEmitter(
             sb.append(indent).append("protected fun __resolveDynamoHooks(): com.nexustools.jitdynamo.spi.DynamoRuntimeHooks =\n")
             sb.append(indent).append("    this.__dynamoHooks ?: __resolveStaticDynamoHooks()\n\n")
         } else {
+            sb.append(indent).append("@kotlin.concurrent.Volatile\n")
             sb.append(indent).append("private var __staticDynamoHooks: com.nexustools.jitdynamo.spi.DynamoRuntimeHooks? = null\n\n")
             sb.append(indent).append("fun setDynamoHooks(hooks: com.nexustools.jitdynamo.spi.DynamoRuntimeHooks?) {\n")
             sb.append(indent).append("    __staticDynamoHooks = hooks\n")
@@ -815,6 +826,7 @@ class KotlinSourceEmitter(
         isGenerator: Boolean = false,
         generatorElemType: DynamoType = DynamoType.Dynamic,
         forceReturnTypeOverride: DynamoType? = null,
+        isSuspend: Boolean = false,
         context: ModuleEmitContext,
         indent: String
     ) {
@@ -865,6 +877,7 @@ class KotlinSourceEmitter(
             effectiveReturnType = effectiveReturnType,
             isGenerator = isGenerator,
             generatorElemType = generatorElemType,
+            isSuspend = isSuspend,
             context = context
         )
         val regThisSources = computeThisSourceRegs(fn, isStatic)
@@ -892,7 +905,7 @@ class KotlinSourceEmitter(
 
     private fun emitStructuredNode(
         sb: StringBuilder,
-        node: KotlinCfgStructurer.CfgNode,
+        node: DynamoCfgStructurer.CfgNode,
         opts: EmitBodyOptions,
         regThisSources: MutableSet<Int>,
         indent: String,
@@ -900,12 +913,12 @@ class KotlinSourceEmitter(
     ) {
         val fn = opts.fn
         when (node) {
-            is KotlinCfgStructurer.CfgNode.Seq -> {
+            is DynamoCfgStructurer.CfgNode.Seq -> {
                 for (child in node.nodes) {
                     emitStructuredNode(sb, child, opts, regThisSources, indent, isFinallyBody)
                 }
             }
-            is KotlinCfgStructurer.CfgNode.BlockStmts -> {
+            is DynamoCfgStructurer.CfgNode.BlockStmts -> {
                 val block = fn.blocks[node.blockId]
                 val nonTerm = if (block.instructions.isNotEmpty() && block.instructions.last().opcode.isTerminator()) {
                     block.instructions.dropLast(1)
@@ -914,19 +927,20 @@ class KotlinSourceEmitter(
                 }
                 emitInstructionSlice(sb, opts, nonTerm, regThisSources, indent, isSingleBlock = true)
             }
-            is KotlinCfgStructurer.CfgNode.If -> {
+            is DynamoCfgStructurer.CfgNode.If -> {
                 val rawCond = buildBranchConditionExpr(opts, node.condInstr)
                 val cond = if (node.invert) "!($rawCond)" else rawCond
                 emitGuardDstAssignmentIfNeeded(sb, opts, node.condInstr, indent)
                 sb.append(indent).append("if (").append(cond).append(") {\n")
                 emitStructuredNode(sb, node.thenNode, opts, regThisSources, "$indent    ", isFinallyBody)
-                if (node.elseNode != null && !isEmptyNode(node.elseNode)) {
+                val elseBranch = node.elseNode
+                if (elseBranch != null && !isEmptyNode(elseBranch)) {
                     sb.append(indent).append("} else {\n")
-                    emitStructuredNode(sb, node.elseNode, opts, regThisSources, "$indent    ", isFinallyBody)
+                    emitStructuredNode(sb, elseBranch, opts, regThisSources, "$indent    ", isFinallyBody)
                 }
                 sb.append(indent).append("}\n")
             }
-            is KotlinCfgStructurer.CfgNode.While -> {
+            is DynamoCfgStructurer.CfgNode.While -> {
                 val headerBlock = fn.blocks[node.headerBlockId]
                 if (node.inlineCondCheck) {
                     val nonNops = headerBlock.instructions.dropLast(1).filter { it.opcode != DynamoOpcode.NOP }
@@ -952,12 +966,12 @@ class KotlinSourceEmitter(
                     sb.append(indent).append("}\n")
                 }
             }
-            is KotlinCfgStructurer.CfgNode.Loop -> {
+            is DynamoCfgStructurer.CfgNode.Loop -> {
                 sb.append(indent).append("while (true) {\n")
                 emitStructuredNode(sb, node.bodyNode, opts, regThisSources, "$indent    ", isFinallyBody)
                 sb.append(indent).append("}\n")
             }
-            is KotlinCfgStructurer.CfgNode.Switch -> {
+            is DynamoCfgStructurer.CfgNode.Switch -> {
                 val keyExpr = readAsI64(fn, node.instr.srcA)
                 sb.append(indent).append("when (").append(keyExpr).append(") {\n")
                 for (arm in node.arms) {
@@ -966,14 +980,15 @@ class KotlinSourceEmitter(
                     emitStructuredNode(sb, arm.node, opts, regThisSources, "$indent        ", isFinallyBody)
                     sb.append(indent).append("    }\n")
                 }
-                if (node.defaultNode != null && !isEmptyNode(node.defaultNode)) {
+                val defaultBranch = node.defaultNode
+                if (defaultBranch != null && !isEmptyNode(defaultBranch)) {
                     sb.append(indent).append("    else -> {\n")
-                    emitStructuredNode(sb, node.defaultNode, opts, regThisSources, "$indent        ", isFinallyBody)
+                    emitStructuredNode(sb, defaultBranch, opts, regThisSources, "$indent        ", isFinallyBody)
                     sb.append(indent).append("    }\n")
                 }
                 sb.append(indent).append("}\n")
             }
-            is KotlinCfgStructurer.CfgNode.Try -> {
+            is DynamoCfgStructurer.CfgNode.Try -> {
                 val catchAllPresent = node.catches.any { it.catchTypeFqn == null }
                 val allNativeThrowable = node.catches.all {
                     it.catchTypeFqn == null || isKnownKotlinThrowableType(it.catchTypeFqn, opts.context) != null
@@ -992,6 +1007,9 @@ class KotlinSourceEmitter(
                             }
                             sb.append(indent).append("} catch (__thrown: ").append(exType).append(") {\n")
                             val cIndent = "$indent    "
+                            if (opts.isSuspend && exType in SUSPEND_CANCELLATION_SUPERTYPES) {
+                                sb.append(cIndent).append("if (__thrown::class.qualifiedName == \"kotlinx.coroutines.CancellationException\") throw __thrown\n")
+                            }
                             val payloadExpr = if (functionNeedsHooks(fn, opts.context, opts.ownerClass)) {
                                 "__hooks.wrapException(__thrown)"
                             } else {
@@ -1007,6 +1025,9 @@ class KotlinSourceEmitter(
                     } else {
                         sb.append(indent).append("} catch (__thrown: Throwable) {\n")
                         val cIndent = "$indent    "
+                        if (opts.isSuspend) {
+                            sb.append(cIndent).append("if (__thrown::class.qualifiedName == \"kotlinx.coroutines.CancellationException\") throw __thrown\n")
+                        }
                         sb.append(cIndent).append("val __payload = __hooks.wrapException(__thrown)\n")
                         var firstCatch = true
                         for (c in node.catches) {
@@ -1028,28 +1049,29 @@ class KotlinSourceEmitter(
                     }
                 }
 
-                if (node.finallyBody != null) {
+                val finallyBranch = node.finallyBody
+                if (finallyBranch != null) {
                     sb.append(indent).append("} finally {\n")
-                    emitStructuredNode(sb, node.finallyBody, opts, regThisSources, "$indent    ", isFinallyBody = true)
+                    emitStructuredNode(sb, finallyBranch, opts, regThisSources, "$indent    ", isFinallyBody = true)
                 }
                 sb.append(indent).append("}\n")
             }
-            is KotlinCfgStructurer.CfgNode.Return -> {
+            is DynamoCfgStructurer.CfgNode.Return -> {
                 if (isFinallyBody && node.instr.opcode == DynamoOpcode.RETURN_VOID) {
                     return
                 }
                 emitInstructionSlice(sb, opts, listOf(node.instr), regThisSources, indent, isSingleBlock = true)
             }
-            is KotlinCfgStructurer.CfgNode.Throw -> {
+            is DynamoCfgStructurer.CfgNode.Throw -> {
                 emitInstructionSlice(sb, opts, listOf(node.instr), regThisSources, indent, isSingleBlock = true)
             }
-            KotlinCfgStructurer.CfgNode.Break -> sb.append(indent).append("break\n")
-            KotlinCfgStructurer.CfgNode.Continue -> sb.append(indent).append("continue\n")
+            DynamoCfgStructurer.CfgNode.Break -> sb.append(indent).append("break\n")
+            DynamoCfgStructurer.CfgNode.Continue -> sb.append(indent).append("continue\n")
         }
     }
 
-    private fun isEmptyNode(node: KotlinCfgStructurer.CfgNode): Boolean = when (node) {
-        is KotlinCfgStructurer.CfgNode.Seq -> node.nodes.all { isEmptyNode(it) }
+    private fun isEmptyNode(node: DynamoCfgStructurer.CfgNode): Boolean = when (node) {
+        is DynamoCfgStructurer.CfgNode.Seq -> node.nodes.all { isEmptyNode(it) }
         else -> false
     }
 
@@ -1088,6 +1110,9 @@ class KotlinSourceEmitter(
 
         if (hasTryRegions) {
             sb.append(loopIndent).append("} catch (__thrown: Throwable) {\n")
+            if (opts.isSuspend) {
+                sb.append(loopIndent).append("    if (__thrown::class.qualifiedName == \"kotlinx.coroutines.CancellationException\") throw __thrown\n")
+            }
             sb.append(loopIndent).append("    val __payload = __hooks.wrapException(__thrown)\n")
             sb.append(loopIndent).append("    var __handled = false\n")
             val sortedRegions = fn.tryRegions.sortedBy { it.tryEndBlock - it.tryStartBlock }
@@ -2365,16 +2390,18 @@ class KotlinSourceEmitter(
         DynamoCmpPredicate.GE -> ">="
     }
 
-    private fun inferConstantType(value: Any?): DynamoType = when (value) {
-        is Boolean -> DynamoType.Bool
-        is Byte -> DynamoType.I8
-        is Short -> DynamoType.I16
-        is Int -> DynamoType.I32
-        is Long -> DynamoType.I64
-        is Float -> DynamoType.F32
-        is Double -> DynamoType.F64
-        is String -> DynamoType.Str
-        else -> DynamoType.Dynamic
+    private fun inferConstantType(value: Any?): DynamoType = when (DynamoPlatformNumbers.numericKindOrNull(value)) {
+        DynamoNumericKind.BYTE -> DynamoType.I8
+        DynamoNumericKind.SHORT -> DynamoType.I16
+        DynamoNumericKind.INT -> DynamoType.I32
+        DynamoNumericKind.LONG -> DynamoType.I64
+        DynamoNumericKind.FLOAT -> DynamoType.F32
+        DynamoNumericKind.DOUBLE -> DynamoType.F64
+        null -> when (value) {
+            is Boolean -> DynamoType.Bool
+            is String -> DynamoType.Str
+            else -> DynamoType.Dynamic
+        }
     }
 
     private fun formatLiteral(value: Any?, targetType: DynamoType): String {
@@ -2393,26 +2420,28 @@ class KotlinSourceEmitter(
         }
     }
 
-    private fun formatAnyLiteral(value: Any?): String = when (value) {
-        null -> "null"
-        is Boolean -> value.toString()
-        is Byte -> "${value.toInt()}.toByte()"
-        is Short -> "${value.toInt()}.toShort()"
-        is Int -> value.toString()
-        is Long -> "${value}L"
-        is Float -> formatFloatLiteral(value)
-        is Double -> formatDoubleLiteral(value)
-        is String -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(value)}\""
-        is ByteArray -> formatByteArrayLiteral(value)
-        is List<*> -> "listOf(${value.joinToString(", ") { formatAnyLiteral(it) }})"
-        is Map<*, *> -> {
-            val strMap = LinkedHashMap<String, Any?>()
-            for ((k, v) in value) {
-                if (k != null) strMap[k.toString()] = v
+    private fun formatAnyLiteral(value: Any?): String = when (DynamoPlatformNumbers.numericKindOrNull(value)) {
+        DynamoNumericKind.BYTE -> "${(value as Number).toInt()}.toByte()"
+        DynamoNumericKind.SHORT -> "${(value as Number).toInt()}.toShort()"
+        DynamoNumericKind.INT -> (value as Number).toInt().toString()
+        DynamoNumericKind.LONG -> "${value as Long}L"
+        DynamoNumericKind.FLOAT -> formatFloatLiteral((value as Number).toFloat())
+        DynamoNumericKind.DOUBLE -> formatDoubleLiteral((value as Number).toDouble())
+        null -> when (value) {
+            null -> "null"
+            is Boolean -> value.toString()
+            is String -> "\"${KotlinIdentifierSanitizer.escapeStringLiteral(value)}\""
+            is ByteArray -> formatByteArrayLiteral(value)
+            is List<*> -> "listOf(${value.joinToString(", ") { formatAnyLiteral(it) }})"
+            is Map<*, *> -> {
+                val strMap = LinkedHashMap<String, Any?>()
+                for ((k, v) in value) {
+                    if (k != null) strMap[k.toString()] = v
+                }
+                formatStringAnyMapExpr(strMap)
             }
-            formatStringAnyMapExpr(strMap)
+            else -> "null"
         }
-        else -> "null"
     }
 
     private fun formatByteArrayLiteral(bytes: ByteArray): String {
@@ -2448,7 +2477,7 @@ class KotlinSourceEmitter(
         value.isNaN() -> "Double.NaN"
         value == Double.POSITIVE_INFINITY -> "Double.POSITIVE_INFINITY"
         value == Double.NEGATIVE_INFINITY -> "Double.NEGATIVE_INFINITY"
-        else -> value.toString()
+        else -> DynamoPlatformNumbers.formatF64Canonical(value)
     }
 
     private fun fileKey(packageName: String, simpleTypeName: String): String {
@@ -2471,8 +2500,18 @@ class KotlinSourceEmitter(
         val effectiveReturnType: DynamoType,
         val isGenerator: Boolean,
         val generatorElemType: DynamoType,
+        val isSuspend: Boolean = false,
         val context: ModuleEmitContext
     )
+
+    private companion object {
+        val SUSPEND_CANCELLATION_SUPERTYPES = setOf(
+            "Throwable",
+            "Exception",
+            "RuntimeException",
+            "IllegalStateException"
+        )
+    }
 
     private class ResolvedCallTarget(
         val ownerQualifier: String,

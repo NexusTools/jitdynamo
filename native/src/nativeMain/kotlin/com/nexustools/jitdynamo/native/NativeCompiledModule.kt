@@ -3,17 +3,20 @@ package com.nexustools.jitdynamo.native
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import kotlinx.cinterop.Arena
+import kotlinx.cinterop.CArrayPointer
 import kotlinx.cinterop.ExperimentalForeignApi
-import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlinx.cinterop.LongVar
+import kotlinx.cinterop.set
 
 /**
  * Compiled module handle managing tiered / Native JIT [NativeCompiledFunction]s,
- * direct native-to-native call tables, class hierarchy tables, and deterministic resource teardown.
+ * module-scoped [NativeCodeSlab] W^X memory, direct native-to-native call tables,
+ * class hierarchy tables, and condvar-drained resource teardown.
  */
-@OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
+@OptIn(ExperimentalForeignApi::class)
 class NativeCompiledModule internal constructor(
     override val declaration: DynamoModule,
     val moduleKey: String,
@@ -23,20 +26,24 @@ class NativeCompiledModule internal constructor(
     private val topLevelInitFn: NativeCompiledFunction?,
     private val allOwnedFunctions: MutableList<NativeCompiledFunction>,
     private val defaultTier: DynamoExecutionTier,
+    private val directCallTable: CArrayPointer<LongVar>,
+    private val directCallTableSlotCount: Int,
     private val directCallTableArena: Arena,
+    internal val codeSlab: NativeCodeSlab,
     private val classHierarchyTable: NativeClassHierarchyTable,
     private val functionLookup: MutableMap<String, DynamoCompiledFunction>,
-    private val onCloseCallback: ((NativeCompiledModule) -> Unit)? = null
+    private val onCloseCallback: ((NativeCompiledModule, List<NativeCompiledFunction>) -> Unit)? = null
 ) : DynamoCompiledModule, AutoCloseable {
 
-    private val closedFlag = AtomicInt(0)
-    private val inFlightCalls = AtomicInt(0)
+    private val drainGuard = NativeCallDrainGuard()
 
     val isClosed: Boolean
-        get() = closedFlag.load() != 0
+        get() = drainGuard.isClosed
 
     override val tier: DynamoExecutionTier
-        get() = if (allOwnedFunctions.any { it.tier == DynamoExecutionTier.NATIVE_JIT }) {
+        get() = if (drainGuard.isClosed) {
+            defaultTier
+        } else if (allOwnedFunctions.any { it.tier == DynamoExecutionTier.NATIVE_JIT }) {
             DynamoExecutionTier.NATIVE_JIT
         } else {
             defaultTier
@@ -49,52 +56,74 @@ class NativeCompiledModule internal constructor(
         compiledFunctionsById[idOrName] ?: compiledFunctionsByName[idOrName]
 
     override fun invokeFunction(idOrName: String, args: Array<Any?>, receiver: Any?): Any? {
-        check(closedFlag.load() == 0) { "NativeCompiledModule '${declaration.name}' has been closed" }
-        inFlightCalls.fetchAndAdd(1)
-        if (closedFlag.load() != 0) {
-            inFlightCalls.fetchAndAdd(-1)
-            throw IllegalStateException("NativeCompiledModule '${declaration.name}' has been closed")
-        }
+        enterCallFrame()
         return try {
             val fn = getFunction(idOrName)
                 ?: throw IllegalArgumentException("Function '$idOrName' not found in module '${declaration.name}'")
             fn.invoke(args, receiver)
         } finally {
-            inFlightCalls.fetchAndAdd(-1)
+            exitCallFrame()
         }
     }
 
     override fun executeTopLevelInit(): Any? {
-        check(closedFlag.load() == 0) { "NativeCompiledModule '${declaration.name}' has been closed" }
-        inFlightCalls.fetchAndAdd(1)
-        if (closedFlag.load() != 0) {
-            inFlightCalls.fetchAndAdd(-1)
-            throw IllegalStateException("NativeCompiledModule '${declaration.name}' has been closed")
-        }
+        enterCallFrame()
         return try {
             topLevelInitFn?.invoke(emptyArray(), null) ?: Unit
         } finally {
-            inFlightCalls.fetchAndAdd(-1)
+            exitCallFrame()
         }
     }
+
+    internal fun enterCallFrame() {
+        drainGuard.enterFrame("NativeCompiledModule '${declaration.name}' has been closed")
+    }
+
+    internal fun exitCallFrame() {
+        drainGuard.exitFrame(::reclaimResources)
+    }
+
+    internal fun isActiveOnCurrentThread(): Boolean =
+        drainGuard.isActiveOnCurrentThread
 
     internal fun ownedFunctionsSnapshot(): List<NativeCompiledFunction> =
         allOwnedFunctions.toList()
 
-    override fun close() {
-        if (!closedFlag.compareAndSet(0, 1)) return
-        while (inFlightCalls.load() > 0) {
-            yieldNativeThread()
+    internal fun registerDynamicFunction(fn: NativeCompiledFunction) {
+        allOwnedFunctions.add(fn)
+        compiledFunctionsById[fn.declaration.id] = fn
+        if (fn.declaration.name !in compiledFunctionsByName) {
+            compiledFunctionsByName[fn.declaration.name] = fn
         }
-        for (fn in allOwnedFunctions) {
-            fn.close()
+    }
+
+    override fun close() {
+        drainGuard.close(
+            onBeforeWait = {
+                val totalSlots = directCallTableSlotCount * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_SLOTS
+                for (i in 0 until totalSlots) {
+                    directCallTable[i] = 0L
+                }
+                for (fn in allOwnedFunctions) {
+                    fn.markClosedFromModule()
+                }
+            },
+            onReclaim = ::reclaimResources
+        )
+    }
+
+    private fun reclaimResources() {
+        val closedSnapshot = allOwnedFunctions.toList()
+        onCloseCallback?.invoke(this, closedSnapshot)
+        for (fn in closedSnapshot) {
+            fn.reclaimFromModule()
         }
         allOwnedFunctions.clear()
         compiledFunctionsById.clear()
         compiledFunctionsByName.clear()
         functionLookup.clear()
         classHierarchyTable.clear()
+        codeSlab.close()
         directCallTableArena.clear()
-        onCloseCallback?.invoke(this)
     }
 }

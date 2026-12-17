@@ -445,7 +445,6 @@ val jitDynamoGradlePluginCoverageTestSuite = jestSuite("JitDynamoGradlePluginCov
 
             val linkTask = project.tasks.getByName("linkDebugExecutableMingwX64") as KotlinNativeLink
             val destDir = linkTask.destinationDirectory.get().asFile.apply { mkdirs() }
-            linkTask.actions.first().execute(linkTask)
             linkTask.actions.last().execute(linkTask)
 
             val freeArgs = linkTask.toolOptions.freeCompilerArgs.get()
@@ -673,21 +672,31 @@ val jitDynamoGradlePluginCoverageTestSuite = jestSuite("JitDynamoGradlePluginCov
             linkTask.toolOptions.freeCompilerArgs.add("-Xcached-library=$aKlibPath=a-cache-sibling")
 
             val destDir = linkTask.destinationDirectory.get().asFile.apply { mkdirs() }
-            // Execute our doFirst hook twice to verify deduplication, and our doLast hook without clobbering existing actions
-            linkTask.actions.first().execute(linkTask)
+            // Execute user's customBefore (actions[0]) and hook's doLast (actions.last()),
+            // while CommandLineArgumentProvider supplies lazy freeCompilerArgs without doFirst mutation.
             linkTask.actions.first().execute(linkTask)
             linkTask.actions.last().execute(linkTask)
             expect(linkTask.actions.size >= 3).toBe(true)
-            linkTask.actions[1].execute(linkTask) // user's customBefore action preserved right after hook's doFirst!
 
             val freeArgs = linkTask.toolOptions.freeCompilerArgs.get()
-            expect(freeArgs.count { it.startsWith("-Xcached-library=$aKlibPath=") }).toBe(1)
-            expect(freeArgs.count { it == "-Xcached-library=b.klib=b-cache" }).toBe(1)
+            expect(freeArgs.contains("-Xcached-library=$aKlibPath=a-cache-sibling")).toBe(true)
+            expect(freeArgs.contains("-Xcached-library=b.klib=b-cache")).toBe(true)
             val linkerTargets = freeArgs.windowed(2).filter { it[0] == "-linker-option" }.map { it[1] }
             expect(linkerTargets.size).toBe(3)
             expect(File(linkerTargets[0]).name).toBe("klib.dll.a")
             expect(File(linkerTargets[1]).name).toBe("jitdynamo.dll.a")
             expect(File(linkerTargets[2]).name).toBe("jitdynamo-frontend-njs.dll.a")
+
+            val deduped = JitDynamoNativeSharedLinkHook().buildDeduplicatedCompilerArgs(
+                existingArgs = listOf("-Xcached-library=$aKlibPath=a-cache-sibling"),
+                cachedEntries = listOf("$aKlibPath=a-cache-dup", "b.klib=b-cache"),
+                linkFiles = listOf(
+                    File(libsDir, "klib.dll.a"),
+                    File(libsDir, "jitdynamo.dll.a")
+                )
+            )
+            expect(deduped.any { it.startsWith("-Xcached-library=$aKlibPath=") }).toBe(false)
+            expect(deduped.contains("-Xcached-library=b.klib=b-cache")).toBe(true)
 
             // Staged in both executable destDir and configured extra staging dir
             expect(File(destDir, "klib.dll").isFile).toBe(true)
@@ -699,6 +708,109 @@ val jitDynamoGradlePluginCoverageTestSuite = jestSuite("JitDynamoGradlePluginCov
             expect(File(extraStage, "jitdynamo-frontend-njs.dll").isFile).toBe(true)
             expect(manifest.isFile).toBe(true)
             expect(customBeforeRan).toBe(true)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    it("typedSharedKlibProviderSpiNumericalLlvmSortCacheLocksAndLazySourceDirsWork") {
+        val tmpDir = Files.createTempDirectory("jitdynamo-spi-llvm-test").toFile()
+        try {
+            val project = ProjectBuilder.builder().withProjectDir(tmpDir).build()
+            project.pluginManager.apply("org.jetbrains.kotlin.multiplatform")
+            project.pluginManager.apply("com.nexustools.jitdynamo")
+
+            // M7: sourceDirs must not be realized eagerly during evaluation
+            var sourceDirProviderEvaluated = false
+            val ext = project.extensions.getByType(JitDynamoExtension::class.java)
+            ext.sourceDirs.from(project.files(project.provider {
+                sourceDirProviderEvaluated = true
+                emptyList<File>()
+            }))
+
+            val kmp = project.extensions.getByType(KotlinMultiplatformExtension::class.java)
+            kmp.mingwX64 { binaries.executable() }
+
+            val lowTask = project.tasks.register("customLowProvider")
+            val lowOut = project.layout.buildDirectory.dir("low/libs")
+            val highTask = project.tasks.register("customHighProvider")
+            val highOut = project.layout.buildDirectory.dir("high/libs")
+            val highFacades = project.layout.buildDirectory.dir("high/facades")
+            val highManifest = project.layout.buildDirectory.file("high/cached-libraries.txt")
+
+            project.extensions.extraProperties.set(
+                JitDynamoSharedKlibProvider.EXTRA_KEY,
+                listOf(
+                    mapOf(
+                        "priority" to 1,
+                        "task" to lowTask,
+                        "outputSharedLibsDir" to lowOut
+                    ),
+                    JitDynamoSharedKlibProvider(
+                        priority = 10,
+                        task = highTask,
+                        outputSharedLibsDir = highOut,
+                        facadeCacheRootDir = highFacades,
+                        cachedLibrariesManifestFile = highManifest,
+                        linkTaskName = "linkDebugExecutableMingwX64"
+                    )
+                )
+            )
+
+            (project as ProjectInternal).evaluate()
+            expect(sourceDirProviderEvaluated).toBe(false)
+
+            val sharedTask = project.tasks.getByName("buildJitDynamoSharedLibsForLinkDebugExecutableMingwX64")
+                as JitDynamoBuildNativeSharedLibsTask
+            expect(sharedTask.externalKlibSharedLibsDirPath.get()).toBe(highOut.get().asFile.absolutePath)
+            expect(sharedTask.externalKlibFacadeCacheRootDirPath.get()).toBe(highFacades.get().asFile.absolutePath)
+            expect(sharedTask.externalKlibCachedLibrariesManifestPath.get()).toBe(highManifest.get().asFile.absolutePath)
+
+            // Numerical LLVM directory sorting (19 > 9, build 102 > build 97)
+            val sorted = sharedTask.sortLlvmDirectoriesNumerically(
+                listOf(
+                    File(tmpDir, "llvm-9-linux"),
+                    File(tmpDir, "llvm-21-aarch64-macos-essentials-97"),
+                    File(tmpDir, "llvm-19-linux"),
+                    File(tmpDir, "llvm-21-aarch64-macos-essentials-102")
+                )
+            )
+            expect(sorted.map { it.name }).toEqual(
+                listOf(
+                    "llvm-21-aarch64-macos-essentials-102",
+                    "llvm-21-aarch64-macos-essentials-97",
+                    "llvm-19-linux",
+                    "llvm-9-linux"
+                )
+            )
+
+            // konan.properties llvmHome.<hostTarget> with $var indirection takes precedence
+            val isWin = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
+            val osName = System.getProperty("os.name").lowercase(Locale.ROOT)
+            val osArch = System.getProperty("os.arch").lowercase(Locale.ROOT)
+            val isArm64 = osArch == "aarch64" || osArch == "arm64"
+            val hostKey = when {
+                osName.contains("win") -> if (isArm64) "mingw_arm64" else "mingw_x64"
+                osName.contains("mac") || osName.contains("darwin") -> if (isArm64) "macos_arm64" else "macos_x64"
+                else -> if (isArm64) "linux_arm64" else "linux_x64"
+            }
+            val exeName = if (isWin) "clang++.exe" else "clang++"
+            val konanHome = File(tmpDir, "konan-home").apply { mkdirs() }
+            val konanData = File(tmpDir, "konan-data").apply { mkdirs() }
+            val propLlvm = File(konanData, "dependencies/llvm-21-custom/bin/$exeName").apply {
+                parentFile.mkdirs()
+                writeText("fake", Charsets.UTF_8)
+            }
+            File(konanData, "dependencies/llvm-999-fallback/bin/$exeName").apply {
+                parentFile.mkdirs()
+                writeText("fake", Charsets.UTF_8)
+            }
+            val props = java.util.Properties().apply {
+                setProperty("llvmHome.$hostKey", "\$llvm.$hostKey.user")
+                setProperty("llvm.$hostKey.user", "llvm-21-custom")
+            }
+            expect(sharedTask.resolveClangPlusPlus(konanData, konanHome, props).absolutePath)
+                .toBe(propLlvm.absolutePath)
         } finally {
             tmpDir.deleteRecursively()
         }

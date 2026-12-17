@@ -51,12 +51,12 @@ open class JitDynamoGradlePlugin : Plugin<Project> {
             if (extension.autoWireSourceSets.getOrElse(true)) {
                 autoWireGeneratedSources(project, extension, transpileTask)
             }
-            val hasInputs = extension.sourceDirs.files.any { it.exists() }
+            transpileTask.configure {
+                onlyIf { !sourceDirs.isEmpty }
+            }
             project.tasks.configureEach {
                 if (name.startsWith("compileKotlin") || name.startsWith("compileJava")) {
-                    if (hasInputs) {
-                        dependsOn(transpileTask)
-                    }
+                    dependsOn(transpileTask)
                 }
             }
         }

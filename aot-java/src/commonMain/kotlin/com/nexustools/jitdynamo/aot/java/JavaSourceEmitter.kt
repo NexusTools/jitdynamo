@@ -2,6 +2,7 @@ package com.nexustools.jitdynamo.aot.java
 
 import com.nexustools.jitdynamo.ir.DynamoAnnotation
 import com.nexustools.jitdynamo.ir.DynamoBasicBlock
+import com.nexustools.jitdynamo.ir.DynamoCfgStructurer
 import com.nexustools.jitdynamo.ir.DynamoClassDecl
 import com.nexustools.jitdynamo.ir.DynamoCmpPredicate
 import com.nexustools.jitdynamo.ir.DynamoConstructorDecl
@@ -14,8 +15,10 @@ import com.nexustools.jitdynamo.ir.DynamoMethodDecl
 import com.nexustools.jitdynamo.ir.DynamoModifier
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoNamespaceDecl
+import com.nexustools.jitdynamo.ir.DynamoNumericKind
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoParamDecl
+import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
 import com.nexustools.jitdynamo.ir.DynamoTryRegion
 import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.ir.DynamoVisibility
@@ -34,7 +37,7 @@ class JavaSourceEmitter(
     val intrinsicRegistry: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry.DEFAULT,
     val customPasses: List<DynamoIrOptimizationPass> = emptyList()
 ) {
-    private val cfgStructurer = JavaCfgStructurer()
+    private val cfgStructurer = DynamoCfgStructurer()
 
     fun emitModule(module: DynamoModule): Map<String, String> {
         val optimized = if (optimizationLevel == DynamoOptimizationLevel.O0 && customPasses.isEmpty()) {
@@ -1087,7 +1090,7 @@ class JavaSourceEmitter(
 
     private fun emitStructuredNode(
         sb: StringBuilder,
-        node: JavaCfgStructurer.CfgNode,
+        node: DynamoCfgStructurer.CfgNode,
         opts: EmitBodyOptions,
         regThisSources: MutableSet<Int>,
         indent: String,
@@ -1095,12 +1098,12 @@ class JavaSourceEmitter(
     ) {
         val fn = opts.fn
         when (node) {
-            is JavaCfgStructurer.CfgNode.Seq -> {
+            is DynamoCfgStructurer.CfgNode.Seq -> {
                 for (child in node.nodes) {
                     emitStructuredNode(sb, child, opts, regThisSources, indent, isFinallyBody)
                 }
             }
-            is JavaCfgStructurer.CfgNode.BlockStmts -> {
+            is DynamoCfgStructurer.CfgNode.BlockStmts -> {
                 val block = fn.blocks[node.blockId]
                 val nonTerm = if (block.instructions.isNotEmpty() && block.instructions.last().opcode.isTerminator()) {
                     block.instructions.dropLast(1)
@@ -1118,19 +1121,20 @@ class JavaSourceEmitter(
                     isSingleBlock = true
                 )
             }
-            is JavaCfgStructurer.CfgNode.If -> {
+            is DynamoCfgStructurer.CfgNode.If -> {
                 val rawCond = buildBranchConditionExpr(opts, node.condInstr)
                 val cond = if (node.invert) "!($rawCond)" else rawCond
                 emitGuardDstAssignmentIfNeeded(sb, opts, node.condInstr, indent)
                 sb.append(indent).append("if (").append(cond).append(") {\n")
                 emitStructuredNode(sb, node.thenNode, opts, regThisSources, "$indent    ", isFinallyBody)
-                if (node.elseNode != null && !isEmptyNode(node.elseNode)) {
+                val elseBranch = node.elseNode
+                if (elseBranch != null && !isEmptyNode(elseBranch)) {
                     sb.append(indent).append("} else {\n")
-                    emitStructuredNode(sb, node.elseNode, opts, regThisSources, "$indent    ", isFinallyBody)
+                    emitStructuredNode(sb, elseBranch, opts, regThisSources, "$indent    ", isFinallyBody)
                 }
                 sb.append(indent).append("}\n")
             }
-            is JavaCfgStructurer.CfgNode.While -> {
+            is DynamoCfgStructurer.CfgNode.While -> {
                 val headerBlock = fn.blocks[node.headerBlockId]
                 val rawCond: String
                 if (node.inlineCondCheck) {
@@ -1157,12 +1161,12 @@ class JavaSourceEmitter(
                     sb.append(indent).append("}\n")
                 }
             }
-            is JavaCfgStructurer.CfgNode.Loop -> {
+            is DynamoCfgStructurer.CfgNode.Loop -> {
                 sb.append(indent).append("while (true) {\n")
                 emitStructuredNode(sb, node.bodyNode, opts, regThisSources, "$indent    ", isFinallyBody)
                 sb.append(indent).append("}\n")
             }
-            is JavaCfgStructurer.CfgNode.Switch -> {
+            is DynamoCfgStructurer.CfgNode.Switch -> {
                 val keyExpr = readAsI64(fn, node.instr.srcA)
                 val swVar = "__swKey_b${node.switchBlockId}"
                 sb.append(indent).append("final long ").append(swVar).append(" = ").append(keyExpr).append(";\n")
@@ -1174,17 +1178,18 @@ class JavaSourceEmitter(
                     sb.append(indent).append("}\n")
                     first = false
                 }
-                if (node.defaultNode != null && !isEmptyNode(node.defaultNode)) {
+                val defaultBranch = node.defaultNode
+                if (defaultBranch != null && !isEmptyNode(defaultBranch)) {
                     if (first) {
-                        emitStructuredNode(sb, node.defaultNode, opts, regThisSources, indent, isFinallyBody)
+                        emitStructuredNode(sb, defaultBranch, opts, regThisSources, indent, isFinallyBody)
                     } else {
                         sb.append(indent).append("else {\n")
-                        emitStructuredNode(sb, node.defaultNode, opts, regThisSources, "$indent    ", isFinallyBody)
+                        emitStructuredNode(sb, defaultBranch, opts, regThisSources, "$indent    ", isFinallyBody)
                         sb.append(indent).append("}\n")
                     }
                 }
             }
-            is JavaCfgStructurer.CfgNode.Try -> {
+            is DynamoCfgStructurer.CfgNode.Try -> {
                 val catchAllPresent = node.catches.any { it.catchTypeFqn == null }
                 val allNativeThrowable = node.catches.all {
                     it.catchTypeFqn == null || isKnownJavaThrowableType(it.catchTypeFqn, opts.context) != null
@@ -1245,29 +1250,30 @@ class JavaSourceEmitter(
                     }
                 }
 
-                if (node.finallyBody != null) {
+                val finallyBranch = node.finallyBody
+                if (finallyBranch != null) {
                     sb.append(indent).append("} finally {\n")
-                    emitStructuredNode(sb, node.finallyBody, opts, regThisSources, "$indent    ", isFinallyBody = true)
+                    emitStructuredNode(sb, finallyBranch, opts, regThisSources, "$indent    ", isFinallyBody = true)
                 }
                 sb.append(indent).append("}\n")
             }
-            is JavaCfgStructurer.CfgNode.Return -> {
+            is DynamoCfgStructurer.CfgNode.Return -> {
                 if (isFinallyBody && node.instr.opcode == DynamoOpcode.RETURN_VOID) {
                     // RETURN_VOID at end of finally block completes finally and resumes pending action
                     return
                 }
                 emitInstructionSlice(sb, opts, node.blockId, listOf(node.instr), regThisSources, -1, indent, isSingleBlock = true)
             }
-            is JavaCfgStructurer.CfgNode.Throw -> {
+            is DynamoCfgStructurer.CfgNode.Throw -> {
                 emitInstructionSlice(sb, opts, node.blockId, listOf(node.instr), regThisSources, -1, indent, isSingleBlock = true)
             }
-            JavaCfgStructurer.CfgNode.Break -> sb.append(indent).append("break;\n")
-            JavaCfgStructurer.CfgNode.Continue -> sb.append(indent).append("continue;\n")
+            DynamoCfgStructurer.CfgNode.Break -> sb.append(indent).append("break;\n")
+            DynamoCfgStructurer.CfgNode.Continue -> sb.append(indent).append("continue;\n")
         }
     }
 
-    private fun isEmptyNode(node: JavaCfgStructurer.CfgNode): Boolean = when (node) {
-        is JavaCfgStructurer.CfgNode.Seq -> node.nodes.all { isEmptyNode(it) }
+    private fun isEmptyNode(node: DynamoCfgStructurer.CfgNode): Boolean = when (node) {
+        is DynamoCfgStructurer.CfgNode.Seq -> node.nodes.all { isEmptyNode(it) }
         else -> false
     }
 
@@ -2153,7 +2159,7 @@ class JavaSourceEmitter(
                     sb.append(indent).append("    ").append(resName).append(" = ((java.util.concurrent.CompletionStage<?>) ").append(tmpName).append(").toCompletableFuture().join();\n")
                     sb.append(indent).append("} else if (").append(tmpName).append(" instanceof java.util.concurrent.Future) {\n")
                     sb.append(indent).append("    try { ").append(resName).append(" = ((java.util.concurrent.Future<?>) ").append(tmpName).append(").get(); }\n")
-                    sb.append(indent).append("    catch (Exception __awaitEx) { throw new RuntimeException(__awaitEx); }\n")
+                    sb.append(indent).append("    catch (Exception __awaitEx) { if (__awaitEx instanceof InterruptedException) { Thread.currentThread().interrupt(); } throw new RuntimeException(__awaitEx); }\n")
                     sb.append(indent).append("} else {\n")
                     sb.append(indent).append("    ").append(resName).append(" = __hooks.awaitValue(").append(tmpName).append(");\n")
                     sb.append(indent).append("}\n")
@@ -2791,16 +2797,18 @@ class JavaSourceEmitter(
         else -> "java.util.Objects.equals($lhs, $rhs)"
     }
 
-    private fun inferConstantType(value: Any?): DynamoType = when (value) {
-        is Boolean -> DynamoType.Bool
-        is Byte -> DynamoType.I8
-        is Short -> DynamoType.I16
-        is Int -> DynamoType.I32
-        is Long -> DynamoType.I64
-        is Float -> DynamoType.F32
-        is Double -> DynamoType.F64
-        is String -> DynamoType.Str
-        else -> DynamoType.Dynamic
+    private fun inferConstantType(value: Any?): DynamoType = when (DynamoPlatformNumbers.numericKindOrNull(value)) {
+        DynamoNumericKind.BYTE -> DynamoType.I8
+        DynamoNumericKind.SHORT -> DynamoType.I16
+        DynamoNumericKind.INT -> DynamoType.I32
+        DynamoNumericKind.LONG -> DynamoType.I64
+        DynamoNumericKind.FLOAT -> DynamoType.F32
+        DynamoNumericKind.DOUBLE -> DynamoType.F64
+        null -> when (value) {
+            is Boolean -> DynamoType.Bool
+            is String -> DynamoType.Str
+            else -> DynamoType.Dynamic
+        }
     }
 
     private fun formatLiteral(value: Any?, targetType: DynamoType): String {
@@ -2819,26 +2827,28 @@ class JavaSourceEmitter(
         }
     }
 
-    private fun formatAnyLiteral(value: Any?): String = when (value) {
-        null -> "null"
-        is Boolean -> value.toString()
-        is Byte -> "((byte) ${value.toInt()})"
-        is Short -> "((short) ${value.toInt()})"
-        is Int -> value.toString()
-        is Long -> "${value}L"
-        is Float -> formatFloatLiteral(value)
-        is Double -> formatDoubleLiteral(value)
-        is String -> "\"${JavaIdentifierSanitizer.escapeStringLiteral(value)}\""
-        is ByteArray -> formatByteArrayLiteral(value)
-        is List<*> -> "java.util.Arrays.asList(${value.joinToString(", ") { formatAnyLiteral(it) }})"
-        is Map<*, *> -> {
-            val strMap = LinkedHashMap<String, Any?>()
-            for ((k, v) in value) {
-                if (k != null) strMap[k.toString()] = v
+    private fun formatAnyLiteral(value: Any?): String = when (DynamoPlatformNumbers.numericKindOrNull(value)) {
+        DynamoNumericKind.BYTE -> "((byte) ${(value as Number).toInt()})"
+        DynamoNumericKind.SHORT -> "((short) ${(value as Number).toInt()})"
+        DynamoNumericKind.INT -> (value as Number).toInt().toString()
+        DynamoNumericKind.LONG -> "${value as Long}L"
+        DynamoNumericKind.FLOAT -> formatFloatLiteral((value as Number).toFloat())
+        DynamoNumericKind.DOUBLE -> formatDoubleLiteral((value as Number).toDouble())
+        null -> when (value) {
+            null -> "null"
+            is Boolean -> value.toString()
+            is String -> "\"${JavaIdentifierSanitizer.escapeStringLiteral(value)}\""
+            is ByteArray -> formatByteArrayLiteral(value)
+            is List<*> -> "java.util.Arrays.asList(${value.joinToString(", ") { formatAnyLiteral(it) }})"
+            is Map<*, *> -> {
+                val strMap = LinkedHashMap<String, Any?>()
+                for ((k, v) in value) {
+                    if (k != null) strMap[k.toString()] = v
+                }
+                formatStringAnyMapExpr(strMap)
             }
-            formatStringAnyMapExpr(strMap)
+            else -> "null"
         }
-        else -> "null"
     }
 
     private fun formatByteArrayLiteral(bytes: ByteArray): String {
@@ -2882,7 +2892,7 @@ class JavaSourceEmitter(
         value.isNaN() -> "Double.NaN"
         value == Double.POSITIVE_INFINITY -> "Double.POSITIVE_INFINITY"
         value == Double.NEGATIVE_INFINITY -> "Double.NEGATIVE_INFINITY"
-        else -> value.toString()
+        else -> DynamoPlatformNumbers.formatF64Canonical(value)
     }
 
     private fun fileKey(packageName: String, simpleTypeName: String): String {
@@ -3105,10 +3115,5 @@ class JavaSourceEmitter(
                 "new ${JavaIdentifierSanitizer.sanitizeQualifiedTypeName(normalized)}()"
             }
         }
-    }
-
-    private companion object {
-        val CfgNodeBreakAlias = JavaCfgStructurer.CfgNode.Break
-        val CfgNodeContinueAlias = JavaCfgStructurer.CfgNode.Continue
     }
 }

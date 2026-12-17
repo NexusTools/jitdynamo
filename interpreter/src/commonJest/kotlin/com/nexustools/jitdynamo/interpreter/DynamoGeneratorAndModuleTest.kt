@@ -1,5 +1,7 @@
 package com.nexustools.jitdynamo.interpreter
 
+import com.nexustools.jitdynamo.ir.DynamoClassDecl
+import com.nexustools.jitdynamo.ir.DynamoConstructorDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoIrBuilder
 import com.nexustools.jitdynamo.ir.DynamoIrVerifier
@@ -151,5 +153,63 @@ val dynamoGeneratorAndModuleTestSuite = jestSuite("DynamoGeneratorAndModuleTest"
         // Module without topLevelInit returns Unit
         val emptyInitMod = interpreter.compileModule(DynamoModule("no_init", functions = listOf(initFn)))
         expect(emptyInitMod.executeTopLevelInit()).toBe(Unit)
+    }
+
+    it("interpreterRunsInternalNonExportedClassConstructorsAndSuperChainOnNewInstance") {
+        val fieldsByObj = HashMap<Any, HashMap<String, Any?>>()
+        val fieldHooks = object : DynamoRuntimeHooks by ModTestHooks() {
+            override fun newObject(className: String?): Any = Any().also { fieldsByObj[it] = HashMap() }
+            override fun getProperty(target: Any?, name: String): Any? = fieldsByObj[target]?.get(name)
+            override fun setProperty(target: Any?, name: String, value: Any?) {
+                fieldsByObj.getOrPut(target ?: return) { HashMap() }[name] = value
+            }
+        }
+        val interpreter = DynamoInterpreter(fieldHooks)
+        val baseCtorFn = DynamoIrBuilder("BaseInternal__init", params = listOf(com.nexustools.jitdynamo.ir.DynamoParamDecl("x", DynamoType.I64)), returnType = DynamoType.Void).apply {
+            val rSelf = allocReg(DynamoType.Ref("BaseInternal"))
+            val rX = allocReg(DynamoType.I64)
+            loadThis(rSelf)
+            loadParam(rX, 0)
+            setField(rSelf, "baseVal", rX)
+            retVoid()
+        }.build()
+        val subCtorFn = DynamoIrBuilder("SubInternal__init", params = listOf(com.nexustools.jitdynamo.ir.DynamoParamDecl("x", DynamoType.I64)), returnType = DynamoType.Void).apply {
+            val rSelf = allocReg(DynamoType.Ref("SubInternal"))
+            val rB = allocReg(DynamoType.I64)
+            val rTwo = allocReg(DynamoType.I64)
+            val rSum = allocReg(DynamoType.I64)
+            loadThis(rSelf)
+            getField(rB, rSelf, "baseVal")
+            constI64(rTwo, 2L)
+            addI64(rSum, rB, rTwo)
+            setField(rSelf, "subVal", rSum)
+            retVoid()
+        }.build()
+        val entryFn = DynamoIrBuilder("runInternal", returnType = DynamoType.I64).apply {
+            val rArg = allocReg(DynamoType.I64)
+            val rObj = allocReg(DynamoType.Ref("SubInternal"))
+            val rOut = allocReg(DynamoType.I64)
+            constI64(rArg, 40L)
+            newInstance(rObj, "SubInternal", intArrayOf(rArg))
+            getField(rOut, rObj, "subVal")
+            ret(rOut)
+        }.build()
+        val baseCls = DynamoClassDecl(
+            name = "BaseInternal",
+            constructors = listOf(DynamoConstructorDecl(superArgCount = 0, function = baseCtorFn)),
+            isExported = false
+        )
+        val subCls = DynamoClassDecl(
+            name = "SubInternal",
+            superClass = "BaseInternal",
+            constructors = listOf(DynamoConstructorDecl(superArgCount = 1, function = subCtorFn)),
+            isExported = false
+        )
+        val mod = DynamoModule("internal_ctor_mod", classes = listOf(baseCls, subCls), functions = listOf(entryFn))
+        verifier.verifyModule(mod)
+        val compiled = interpreter.compileModule(mod)
+        expect(compiled.invokeFunction("runInternal")).toBe(42L)
+        expect(interpreter.evictModule("internal_ctor_mod")).toBe(true)
+        interpreter.close()
     }
 }

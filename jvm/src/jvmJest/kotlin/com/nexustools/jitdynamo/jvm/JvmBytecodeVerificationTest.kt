@@ -742,12 +742,18 @@ val jvmBytecodeVerificationSuite = jestSuite("JvmBytecodeVerificationTest") {
             expect(shape.resolveCalls).toBe(3)
         }
 
-        repeat(20) { iter ->
-            val shape = shapes[iter % 4]
-            val prevResolves = shape.resolveCalls
-            val res = compiledFn.invoke(arrayOf(shape, 50L + iter, 7L))
-            expect(res is Long).toBe(true)
-            expect(shape.resolveCalls).toBe(prevResolves)
+        val prevTrack = JvmHooksContext.trackIcHitStats
+        JvmHooksContext.trackIcHitStats = true
+        try {
+            repeat(20) { iter ->
+                val shape = shapes[iter % 4]
+                val prevResolves = shape.resolveCalls
+                val res = compiledFn.invoke(arrayOf(shape, 50L + iter, 7L))
+                expect(res is Long).toBe(true)
+                expect(shape.resolveCalls).toBe(prevResolves)
+            }
+        } finally {
+            JvmHooksContext.trackIcHitStats = prevTrack
         }
 
         expect(hooks.hookGetPropertyCalls).toBe(0)

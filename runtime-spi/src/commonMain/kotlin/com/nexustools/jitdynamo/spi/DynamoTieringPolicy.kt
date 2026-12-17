@@ -7,5 +7,6 @@ data class DynamoTieringPolicy(
     val invocationThreshold: Int = 32,
     val loopBackEdgeThreshold: Int = 512,
     val allowInterpreterFallback: Boolean = true,
-    val forceTier: DynamoExecutionTier? = null
+    val forceTier: DynamoExecutionTier? = null,
+    val onPromotionFailure: ((functionName: String, cause: Throwable) -> Unit)? = null
 )

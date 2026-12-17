@@ -1,6 +1,7 @@
 package com.nexustools.jitdynamo.aot.kotlin
 
 import com.nexustools.jitdynamo.ir.DynamoAnnotation
+import com.nexustools.jitdynamo.ir.DynamoCfgStructurer
 import com.nexustools.jitdynamo.ir.DynamoClassDecl
 import com.nexustools.jitdynamo.ir.DynamoCmpPredicate
 import com.nexustools.jitdynamo.ir.DynamoConstructorDecl
@@ -140,7 +141,7 @@ val kotlinAotCoverageTestSuite = jestSuite("KotlinAotCoverageTest") {
     }
 
     it("cfgStructurerCoversLoopsSwitchesBreakContinueNestedMultiCatchAndFallbacks") {
-        val structurer = KotlinCfgStructurer()
+        val structurer = DynamoCfgStructurer()
         val emptyFn = DynamoFunctionDecl("empty", "empty", blocks = emptyList(), registerCount = 0, registerTypes = emptyList())
         expect(structurer.tryStructure(emptyFn)).toBeNull()
 
@@ -486,7 +487,8 @@ val kotlinAotCoverageTestSuite = jestSuite("KotlinAotCoverageTest") {
                 DynamoFieldDecl("roHooked", DynamoType.F32, modifiers = setOf(DynamoModifier.READONLY), getterFunctionId = "Prop_get", setterFunctionId = "Prop_set")
             ),
             staticFields = listOf(
-                DynamoFieldDecl("STAT_DYN", DynamoType.Dynamic, initialValue = "v", hasExplicitInitializer = true)
+                DynamoFieldDecl("STAT_DYN", DynamoType.Dynamic, initialValue = "v", hasExplicitInitializer = true),
+                DynamoFieldDecl("STAT_F32_NAN", DynamoType.F32, initialValue = Float.NaN, hasExplicitInitializer = true)
             ),
             constructors = listOf(
                 DynamoConstructorDecl(
@@ -618,6 +620,8 @@ val kotlinAotCoverageTestSuite = jestSuite("KotlinAotCoverageTest") {
         expect("com/example/ktfull/FloatKtEnum.kt" in o0Files).toBe(true)
         expect("com/example/ktfull/SubNs.kt" in o0Files).toBe(true)
         expect(o0Files.getValue("com/example/ktfull/FullKtHost.kt")).toContain("Float.NaN")
+        expect(o0Files.getValue("com/example/ktfull/FullKtHost.kt")).toContain("Double.NaN")
+        expect(o0Files.getValue("com/example/ktfull/FullKtHost.kt")).toContain("Double.POSITIVE_INFINITY")
         expect(o0Files.getValue("com/example/ktfull/FullKtHost.kt")).toContain("catch (__thrown: com.example.ktfull.KtDomainError)")
         expect(o0Files.getValue("com/example/ktfull/FullKtCovModule.kt")).toContain("fun topLevelInit(): Int")
         expect(o0Files.getValue("com/example/ktfull/SubNs.kt").isEmpty()).toBe(false)
@@ -890,5 +894,127 @@ val kotlinAotCoverageTestSuite = jestSuite("KotlinAotCoverageTest") {
             expect("com/example/maxkt/MaxKtModule.kt" in files).toBe(true)
             expect("com/example/maxkt/Outer.kt" in files).toBe(true)
         }
+    }
+
+    it("suspendCatchPreservesCancellationExceptionAndHooksAreVolatile") {
+        val structuredSuspendCatchAll = DynamoIrBuilder(
+            id = "suspStructAll",
+            name = "suspStructAll",
+            returnType = DynamoType.I32,
+            isAsync = true
+        ).apply {
+            val bTry = createBlock("tryBlk")
+            val bCatch = createBlock("catchBlk")
+            val rEx = allocReg(DynamoType.Dynamic)
+            val rRes = allocReg(DynamoType.I32)
+            addTryRegion(bTry, bTry, bCatch, catchReg = rEx, catchTypeFqn = null)
+            switchToBlock(bTry)
+            constI32(rRes, 1)
+            ret(rRes)
+            switchToBlock(bCatch)
+            catchException(rEx)
+            constI32(rRes, -1)
+            ret(rRes)
+        }.build()
+
+        val structuredSuspendCustomCatch = DynamoIrBuilder(
+            id = "suspStructCustom",
+            name = "suspStructCustom",
+            returnType = DynamoType.I32,
+            isAsync = true
+        ).apply {
+            val bTry = createBlock("tryBlk")
+            val bCatch = createBlock("catchBlk")
+            val rEx = allocReg(DynamoType.Dynamic)
+            val rRes = allocReg(DynamoType.I32)
+            addTryRegion(bTry, bTry, bCatch, catchReg = rEx, catchTypeFqn = "UnknownGuestErr")
+            switchToBlock(bTry)
+            constI32(rRes, 2)
+            ret(rRes)
+            switchToBlock(bCatch)
+            catchException(rEx)
+            constI32(rRes, -2)
+            ret(rRes)
+        }.build()
+
+        val fallbackSuspendCatch = DynamoIrBuilder(
+            id = "suspFallback",
+            name = "suspFallback",
+            params = listOf(DynamoParamDecl("b", DynamoType.Bool)),
+            returnType = DynamoType.I32,
+            isAsync = true
+        ).apply {
+            val b0 = createBlock("b0")
+            val b1 = createBlock("b1")
+            val b2 = createBlock("b2")
+            val b3 = createBlock("b3")
+            val bCatch = createBlock("bCatch")
+            val rB = allocReg(DynamoType.Bool)
+            val r0 = allocReg(DynamoType.I32)
+            val rEx = allocReg(DynamoType.Dynamic)
+            addTryRegion(b1, b2, bCatch, catchReg = rEx, catchTypeFqn = "UnknownEx")
+            switchToBlock(b0)
+            loadParam(rB, 0)
+            constI32(r0, 1)
+            branchIfTrue(rB, b1, b2)
+            switchToBlock(b1)
+            branchIfTrue(rB, b2, b3)
+            switchToBlock(b2)
+            throwEx(rEx)
+            switchToBlock(b3)
+            ret(r0)
+            switchToBlock(bCatch)
+            catchException(rEx)
+            ret(r0)
+        }.build()
+
+        val syncCatchAll = DynamoIrBuilder(
+            id = "syncCatchAll",
+            name = "syncCatchAll",
+            returnType = DynamoType.I32,
+            isAsync = false
+        ).apply {
+            val bTry = createBlock("tryBlk")
+            val bCatch = createBlock("catchBlk")
+            val rEx = allocReg(DynamoType.Dynamic)
+            val rRes = allocReg(DynamoType.I32)
+            addTryRegion(bTry, bTry, bCatch, catchReg = rEx, catchTypeFqn = null)
+            switchToBlock(bTry)
+            constI32(rRes, 3)
+            ret(rRes)
+            switchToBlock(bCatch)
+            catchException(rEx)
+            constI32(rRes, -3)
+            ret(rRes)
+        }.build()
+
+        val cls = DynamoClassDecl(
+            name = "SuspHost",
+            packageName = "com.example.susp",
+            methods = listOf(
+                DynamoMethodDecl("suspStructAll", function = structuredSuspendCatchAll),
+                DynamoMethodDecl("suspStructCustom", function = structuredSuspendCustomCatch),
+                DynamoMethodDecl("suspFallback", function = fallbackSuspendCatch)
+            )
+        )
+
+        val files = KotlinSourceEmitter(optimizationLevel = DynamoOptimizationLevel.O0).emitModule(
+            DynamoModule(
+                name = "SuspMod",
+                packageName = "com.example.susp",
+                classes = listOf(cls),
+                functions = listOf(syncCatchAll)
+            )
+        )
+        val clsKt = files.getValue("com/example/susp/SuspHost.kt")
+        val modKt = files.getValue("com/example/susp/SuspModModule.kt")
+        val cancellationCheck = "if (__thrown::class.qualifiedName == \"kotlinx.coroutines.CancellationException\") throw __thrown"
+
+        // All 3 suspend paths (native structured catch, custom structured catch, fallback state machine) emit the guard
+        expect(clsKt.split(cancellationCheck).size - 1).toBe(3)
+        expect(clsKt).toContain("@kotlin.concurrent.Volatile\n    private var __dynamoHooks:")
+        expect(clsKt).toContain("@kotlin.concurrent.Volatile\n        private var __staticDynamoHooks:")
+        expect(modKt).toContain("@kotlin.concurrent.Volatile\n    private var __staticDynamoHooks:")
+        expect(modKt.contains(cancellationCheck)).toBe(false)
     }
 }

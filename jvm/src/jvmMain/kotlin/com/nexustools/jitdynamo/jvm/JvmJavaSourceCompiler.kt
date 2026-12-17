@@ -4,11 +4,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.net.URI
+import java.net.URISyntaxException
 import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.tools.Diagnostic
 import javax.tools.DiagnosticCollector
@@ -24,14 +24,24 @@ import javax.tools.ToolProvider
 /**
  * Content-cached in-memory `javac` compiler backed by [ToolProvider.getSystemJavaCompiler].
  */
-class JvmJavaSourceCompiler {
-    private val cache = ConcurrentHashMap<String, Map<String, ByteArray>>()
+class JvmJavaSourceCompiler @JvmOverloads constructor(
+    val maxEntries: Int = DEFAULT_MAX_ENTRIES
+) {
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<String, Map<String, ByteArray>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, ByteArray>>?): Boolean =
+            size > maxEntries
+    }
     private val invocationCounter = AtomicLong(0L)
     private val cacheHitCounter = AtomicLong(0L)
 
+    init {
+        require(maxEntries >= 0) { "maxEntries must be >= 0, got $maxEntries" }
+    }
+
     val compilationCount: Long get() = invocationCounter.get()
     val cacheHitCount: Long get() = cacheHitCounter.get()
-    val cacheSize: Int get() = cache.size
+    val cacheSize: Int get() = synchronized(cacheLock) { cache.size }
 
     fun compile(
         sources: Map<String, String>,
@@ -39,7 +49,7 @@ class JvmJavaSourceCompiler {
     ): Map<String, ByteArray> {
         require(sources.isNotEmpty()) { "sources must not be empty" }
         val key = computeCacheKey(sources, options)
-        cache[key]?.let { cached ->
+        synchronized(cacheLock) { cache[key] }?.let { cached ->
             cacheHitCounter.incrementAndGet()
             return cached.mapValues { (_, bytes) -> bytes.copyOf() }
         }
@@ -91,12 +101,18 @@ class JvmJavaSourceCompiler {
         }
 
         val compiled = emittedClasses.mapValues { (_, baos) -> baos.toByteArray() }
-        cache[key] = compiled
+        if (maxEntries > 0) {
+            synchronized(cacheLock) {
+                cache[key] = compiled
+            }
+        }
         return compiled.mapValues { (_, bytes) -> bytes.copyOf() }
     }
 
     fun clearCache() {
-        cache.clear()
+        synchronized(cacheLock) {
+            cache.clear()
+        }
         cacheHitCounter.set(0L)
     }
 
@@ -117,7 +133,7 @@ class JvmJavaSourceCompiler {
                     if (url.protocol == "file") {
                         try {
                             cpEntries.add(File(url.toURI()).absolutePath)
-                        } catch (_: Exception) {
+                        } catch (_: URISyntaxException) {
                             cpEntries.add(url.path)
                         }
                     }
@@ -183,5 +199,9 @@ class JvmJavaSourceCompiler {
             outputs[className] = baos
             return InMemoryClassFile(className, baos)
         }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 256
     }
 }

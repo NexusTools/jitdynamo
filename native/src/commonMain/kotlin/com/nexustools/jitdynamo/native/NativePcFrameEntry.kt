@@ -7,7 +7,7 @@ import com.nexustools.jitdynamo.spi.DynamoStackTraceLine
  * Maps a compiled machine-code byte offset ([pcOffset]) within a [NativeCompiledUnit]
  * to its IR basic block, source line, and [DynamoStackFrameDescriptor] for lazy stack-trace materialization.
  */
-data class NativePcFrameEntry(
+internal data class NativePcFrameEntry(
     val pcOffset: Int,
     val blockId: Int,
     val line: Int,

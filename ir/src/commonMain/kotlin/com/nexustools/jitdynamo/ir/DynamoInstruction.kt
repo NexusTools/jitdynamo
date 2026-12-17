@@ -18,35 +18,51 @@ data class DynamoInstruction(
     val targetBlock: Int = -1,
     val falseBlock: Int = -1,
     val predicate: DynamoCmpPredicate = DynamoCmpPredicate.EQ,
-    val switchKeys: LongArray = LongArray(0),
-    val switchTargets: IntArray = IntArray(0),
-    val argRegs: IntArray = IntArray(0),
+    val switchKeys: LongArray = EMPTY_LONG_ARRAY,
+    val switchTargets: IntArray = EMPTY_INT_ARRAY,
+    val argRegs: IntArray = EMPTY_INT_ARRAY,
     val typeArg: DynamoType? = null,
     val line: Int = -1
 ) {
-    fun readRegisters(): List<Int> = buildList {
-        if (srcA >= 0) add(srcA)
-        if (srcB >= 0) add(srcB)
-        if (srcC >= 0) add(srcC)
+    inline fun forEachReadReg(action: (Int) -> Unit) {
+        if (srcA >= 0) action(srcA)
+        if (srcB >= 0) action(srcB)
+        if (srcC >= 0) action(srcC)
         for (reg in argRegs) {
-            if (reg >= 0) add(reg)
+            if (reg >= 0) action(reg)
         }
+    }
+
+    inline fun forEachSuccessor(action: (Int) -> Unit) {
+        when (opcode) {
+            DynamoOpcode.JUMP -> if (targetBlock >= 0) action(targetBlock)
+            DynamoOpcode.BRANCH_IF_TRUE, DynamoOpcode.BRANCH_IF_FALSE, DynamoOpcode.GUARD_TYPE -> {
+                if (targetBlock >= 0) action(targetBlock)
+                if (falseBlock >= 0) action(falseBlock)
+            }
+            DynamoOpcode.SWITCH_TABLE -> {
+                for (t in switchTargets) {
+                    if (t >= 0) action(t)
+                }
+                if (targetBlock >= 0) action(targetBlock)
+            }
+            else -> Unit
+        }
+    }
+
+    fun readRegisters(): List<Int> {
+        if (srcA < 0 && srcB < 0 && srcC < 0 && argRegs.isEmpty()) return emptyList()
+        return buildList { forEachReadReg { add(it) } }
     }
 
     fun writtenRegisters(): List<Int> = if (dst >= 0) listOf(dst) else emptyList()
 
     fun successorBlocks(): List<Int> = when (opcode) {
         DynamoOpcode.JUMP -> if (targetBlock >= 0) listOf(targetBlock) else emptyList()
-        DynamoOpcode.BRANCH_IF_TRUE, DynamoOpcode.BRANCH_IF_FALSE, DynamoOpcode.GUARD_TYPE -> buildList {
-            if (targetBlock >= 0) add(targetBlock)
-            if (falseBlock >= 0) add(falseBlock)
-        }
-        DynamoOpcode.SWITCH_TABLE -> buildList {
-            for (t in switchTargets) {
-                if (t >= 0) add(t)
-            }
-            if (targetBlock >= 0) add(targetBlock)
-        }
+        DynamoOpcode.BRANCH_IF_TRUE,
+        DynamoOpcode.BRANCH_IF_FALSE,
+        DynamoOpcode.GUARD_TYPE,
+        DynamoOpcode.SWITCH_TABLE -> buildList { forEachSuccessor { add(it) } }
         else -> emptyList()
     }
 
@@ -95,5 +111,10 @@ data class DynamoInstruction(
         result = 31 * result + (typeArg?.hashCode() ?: 0)
         result = 31 * result + line
         return result
+    }
+
+    companion object {
+        val EMPTY_LONG_ARRAY: LongArray = LongArray(0)
+        val EMPTY_INT_ARRAY: IntArray = IntArray(0)
     }
 }

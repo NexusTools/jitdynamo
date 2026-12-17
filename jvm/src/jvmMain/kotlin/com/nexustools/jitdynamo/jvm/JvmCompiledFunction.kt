@@ -2,8 +2,11 @@ package com.nexustools.jitdynamo.jvm
 
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -30,15 +33,19 @@ class JvmCompiledFunction(
         get() = binding.icSlots
 
     override fun invoke(args: Array<Any?>, receiver: Any?): Any? {
+        if (moduleContext.classLoaderOrNull() == null) {
+            throw DynamoException(this, "Compiled function '${declaration.name}' belongs to a closed JvmCompiledModule")
+        }
         invocations.incrementAndGet()
         moduleContext.stats.recordInvocation(tier)
-        return JvmDynamoRuntimeSupport.invokeBinding(
+        val result = JvmDynamoRuntimeSupport.invokeBinding(
             binding = binding,
             context = moduleContext,
             args = args,
             receiver = receiver,
             captures = emptyArray()
         )
+        return unwrapJavacFutureIfNeeded(result)
     }
 
     internal fun invokeWithCaptures(
@@ -46,14 +53,32 @@ class JvmCompiledFunction(
         receiver: Any?,
         captures: Array<Any?>
     ): Any? {
+        if (moduleContext.classLoaderOrNull() == null) {
+            throw DynamoException(this, "Compiled function '${declaration.name}' belongs to a closed JvmCompiledModule")
+        }
         invocations.incrementAndGet()
         moduleContext.stats.recordInvocation(tier)
-        return JvmDynamoRuntimeSupport.invokeBinding(
+        val result = JvmDynamoRuntimeSupport.invokeBinding(
             binding = binding,
             context = moduleContext,
             args = args,
             receiver = receiver,
             captures = captures
         )
+        return unwrapJavacFutureIfNeeded(result)
+    }
+
+    private fun unwrapJavacFutureIfNeeded(result: Any?): Any? {
+        if (tier == DynamoExecutionTier.JVM_JAVAC && binding.declaration.isAsync && result is Future<*>) {
+            return try {
+                result.get()
+            } catch (e: ExecutionException) {
+                throw (e.cause ?: DynamoException(this, "Async execution failed in '${declaration.name}'", e))
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw DynamoException(this, "Async execution interrupted in '${declaration.name}'", e)
+            }
+        }
+        return result
     }
 }

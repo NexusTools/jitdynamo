@@ -16,8 +16,11 @@ import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.Properties
@@ -90,7 +93,7 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
     open fun resolveBuildPlans(): List<JitDynamoSharedLibraryPlan> {
         val rawTarget = konanTarget.get()
         val normTarget = JitDynamoNativeSharedLibraryCatalog.toKonanTargetName(rawTarget)
-        val konanHomeDir = runCatching { resolveKonanHomeDirectory() }.getOrNull()
+        val konanHomeDir = resolveKonanHomeDirectoryOrNull()
         val klibCandidates = collectKlibCandidates(konanHomeDir)
         val manifests = klibCandidates.mapNotNull { JitDynamoKlibManifestInfo.readOrNull(it, normTarget) }
         val platformRoot = konanHomeDir?.let { File(it, "klib/platform/$normTarget").absoluteFile.normalize() }
@@ -124,7 +127,8 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
         val konanHomeDir = resolveKonanHomeDirectory()
         val konanDataDir = resolveKonanDataDir()
         val gradleUserHome = gradleUserHomePath.orNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: project.gradle.gradleUserHomeDir.absolutePath
+            ?: System.getenv("GRADLE_USER_HOME")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: File(System.getProperty("user.home"), ".gradle").absolutePath
 
         val resolvedLibraryFiles = collectKlibCandidates(konanHomeDir)
         val manifests = resolvedLibraryFiles.mapNotNull { JitDynamoKlibManifestInfo.readOrNull(it, target) }
@@ -208,19 +212,23 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
             val cacheDir = File(cacheRoot, "stageA/${sanitizeFileName(info.uniqueName)}-$cacheKey")
             val marker = File(cacheDir, ".jitdynamo-ready")
             if (!marker.isFile) {
-                cleanDirectory(cacheDir)
-                compileStageACacheForKlib(
-                    info = info,
-                    cacheDir = cacheDir,
-                    target = target,
-                    isOpt = isOpt,
-                    isDbg = isDbg,
-                    konanHomeDir = konanHomeDir,
-                    konanDataDir = konanDataDir,
-                    klibByUniqueName = klibByUniqueName,
-                    upstreamCacheDirs = stageACacheDirByUnique
-                )
-                marker.writeText("ok\n", Charsets.UTF_8)
+                populateCacheAtomically(
+                    targetDir = cacheDir,
+                    isReady = { marker.isFile }
+                ) { stagingDir ->
+                    compileStageACacheForKlib(
+                        info = info,
+                        cacheDir = stagingDir,
+                        target = target,
+                        isOpt = isOpt,
+                        isDbg = isDbg,
+                        konanHomeDir = konanHomeDir,
+                        konanDataDir = konanDataDir,
+                        klibByUniqueName = klibByUniqueName,
+                        upstreamCacheDirs = stageACacheDirByUnique
+                    )
+                    File(stagingDir, ".jitdynamo-ready").writeText("ok\n", Charsets.UTF_8)
+                }
             }
             stageACacheDirByUnique[info.uniqueName] = cacheDir
 
@@ -251,21 +259,30 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
             val alreadyBuilt = readyMarker.isFile && cachedShared.isFile &&
                 (cachedImport == null || cachedImport.isFile)
             if (!alreadyBuilt) {
-                cleanDirectory(planCacheDir)
-                linkPlanSharedLibrary(
-                    plan = plan,
-                    planCacheDir = planCacheDir,
-                    outShared = cachedShared,
-                    outImport = cachedImport,
-                    stageACacheDirByUnique = stageACacheDirByUnique,
-                    upstreamSharedLibs = plan.dependencyStems.mapNotNull { builtSharedLibsByStem[it] },
-                    upstreamImportLibs = plan.dependencyStems.mapNotNull { builtImportLibsByStem[it] },
-                    konanHomeDir = konanHomeDir,
-                    konanDataDir = konanDataDir,
-                    konanProps = konanProps,
-                    isOpt = isOpt
-                )
-                readyMarker.writeText("ok\n", Charsets.UTF_8)
+                populateCacheAtomically(
+                    targetDir = planCacheDir,
+                    isReady = {
+                        readyMarker.isFile && cachedShared.isFile &&
+                            (cachedImport == null || cachedImport.isFile)
+                    }
+                ) { stagingDir ->
+                    val stagedShared = File(stagingDir, plan.sharedLibraryFileName)
+                    val stagedImport = plan.importLibraryFileName?.let { File(stagingDir, it) }
+                    linkPlanSharedLibrary(
+                        plan = plan,
+                        planCacheDir = stagingDir,
+                        outShared = stagedShared,
+                        outImport = stagedImport,
+                        stageACacheDirByUnique = stageACacheDirByUnique,
+                        upstreamSharedLibs = plan.dependencyStems.mapNotNull { builtSharedLibsByStem[it] },
+                        upstreamImportLibs = plan.dependencyStems.mapNotNull { builtImportLibsByStem[it] },
+                        konanHomeDir = konanHomeDir,
+                        konanDataDir = konanDataDir,
+                        konanProps = konanProps,
+                        isOpt = isOpt
+                    )
+                    File(stagingDir, ".jitdynamo-linked").writeText("ok\n", Charsets.UTF_8)
+                }
             }
 
             val destShared = File(sharedOutDir, plan.sharedLibraryFileName)
@@ -361,7 +378,7 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
             throw GradleException("No compiled object/archive payloads produced during Stage A for ${plan.stem}")
         }
 
-        val clangExe = resolveClangPlusPlus(konanDataDir, konanHomeDir, plan.konanTarget)
+        val clangExe = resolveClangPlusPlus(konanDataDir, konanHomeDir, konanProps)
         val cmd = mutableListOf(clangExe.absolutePath, "-shared", "-o", outShared.absolutePath)
 
         when {
@@ -429,7 +446,7 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
         }
     }
 
-    protected open fun resolveKonanHomeDirectory(): File {
+    protected open fun resolveKonanHomeDirectoryOrNull(): File? {
         val raw = konanHomePath.orNull?.trim()
         if (!raw.isNullOrEmpty()) {
             val f = File(raw)
@@ -440,8 +457,12 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
             val f = File(env)
             if (f.isDirectory) return f
         }
-        throw GradleException("Unable to locate Kotlin/Native home directory (set konanHomePath or kotlin.native.home)")
+        return null
     }
+
+    protected open fun resolveKonanHomeDirectory(): File =
+        resolveKonanHomeDirectoryOrNull()
+            ?: throw GradleException("Unable to locate Kotlin/Native home directory (set konanHomePath or kotlin.native.home)")
 
     protected open fun resolveKonanDataDir(): File {
         val raw = konanDataDirPath.orNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -459,22 +480,118 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
         return candidate
     }
 
-    private fun resolveClangPlusPlus(konanDataDir: File, konanHomeDir: File, target: String): File {
+    internal fun resolveClangPlusPlus(
+        konanDataDir: File,
+        konanHomeDir: File,
+        konanProps: Properties = loadKonanProperties(konanHomeDir)
+    ): File {
         val isWinHost = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
         val exeName = if (isWinHost) "clang++.exe" else "clang++"
+
+        val hostKey = currentHostKonanTarget()
+        val llvmPropRaw = konanProps.getProperty("llvmHome.$hostKey")?.trim()
+            ?: konanProps.getProperty("llvmHome.host")?.trim()
+        if (!llvmPropRaw.isNullOrEmpty()) {
+            val resolvedName = if (llvmPropRaw.startsWith("$")) {
+                konanProps.getProperty(llvmPropRaw.substring(1))?.trim()
+            } else {
+                llvmPropRaw
+            }
+            if (!resolvedName.isNullOrEmpty()) {
+                val propCandidates = listOf(
+                    File(resolvedName, "bin/$exeName"),
+                    File(konanDataDir, "dependencies/$resolvedName/bin/$exeName"),
+                    File(konanHomeDir, "dependencies/$resolvedName/bin/$exeName")
+                )
+                propCandidates.firstOrNull { it.isFile }?.let { return it }
+            }
+        }
+
         val depsDir = File(konanDataDir, "dependencies")
         if (depsDir.isDirectory) {
-            depsDir.listFiles()
+            val llvmDirs = depsDir.listFiles()
                 ?.filter { it.isDirectory && it.name.contains("llvm", ignoreCase = true) }
-                ?.sortedByDescending { it.name }
-                ?.forEach { llvmDir ->
-                    val candidate = File(llvmDir, "bin/$exeName")
-                    if (candidate.isFile) return candidate
-                }
+                .orEmpty()
+            for (llvmDir in sortLlvmDirectoriesNumerically(llvmDirs)) {
+                val candidate = File(llvmDir, "bin/$exeName")
+                if (candidate.isFile) return candidate
+            }
         }
         val konanFallback = File(konanHomeDir, "dependencies/llvm/bin/$exeName")
         if (konanFallback.isFile) return konanFallback
-        return File(if (isWinHost) "clang++.exe" else "clang++")
+        return File(exeName)
+    }
+
+    internal fun sortLlvmDirectoriesNumerically(dirs: List<File>): List<File> =
+        dirs.sortedWith { a, b -> compareVersionNameDescending(a.name, b.name) }
+
+    private fun compareVersionNameDescending(a: String, b: String): Int {
+        val va = extractNumericVersionComponents(a)
+        val vb = extractNumericVersionComponents(b)
+        val count = maxOf(va.size, vb.size)
+        for (i in 0 until count) {
+            val cmp = vb.getOrElse(i) { -1 }.compareTo(va.getOrElse(i) { -1 })
+            if (cmp != 0) return cmp
+        }
+        return b.compareTo(a)
+    }
+
+    private fun extractNumericVersionComponents(name: String): List<Int> =
+        VERSION_NUMBER_REGEX.findAll(name).mapNotNull { it.value.toIntOrNull() }.toList()
+
+    private fun currentHostKonanTarget(): String {
+        val osName = System.getProperty("os.name").lowercase(Locale.ROOT)
+        val osArch = System.getProperty("os.arch").lowercase(Locale.ROOT)
+        val isArm64 = osArch == "aarch64" || osArch == "arm64"
+        return when {
+            osName.contains("win") -> if (isArm64) "mingw_arm64" else "mingw_x64"
+            osName.contains("mac") || osName.contains("darwin") -> if (isArm64) "macos_arm64" else "macos_x64"
+            else -> if (isArm64) "linux_arm64" else "linux_x64"
+        }
+    }
+
+    private fun populateCacheAtomically(
+        targetDir: File,
+        isReady: () -> Boolean,
+        buildIntoStaging: (File) -> Unit
+    ) {
+        val parentDir = targetDir.parentFile ?: targetDir.absoluteFile.parentFile
+        parentDir.mkdirs()
+        val lockFile = File(parentDir, "${targetDir.name}.lock")
+        FileChannel.open(
+            lockFile.toPath(),
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE
+        ).use { channel ->
+            channel.lock().use {
+                if (isReady()) return
+                val stagingDir = Files.createTempDirectory(parentDir.toPath(), "${targetDir.name}.tmp-").toFile()
+                try {
+                    buildIntoStaging(stagingDir)
+                    if (targetDir.exists()) {
+                        targetDir.deleteRecursively()
+                    }
+                    try {
+                        Files.move(
+                            stagingDir.toPath(),
+                            targetDir.toPath(),
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                    } catch (_: AtomicMoveNotSupportedException) {
+                        Files.move(
+                            stagingDir.toPath(),
+                            targetDir.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                    }
+                } finally {
+                    if (stagingDir.exists()) {
+                        stagingDir.deleteRecursively()
+                    }
+                }
+            }
+        }
     }
 
     private fun loadKonanProperties(konanHomeDir: File): Properties {
@@ -604,5 +721,9 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
                 Files.copy(entry.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
         }
+    }
+
+    private companion object {
+        val VERSION_NUMBER_REGEX = Regex("\\d+")
     }
 }

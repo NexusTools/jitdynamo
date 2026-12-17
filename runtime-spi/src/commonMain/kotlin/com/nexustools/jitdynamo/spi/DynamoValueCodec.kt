@@ -9,16 +9,12 @@ object DynamoValueCodec {
     fun toLong(value: Any?): Long = when (value) {
         null -> 0L
         is Long -> value
-        is Int -> value.toLong()
-        is Short -> value.toLong()
-        is Byte -> value.toLong()
+        is Number -> value.toLong()
         is UByte -> value.toLong()
         is UShort -> value.toLong()
         is UInt -> value.toLong()
         is ULong -> value.toLong()
         is Boolean -> if (value) 1L else 0L
-        is Double -> value.toLong()
-        is Float -> value.toLong()
         is Char -> value.code.toLong()
         is String -> value.trim().toLongOrNull() ?: value.trim().toDoubleOrNull()?.toLong() ?: 0L
         is DynamoForeignValue -> {
@@ -37,11 +33,7 @@ object DynamoValueCodec {
     fun toDouble(value: Any?): Double = when (value) {
         null -> 0.0
         is Double -> value
-        is Float -> value.toDouble()
-        is Long -> value.toDouble()
-        is Int -> value.toDouble()
-        is Short -> value.toDouble()
-        is Byte -> value.toDouble()
+        is Number -> value.toDouble()
         is UByte -> value.toDouble()
         is UShort -> value.toDouble()
         is UInt -> value.toDouble()
@@ -60,21 +52,18 @@ object DynamoValueCodec {
         else -> throw DynamoException(value, "Cannot convert ${value::class.simpleName} to F64")
     }
 
-    fun toBool(value: Any?): Boolean = toBoolean(value)
-
     fun toBoolean(value: Any?): Boolean = when (value) {
         null -> false
         is Boolean -> value
-        is Byte -> value.toInt() != 0
-        is Short -> value.toInt() != 0
-        is Int -> value != 0
         is Long -> value != 0L
+        is Number -> {
+            val d = value.toDouble()
+            d != 0.0 && !d.isNaN()
+        }
         is UByte -> value.toInt() != 0
         is UShort -> value.toInt() != 0
         is UInt -> value != 0u
         is ULong -> value != 0uL
-        is Float -> value != 0.0f && !value.isNaN()
-        is Double -> value != 0.0 && !value.isNaN()
         is String -> value.isNotEmpty()
         is DynamoForeignValue -> {
             value.asForeignBool()
