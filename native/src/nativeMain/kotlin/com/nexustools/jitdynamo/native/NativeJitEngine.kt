@@ -71,11 +71,10 @@ class NativeJitEngine(
             evictModule(moduleKey)
         }
 
-        val effectiveModule = compiler.optimizeModule(module)
+        val eagerNative = shouldCompileEagerly()
+        val effectiveModule = if (eagerNative) compiler.optimizeModule(module) else module
         val moduleCompileContext = NativeModuleCompileContext(effectiveModule)
         val generation = generationCounter.fetchAndAdd(1) + 1L
-
-        val eagerNative = shouldCompileEagerly()
         val functionLookup = LinkedHashMap<String, DynamoCompiledFunction>()
         val byId = LinkedHashMap<String, NativeCompiledFunction>()
         val byName = LinkedHashMap<String, NativeCompiledFunction>()
@@ -122,7 +121,8 @@ class NativeJitEngine(
                     classHierarchy = moduleCompileContext.classHierarchy,
                     directCallTable = directCallTable,
                     moduleCalleeSlot = slot,
-                    ownerSlab = codeSlab
+                    ownerSlab = codeSlab,
+                    moduleAlreadyOptimized = eagerNative
                 )
                 val winner = engineLock.withLock {
                     byId[decl.id]?.let { return@withLock it }
@@ -162,7 +162,8 @@ class NativeJitEngine(
                     classHierarchy = moduleCompileContext.classHierarchy,
                     directCallTable = directCallTable,
                     moduleCalleeSlot = slot,
-                    ownerSlab = codeSlab
+                    ownerSlab = codeSlab,
+                    moduleAlreadyOptimized = eagerNative
                 )
                 byId[fnDecl.id] = compiledFn
                 byName[fnDecl.name] = compiledFn

@@ -100,33 +100,92 @@ class DynamoConstantPrecomputerPass(
             if (r.finallyBlock >= 0) tryHandlers.add(r.finallyBlock)
         }
 
+        val origRegCount = fn.registerCount
+        val defCounts = analysisCache?.defUse(fn)?.defCounts ?: IntArray(origRegCount).also { counts ->
+            for (b in fn.blocks) {
+                for (instr in b.instructions) {
+                    if (instr.dst in 0 until origRegCount) counts[instr.dst]++
+                }
+            }
+            for (r in fn.tryRegions) {
+                if (r.catchReg in 0 until origRegCount) counts[r.catchReg]++
+            }
+        }
+        val singleDefConst = arrayOfNulls<PrecompVal>(origRegCount)
+        val regVersion = IntArray(origRegCount)
+        val copySrc = IntArray(origRegCount) { -1 }
+        val copySrcVer = IntArray(origRegCount)
+        val copyStamp = IntArray(origRegCount)
+        var blockStamp = 0
+
         val outConstMaps = arrayOfNulls<Map<Int, PrecompVal>>(blockCount)
         val outBlocks = arrayOfNulls<DynamoBasicBlock>(blockCount)
 
         for (bIdx in dom.rpo) {
             val block = fn.blocks[bIdx]
+            blockStamp++
             val constMap = HashMap<Int, PrecompVal>()
             val blockPreds = preds[bIdx]
-            if (bIdx != 0 && bIdx !in tryHandlers && blockPreds.isNotEmpty() && blockPreds.all { outConstMaps[it] != null }) {
-                val first = outConstMaps[blockPreds[0]]!!
-                for ((reg, value) in first) {
-                    if (blockPreds.all { outConstMaps[it]?.get(reg) == value }) {
-                        constMap[reg] = value
+            if (bIdx != 0 && bIdx !in tryHandlers && blockPreds.isNotEmpty()) {
+                var allReady = true
+                for (pi in 0 until blockPreds.size) {
+                    if (outConstMaps[blockPreds[pi]] == null) {
+                        allReady = false
+                        break
                     }
+                }
+                if (allReady) {
+                    val first = outConstMaps[blockPreds[0]]!!
+                    if (first.isNotEmpty()) {
+                        for ((reg, value) in first) {
+                            var same = true
+                            for (pi in 1 until blockPreds.size) {
+                                if (outConstMaps[blockPreds[pi]]?.get(reg) != value) {
+                                    same = false
+                                    break
+                                }
+                            }
+                            if (same) constMap[reg] = value
+                        }
+                    }
+                }
+            }
+
+            fun getConst(reg: Int): PrecompVal? =
+                if (reg in 0 until origRegCount && defCounts[reg] <= 1) singleDefConst[reg] else constMap[reg]
+
+            fun setConst(reg: Int, value: PrecompVal) {
+                if (reg in 0 until origRegCount && defCounts[reg] <= 1) {
+                    singleDefConst[reg] = value
+                } else {
+                    constMap[reg] = value
+                }
+            }
+
+            fun clearConst(reg: Int) {
+                if (reg in 0 until origRegCount && defCounts[reg] <= 1) {
+                    singleDefConst[reg] = null
+                } else {
+                    constMap.remove(reg)
                 }
             }
 
             // Track local DYN_CONCAT chains and same-type MOVE aliases inside the block.
             val dynConcatOrigin = HashMap<Int, Pair<Int, Int>>()
-            val copyMap = HashMap<Int, Int>()
+            var copyCount = 0
             val outInstrs = ArrayList<DynamoInstruction>(block.instructions.size)
 
             fun resolveCopyReg(reg: Int): Int {
                 if (reg < 0) return reg
                 var cur = reg
                 var steps = 0
-                while (cur in copyMap && steps < 16) {
-                    val next = copyMap.getValue(cur)
+                while (cur in copySrc.indices &&
+                    copyStamp[cur] == blockStamp &&
+                    copySrc[cur] >= 0 &&
+                    copySrcVer[cur] == regVersion[copySrc[cur]] &&
+                    steps < 16
+                ) {
+                    val next = copySrc[cur]
                     if (next == cur) break
                     cur = next
                     steps++
@@ -135,18 +194,27 @@ class DynamoConstantPrecomputerPass(
             }
 
             fun invalidateCopyReg(reg: Int) {
-                if (reg < 0) return
-                copyMap.remove(reg)
-                if (copyMap.isNotEmpty()) {
-                    val iter = copyMap.entries.iterator()
-                    while (iter.hasNext()) {
-                        if (iter.next().value == reg) iter.remove()
+                if (reg in regVersion.indices) {
+                    regVersion[reg]++
+                    if (copyStamp[reg] == blockStamp && copySrc[reg] >= 0) {
+                        copySrc[reg] = -1
+                        copyCount--
                     }
                 }
             }
 
+            fun recordCopy(dst: Int, src: Int) {
+                if (dst !in copySrc.indices || src < 0) return
+                val root = resolveCopyReg(src)
+                if (root !in regVersion.indices || root == dst) return
+                if (copyStamp[dst] != blockStamp || copySrc[dst] < 0) copyCount++
+                copyStamp[dst] = blockStamp
+                copySrc[dst] = root
+                copySrcVer[dst] = regVersion[root]
+            }
+
             fun rewriteInputs(ins: DynamoInstruction): DynamoInstruction {
-                if (copyMap.isEmpty()) return ins
+                if (copyCount == 0) return ins
                 val newSrcA = resolveCopyReg(ins.srcA)
                 val newSrcB = resolveCopyReg(ins.srcB)
                 val newSrcC = resolveCopyReg(ins.srcC)
@@ -178,7 +246,7 @@ class DynamoConstantPrecomputerPass(
                         changed = true
                         foldedCount++
                     } else {
-                        val srcConst = constMap[instr.srcA]
+                        val srcConst = getConst(instr.srcA)
                         val dstType = regTypes.getOrNull(instr.dst)
                         if (srcConst != null && dstType != null &&
                             srcConst !is PrecompVal.BytesVal &&
@@ -196,7 +264,7 @@ class DynamoConstantPrecomputerPass(
 
                 when (instr.opcode) {
                     DynamoOpcode.STR_CONCAT_N -> {
-                        val allConsts = instr.argRegs.map { constMap[it] }
+                        val allConsts = instr.argRegs.map { getConst(it) }
                         if (allConsts.all { it != null && toConcatString(it) != null }) {
                             val combined = buildString {
                                 for (c in allConsts) append(toConcatString(c!!))
@@ -210,12 +278,12 @@ class DynamoConstantPrecomputerPass(
                             var idx = 0
                             var didCoarsen = false
                             while (idx < instr.argRegs.size) {
-                                val firstStr = constMap[instr.argRegs[idx]]?.let(::toConcatString)
+                                val firstStr = getConst(instr.argRegs[idx])?.let(::toConcatString)
                                 if (firstStr != null) {
                                     var end = idx + 1
                                     val sb = StringBuilder(firstStr)
                                     while (end < instr.argRegs.size) {
-                                        val nextStr = constMap[instr.argRegs[end]]?.let(::toConcatString) ?: break
+                                        val nextStr = getConst(instr.argRegs[end])?.let(::toConcatString) ?: break
                                         sb.append(nextStr)
                                         end++
                                     }
@@ -224,7 +292,7 @@ class DynamoConstantPrecomputerPass(
                                         regTypes.add(DynamoType.Str)
                                         val mergedStr = sb.toString()
                                         outInstrs.add(poolSession.constStr(mergedReg, mergedStr, instr.line))
-                                        constMap[mergedReg] = PrecompVal.StrVal(mergedStr)
+                                        setConst(mergedReg, PrecompVal.StrVal(mergedStr))
                                         coarsenedArgs.add(mergedReg)
                                         didCoarsen = true
                                     } else {
@@ -247,8 +315,8 @@ class DynamoConstantPrecomputerPass(
                         }
                     }
                     DynamoOpcode.DYN_CONCAT -> {
-                        val sa = constMap[instr.srcA]?.let(::toConcatString)
-                        val sb = constMap[instr.srcB]?.let(::toConcatString)
+                        val sa = getConst(instr.srcA)?.let(::toConcatString)
+                        val sb = getConst(instr.srcB)?.let(::toConcatString)
                         if (sa != null && sb != null && instr.dst >= 0) {
                             instr = poolSession.constStr(instr.dst, sa + sb, instr.line)
                             changed = true
@@ -257,13 +325,13 @@ class DynamoConstantPrecomputerPass(
                             // Reassociate (x + "a") + "b" -> x + "ab"
                             val prev = dynConcatOrigin[instr.srcA]
                             if (prev != null) {
-                                val prevRight = constMap[prev.second]?.let(::toConcatString)
+                                val prevRight = getConst(prev.second)?.let(::toConcatString)
                                 if (prevRight != null) {
                                     val mergedReg = regTypes.size
                                     regTypes.add(DynamoType.Str)
                                     val combined = prevRight + sb
                                     outInstrs.add(poolSession.constStr(mergedReg, combined, instr.line))
-                                    constMap[mergedReg] = PrecompVal.StrVal(combined)
+                                    setConst(mergedReg, PrecompVal.StrVal(combined))
                                     instr = DynamoInstruction(
                                         DynamoOpcode.DYN_CONCAT,
                                         dst = instr.dst,
@@ -279,7 +347,7 @@ class DynamoConstantPrecomputerPass(
                     }
                     DynamoOpcode.CALL_DIRECT -> {
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex) ?: ""
-                        val argConsts = instr.argRegs.map { constMap[it] }
+                        val argConsts = instr.argRegs.map { getConst(it) }
                         if (argConsts.all { it != null }) {
                             val rawArgs = argConsts.map { toRawValue(it!!) }
                             val intrinsicRes = if (intrinsicRegistry.isPure(sym)) {
@@ -308,7 +376,7 @@ class DynamoConstantPrecomputerPass(
                         }
                     }
                     DynamoOpcode.BRANCH_IF_TRUE -> {
-                        val truth = truthinessOf(constMap[instr.srcA])
+                        val truth = truthinessOf(getConst(instr.srcA))
                         if (truth != null) {
                             instr = DynamoInstruction(
                                 DynamoOpcode.JUMP,
@@ -319,7 +387,7 @@ class DynamoConstantPrecomputerPass(
                         }
                     }
                     DynamoOpcode.BRANCH_IF_FALSE -> {
-                        val truth = truthinessOf(constMap[instr.srcA])
+                        val truth = truthinessOf(getConst(instr.srcA))
                         if (truth != null) {
                             instr = DynamoInstruction(
                                 DynamoOpcode.JUMP,
@@ -330,7 +398,7 @@ class DynamoConstantPrecomputerPass(
                         }
                     }
                     DynamoOpcode.SWITCH_TABLE -> {
-                        val c = constMap[instr.srcA]
+                        val c = getConst(instr.srcA)
                         val key = when (c) {
                             is PrecompVal.I32Val -> c.value.toLong()
                             is PrecompVal.I64Val -> c.value
@@ -349,7 +417,7 @@ class DynamoConstantPrecomputerPass(
                         }
                     }
                     else -> {
-                        val folded = foldLocalTypedInstr(instr, constMap, poolSession, regTypes, regTypes.getOrNull(instr.dst))
+                        val folded = foldLocalTypedInstr(instr, ::getConst, poolSession, regTypes, regTypes.getOrNull(instr.dst))
                         if (folded != null) {
                             instr = folded
                             changed = true
@@ -369,36 +437,36 @@ class DynamoConstantPrecomputerPass(
                 outInstrs.add(instr)
 
                 if (instr.dst >= 0) {
-                    constMap.remove(instr.dst)
+                    clearConst(instr.dst)
                     invalidateCopyReg(instr.dst)
                     val dstType = regTypes.getOrNull(instr.dst)
                     when (instr.opcode) {
-                        DynamoOpcode.CONST_BOOL -> constMap[instr.dst] = PrecompVal.BoolVal(instr.immBool)
+                        DynamoOpcode.CONST_BOOL -> setConst(instr.dst, PrecompVal.BoolVal(instr.immBool))
                         DynamoOpcode.CONST_I32 -> {
                             val v = (if (instr.constIndex >= 0) poolSession.getIntOrNull(instr.constIndex) ?: instr.immLong else instr.immLong).toInt()
-                            constMap[instr.dst] = normalizePrecompForType(PrecompVal.I32Val(v), dstType)
+                            setConst(instr.dst, normalizePrecompForType(PrecompVal.I32Val(v), dstType))
                         }
                         DynamoOpcode.CONST_I64 -> {
                             val v = if (instr.constIndex >= 0) poolSession.getIntOrNull(instr.constIndex) ?: instr.immLong else instr.immLong
-                            constMap[instr.dst] = normalizePrecompForType(PrecompVal.I64Val(v), dstType)
+                            setConst(instr.dst, normalizePrecompForType(PrecompVal.I64Val(v), dstType))
                         }
                         DynamoOpcode.CONST_F64 -> {
                             val v = if (instr.constIndex >= 0) poolSession.getDoubleOrNull(instr.constIndex) ?: instr.immDouble else instr.immDouble
-                            constMap[instr.dst] = normalizePrecompForType(PrecompVal.F64Val(v), dstType)
+                            setConst(instr.dst, normalizePrecompForType(PrecompVal.F64Val(v), dstType))
                         }
                         DynamoOpcode.CONST_STR -> {
                             val s = poolSession.getStringOrNull(instr.constIndex)
-                            if (s != null) constMap[instr.dst] = PrecompVal.StrVal(s)
+                            if (s != null) setConst(instr.dst, PrecompVal.StrVal(s))
                         }
-                        DynamoOpcode.CONST_NULL -> constMap[instr.dst] = PrecompVal.NullVal
+                        DynamoOpcode.CONST_NULL -> setConst(instr.dst, PrecompVal.NullVal)
                         DynamoOpcode.CONST_BYTES -> {
                             val b = poolSession.getBytesOrNull(instr.constIndex)
-                            if (b != null) constMap[instr.dst] = PrecompVal.BytesVal(b)
+                            if (b != null) setConst(instr.dst, PrecompVal.BytesVal(b))
                         }
                         DynamoOpcode.MOVE -> {
-                            constMap[instr.srcA]?.let { constMap[instr.dst] = normalizePrecompForType(it, dstType) }
+                            getConst(instr.srcA)?.let { setConst(instr.dst, normalizePrecompForType(it, dstType)) }
                             if (instr.srcA >= 0 && instr.srcA != instr.dst && dstType != null && dstType == regTypes.getOrNull(instr.srcA)) {
-                                copyMap[instr.dst] = resolveCopyReg(instr.srcA)
+                                recordCopy(instr.dst, instr.srcA)
                             }
                         }
                         else -> Unit
@@ -406,7 +474,7 @@ class DynamoConstantPrecomputerPass(
                 }
             }
 
-            outConstMaps[bIdx] = constMap
+            outConstMaps[bIdx] = if (constMap.isEmpty()) emptyMap() else constMap
             outBlocks[bIdx] = block.copy(instructions = outInstrs)
         }
 
@@ -839,14 +907,14 @@ class DynamoConstantPrecomputerPass(
 
     private fun foldLocalTypedInstr(
         instr: DynamoInstruction,
-        constMap: Map<Int, PrecompVal>,
+        getConst: (Int) -> PrecompVal?,
         pool: DynamoConstantPoolSession,
         regTypes: List<DynamoType>,
         dstType: DynamoType? = null
     ): DynamoInstruction? {
         if (instr.dst < 0) return null
-        val a = constMap[instr.srcA]
-        val b = constMap[instr.srcB]
+        val a = getConst(instr.srcA)
+        val b = getConst(instr.srcB)
         val aLong = asLong(a)
         val bLong = asLong(b)
         val aDouble = asDouble(a)

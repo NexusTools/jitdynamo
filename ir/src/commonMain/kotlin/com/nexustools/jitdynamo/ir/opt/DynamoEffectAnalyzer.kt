@@ -6,7 +6,7 @@ import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoType
 
-private data class LocalFunctionSummary(
+internal data class LocalFunctionSummary(
     val directCallees: List<String>,
     val isLeaf: Boolean,
     val isTailRecursive: Boolean,
@@ -20,6 +20,19 @@ private data class LocalFunctionSummary(
     val instructionCount: Int
 )
 
+internal class EffectSummaryCache {
+    private val entries = HashMap<String, Pair<DynamoFunctionDecl, LocalFunctionSummary>>()
+
+    internal fun get(fn: DynamoFunctionDecl): LocalFunctionSummary? {
+        val entry = entries[fn.id] ?: return null
+        return if (entry.first === fn) entry.second else null
+    }
+
+    internal fun put(fn: DynamoFunctionDecl, summary: LocalFunctionSummary) {
+        entries[fn.id] = fn to summary
+    }
+}
+
 /**
  * Bottom-up Tarjan SCC call-graph effect analyzer classifying every [DynamoFunctionDecl] in a
  * [DynamoModule] with accurate [DynamoFunctionEffects].
@@ -27,15 +40,24 @@ private data class LocalFunctionSummary(
 class DynamoEffectAnalyzer(
     private val intrinsicRegistry: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry.DEFAULT
 ) {
-    fun analyzeModule(module: DynamoModule): DynamoModule {
-        val effectsById = analyzeFunctions(module.allFunctions())
+    fun analyzeModule(module: DynamoModule): DynamoModule =
+        analyzeModule(module, summaryCache = null)
+
+    internal fun analyzeModule(module: DynamoModule, summaryCache: EffectSummaryCache?): DynamoModule {
+        val effectsById = analyzeFunctions(module.allFunctions(), summaryCache)
         return module.rewriteAllFunctions { fn ->
             val computed = effectsById[fn.id] ?: return@rewriteAllFunctions fn
             if (fn.effects == computed) fn else fn.copy(effects = computed)
         }
     }
 
-    fun analyzeFunctions(functions: List<DynamoFunctionDecl>): Map<String, DynamoFunctionEffects> {
+    fun analyzeFunctions(functions: List<DynamoFunctionDecl>): Map<String, DynamoFunctionEffects> =
+        analyzeFunctions(functions, summaryCache = null)
+
+    internal fun analyzeFunctions(
+        functions: List<DynamoFunctionDecl>,
+        summaryCache: EffectSummaryCache?
+    ): Map<String, DynamoFunctionEffects> {
         if (functions.isEmpty()) return emptyMap()
 
         val byId = LinkedHashMap<String, DynamoFunctionDecl>(functions.size)
@@ -56,7 +78,14 @@ class DynamoEffectAnalyzer(
 
         val localSummaries = LinkedHashMap<String, LocalFunctionSummary>(functions.size)
         for (fn in functions) {
-            localSummaries[fn.id] = computeLocalSummary(fn, ::resolveCallee)
+            val cached = summaryCache?.get(fn)
+            if (cached != null) {
+                localSummaries[fn.id] = cached
+            } else {
+                val computed = computeLocalSummary(fn, ::resolveCallee)
+                localSummaries[fn.id] = computed
+                summaryCache?.put(fn, computed)
+            }
         }
 
         val sccs = computeTarjanSccs(functions, localSummaries)
@@ -417,21 +446,35 @@ class DynamoEffectAnalyzer(
     }
 
     private fun findNonEscapingAllocCells(fn: DynamoFunctionDecl): Set<Int> {
-        val allocCounts = HashMap<Int, Int>()
-        val writeCounts = HashMap<Int, Int>()
+        var hasAllocCell = false
         for (block in fn.blocks) {
             for (instr in block.instructions) {
-                if (instr.dst >= 0) {
-                    writeCounts[instr.dst] = (writeCounts[instr.dst] ?: 0) + 1
+                if (instr.opcode == DynamoOpcode.ALLOC_CELL) {
+                    hasAllocCell = true
+                    break
+                }
+            }
+            if (hasAllocCell) break
+        }
+        if (!hasAllocCell) return emptySet()
+
+        val regCount = fn.registerCount
+        val allocCounts = IntArray(regCount)
+        val writeCounts = IntArray(regCount)
+        for (block in fn.blocks) {
+            for (instr in block.instructions) {
+                val dst = instr.dst
+                if (dst in 0 until regCount) {
+                    writeCounts[dst]++
                     if (instr.opcode == DynamoOpcode.ALLOC_CELL) {
-                        allocCounts[instr.dst] = (allocCounts[instr.dst] ?: 0) + 1
+                        allocCounts[dst]++
                     }
                 }
             }
         }
         val candidates = HashSet<Int>()
-        for ((reg, count) in allocCounts) {
-            if (count == 1 && writeCounts[reg] == 1) {
+        for (reg in 0 until regCount) {
+            if (allocCounts[reg] == 1 && writeCounts[reg] == 1) {
                 candidates.add(reg)
             }
         }
@@ -447,7 +490,7 @@ class DynamoEffectAnalyzer(
                         if (instr.srcB in candidates) candidates.remove(instr.srcB)
                     }
                     else -> {
-                        for (r in instr.readRegisters()) {
+                        instr.forEachReadReg { r ->
                             candidates.remove(r)
                         }
                     }

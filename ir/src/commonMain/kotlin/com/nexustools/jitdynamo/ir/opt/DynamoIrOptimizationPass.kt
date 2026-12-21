@@ -10,5 +10,6 @@ interface DynamoIrOptimizationPass {
     val id: String
     val phase: DynamoOptimizationPhase
     val priority: Int get() = 100
+    val requiresAnalysisContext: Boolean get() = true
     fun optimize(module: DynamoModule, context: DynamoOptimizationPassContext): DynamoModule
 }

@@ -9,7 +9,7 @@ import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoType
 
-private data class BoxOrigin(val srcReg: Int, val boxedType: DynamoType)
+private data class BoxOrigin(val srcReg: Int, val boxedType: DynamoType, val srcRegVersion: Int)
 
 /**
  * Forward type inference and specialization pass:
@@ -145,7 +145,45 @@ class DynamoTypeSpecializerPass {
             if (r.finallyBlock >= 0) tryHandlers.add(r.finallyBlock)
         }
 
-        val outTypeMaps = arrayOfNulls<Array<DynamoType>>(fn.blocks.size)
+        val origRegCount = fn.registerCount
+        val defBlock = IntArray(origRegCount) { -1 }
+        val upwardExposed = BooleanArray(origRegCount)
+        for (bIdx in 0 until fn.blocks.size) {
+            val instrs = fn.blocks[bIdx].instructions
+            for (i in 0 until instrs.size) {
+                val instr = instrs[i]
+                instr.forEachReadReg { r ->
+                    if (r in 0 until origRegCount && defBlock[r] != bIdx) {
+                        upwardExposed[r] = true
+                    }
+                }
+                if (instr.dst in 0 until origRegCount) {
+                    defBlock[instr.dst] = bIdx
+                }
+            }
+        }
+        for (r in fn.tryRegions) {
+            if (r.catchReg in 0 until origRegCount) {
+                upwardExposed[r.catchReg] = true
+            }
+        }
+        val multiToCompact = IntArray(origRegCount) { -1 }
+        val compactToReg = ArrayList<Int>()
+        for (r in 0 until origRegCount) {
+            if (defCounts[r] > 1 && upwardExposed[r]) {
+                multiToCompact[r] = compactToReg.size
+                compactToReg.add(r)
+            }
+        }
+        val multiDefCount = compactToReg.size
+        val singleDefTypes = Array<DynamoType>(origRegCount) { r -> fn.registerTypes[r] }
+        val localTypes = Array<DynamoType>(origRegCount) { r -> fn.registerTypes[r] }
+        val localTypeStamp = IntArray(origRegCount)
+        val multiCurrent = if (multiDefCount > 0) Array<DynamoType>(multiDefCount) { DynamoType.Dynamic } else emptyArray()
+        val outMultiTypes = arrayOfNulls<Array<DynamoType>>(fn.blocks.size)
+        val regVersion = IntArray(origRegCount)
+        val boxOrigins = HashMap<Int, BoxOrigin>()
+        var blockStamp = 0
         val outBlocks = arrayOfNulls<DynamoBasicBlock>(fn.blocks.size)
         var changed = false
         var specializedOps = 0
@@ -158,33 +196,73 @@ class DynamoTypeSpecializerPass {
 
         for (bIdx in dom.rpo) {
             val block = fn.blocks[bIdx]
-            val types = Array<DynamoType>(fn.registerCount) { r -> fn.registerTypes[r] }
-            val blockPreds = preds[bIdx]
-            if (bIdx != 0 && bIdx !in tryHandlers && blockPreds.isNotEmpty() && blockPreds.all { outTypeMaps[it] != null }) {
-                for (r in 0 until fn.registerCount) {
-                    var joined: DynamoType? = null
-                    for (p in blockPreds) {
-                        val pt = outTypeMaps[p]!![r]
-                        joined = if (joined == null) pt else joinTypes(joined, pt)
+            blockStamp++
+            boxOrigins.clear()
+            if (multiDefCount > 0) {
+                val blockPreds = preds[bIdx]
+                var allReady = bIdx != 0 && bIdx !in tryHandlers && blockPreds.isNotEmpty()
+                if (allReady) {
+                    for (pi in 0 until blockPreds.size) {
+                        if (outMultiTypes[blockPreds[pi]] == null) {
+                            allReady = false
+                            break
+                        }
                     }
-                    if (joined != null) types[r] = joined
+                }
+                if (allReady) {
+                    for (cIdx in 0 until multiDefCount) {
+                        var joined = outMultiTypes[blockPreds[0]]!![cIdx]
+                        if (joined != DynamoType.Dynamic) {
+                            for (pi in 1 until blockPreds.size) {
+                                joined = joinTypes(joined, outMultiTypes[blockPreds[pi]]!![cIdx])
+                                if (joined == DynamoType.Dynamic) break
+                            }
+                        }
+                        multiCurrent[cIdx] = joined
+                    }
+                } else {
+                    for (cIdx in 0 until multiDefCount) {
+                        multiCurrent[cIdx] = fn.registerTypes[compactToReg[cIdx]]
+                    }
                 }
             }
 
-            val boxOrigins = HashMap<Int, BoxOrigin>()
             val outInstrs = ArrayList<DynamoInstruction>(block.instructions.size)
 
-            fun knownTypeOf(reg: Int): DynamoType =
-                if (reg in types.indices) types[reg] else if (reg in regTypes.indices) regTypes[reg] else DynamoType.Dynamic
+            fun knownTypeOf(reg: Int): DynamoType {
+                if (reg !in 0 until origRegCount) return regTypes.getOrElse(reg) { DynamoType.Dynamic }
+                val cIdx = multiToCompact[reg]
+                if (cIdx >= 0) return multiCurrent[cIdx]
+                if (defCounts[reg] <= 1) return singleDefTypes[reg]
+                return if (localTypeStamp[reg] == blockStamp) localTypes[reg] else fn.registerTypes[reg]
+            }
+
+            fun setKnownType(reg: Int, t: DynamoType) {
+                if (reg !in 0 until origRegCount) return
+                val cIdx = multiToCompact[reg]
+                when {
+                    cIdx >= 0 -> multiCurrent[cIdx] = t
+                    defCounts[reg] <= 1 -> singleDefTypes[reg] = t
+                    else -> {
+                        localTypeStamp[reg] = blockStamp
+                        localTypes[reg] = t
+                    }
+                }
+            }
+
+            fun validBoxOrigin(reg: Int): BoxOrigin? {
+                val origin = boxOrigins[reg] ?: return null
+                return if (origin.srcReg in regVersion.indices && regVersion[origin.srcReg] == origin.srcRegVersion) {
+                    origin
+                } else {
+                    boxOrigins.remove(reg)
+                    null
+                }
+            }
 
             fun invalidateBoxOrigins(writtenReg: Int) {
-                if (writtenReg < 0) return
+                if (writtenReg in regVersion.indices) regVersion[writtenReg]++
                 boxOrigins.remove(writtenReg)
-                val toRemove = ArrayList<Int>()
-                for ((k, v) in boxOrigins) {
-                    if (v.srcReg == writtenReg) toRemove.add(k)
-                }
-                for (k in toRemove) boxOrigins.remove(k)
             }
 
             fun writeSpecializedResult(
@@ -199,13 +277,13 @@ class DynamoTypeSpecializerPass {
                     (regTypes[dst] == DynamoType.Dynamic || regTypes[dst] == specializedType)
                 if (canNarrowInPlace) {
                     regTypes[dst] = specializedType
-                    types[dst] = specializedType
+                    setKnownType(dst, specializedType)
                     outInstrs.add(emitOp(dst))
                 } else {
                     val tmp = allocTemp(specializedType)
                     outInstrs.add(emitOp(tmp))
                     outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = dst, srcA = tmp, line = line))
-                    if (dst in types.indices) types[dst] = specializedType
+                    setKnownType(dst, specializedType)
                 }
                 changed = true
             }
@@ -219,13 +297,14 @@ class DynamoTypeSpecializerPass {
                         val srcT = knownTypeOf(instr.srcA)
                         val boxedType = instr.typeArg ?: srcT
                         if (instr.dst >= 0) {
-                            boxOrigins[instr.dst] = BoxOrigin(instr.srcA, boxedType)
+                            val srcVer = if (instr.srcA in regVersion.indices) regVersion[instr.srcA] else 0
+                            boxOrigins[instr.dst] = BoxOrigin(instr.srcA, boxedType, srcVer)
                             inferredDstType = boxedType
                         }
                     }
                     DynamoOpcode.UNBOX -> {
                         val targetType = instr.typeArg ?: if (instr.dst >= 0) regTypes[instr.dst] else DynamoType.Dynamic
-                        val origin = boxOrigins[instr.srcA]
+                        val origin = validBoxOrigin(instr.srcA)
                         val srcKnown = knownTypeOf(instr.srcA)
                         if (origin != null && origin.boxedType == targetType && instr.dst >= 0) {
                             outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = origin.srcReg, line = instr.line))
@@ -242,7 +321,7 @@ class DynamoTypeSpecializerPass {
                         }
                     }
                     DynamoOpcode.DYN_TO_BOOL -> {
-                        val origin = boxOrigins[instr.srcA]
+                        val origin = validBoxOrigin(instr.srcA)
                         val srcKnown = knownTypeOf(instr.srcA)
                         if (origin != null && origin.boxedType == DynamoType.Bool && instr.dst >= 0) {
                             outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = origin.srcReg, line = instr.line))
@@ -260,7 +339,7 @@ class DynamoTypeSpecializerPass {
                     }
                     DynamoOpcode.DYN_CAST -> {
                         val targetType = instr.typeArg ?: if (instr.dst >= 0) regTypes[instr.dst] else DynamoType.Dynamic
-                        val origin = boxOrigins[instr.srcA]
+                        val origin = validBoxOrigin(instr.srcA)
                         val srcKnown = knownTypeOf(instr.srcA)
                         if (origin != null && origin.boxedType == targetType && instr.dst >= 0) {
                             outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = origin.srcReg, line = instr.line))
@@ -466,8 +545,8 @@ class DynamoTypeSpecializerPass {
                     if (instr.opcode != DynamoOpcode.BOX) {
                         invalidateBoxOrigins(instr.dst)
                     }
-                    if (instr.dst in types.indices && inferredDstType != null) {
-                        types[instr.dst] = inferredDstType
+                    if (instr.dst in 0 until origRegCount && inferredDstType != null) {
+                        setKnownType(instr.dst, inferredDstType)
                         if (defCounts[instr.dst] == 1 && regTypes[instr.dst] == DynamoType.Dynamic && inferredDstType != DynamoType.Dynamic) {
                             regTypes[instr.dst] = inferredDstType
                             changed = true
@@ -476,7 +555,7 @@ class DynamoTypeSpecializerPass {
                 }
             }
 
-            outTypeMaps[bIdx] = types
+            outMultiTypes[bIdx] = if (multiDefCount > 0) multiCurrent.copyOf() else emptyArray()
             outBlocks[bIdx] = block.copy(instructions = outInstrs)
         }
 

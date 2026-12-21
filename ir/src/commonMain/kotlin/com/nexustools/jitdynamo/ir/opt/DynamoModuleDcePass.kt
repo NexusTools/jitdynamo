@@ -92,10 +92,17 @@ class DynamoModuleDcePass(
                 current = withoutDeadWrites
                 changed = true
             }
-            val afterLiveness = eliminateDeadInstructions(current, resolveCallee)
-            if (afterLiveness !== current) {
-                current = afterLiveness
+            val (afterZeroUse, hasMultiDef) = eliminateZeroUseInstructions(current, resolveCallee)
+            if (afterZeroUse !== current) {
+                current = afterZeroUse
                 changed = true
+            }
+            if (current.blocks.size > 1 && hasMultiDef) {
+                val afterLiveness = eliminateDeadInstructions(current, resolveCallee)
+                if (afterLiveness !== current) {
+                    current = afterLiveness
+                    changed = true
+                }
             }
         }
 
@@ -106,6 +113,91 @@ class DynamoModuleDcePass(
             current = compactPools(current)
         }
         return current
+    }
+
+    private fun eliminateZeroUseInstructions(
+        fn: DynamoFunctionDecl,
+        resolveCallee: (String) -> DynamoFunctionDecl?
+    ): Pair<DynamoFunctionDecl, Boolean> {
+        val regCount = fn.registerCount
+        if (regCount <= 0) return fn to false
+        val useCount = IntArray(regCount)
+        val defCount = IntArray(regCount)
+        for (bIdx in 0 until fn.blocks.size) {
+            val instrs = fn.blocks[bIdx].instructions
+            for (i in 0 until instrs.size) {
+                val instr = instrs[i]
+                instr.forEachReadReg { r ->
+                    if (r in 0 until regCount) useCount[r]++
+                }
+                val d = instr.dst
+                if (d in 0 until regCount) defCount[d]++
+            }
+        }
+        for (region in fn.tryRegions) {
+            val cr = region.catchReg
+            if (cr in 0 until regCount) defCount[cr] += 2
+        }
+        var hasMultiDef = false
+        for (r in 0 until regCount) {
+            if (defCount[r] > 1) {
+                hasMultiDef = true
+                break
+            }
+        }
+
+        var current = fn
+        var outerChanged = true
+        while (outerChanged) {
+            outerChanged = false
+            val blocks = current.blocks
+            var newBlocks: ArrayList<DynamoBasicBlock>? = null
+            for (bIdx in 0 until blocks.size) {
+                val block = blocks[bIdx]
+                val instrs = block.instructions
+                var keptReversed: ArrayList<DynamoInstruction>? = null
+                for (i in instrs.size - 1 downTo 0) {
+                    val instr = instrs[i]
+                    val isNop = instr.opcode == DynamoOpcode.NOP && i < instrs.size - 1
+                    val dst = instr.dst
+                    val isRemovable = isNop || (
+                        !instr.opcode.isTerminator() &&
+                            (dst < 0 || (dst in 0 until regCount && useCount[dst] == 0)) &&
+                            isDeadEliminableOp(current, instr, resolveCallee)
+                        )
+                    if (isRemovable) {
+                        if (keptReversed == null) {
+                            keptReversed = ArrayList(instrs.size - 1)
+                            for (k in instrs.size - 1 downTo i + 1) {
+                                keptReversed.add(instrs[k])
+                            }
+                        }
+                        if (!isNop) {
+                            instr.forEachReadReg { r ->
+                                if (r in 0 until regCount && useCount[r] > 0) useCount[r]--
+                            }
+                        }
+                        outerChanged = true
+                    } else if (keptReversed != null) {
+                        keptReversed.add(instr)
+                    }
+                }
+                if (keptReversed != null) {
+                    if (newBlocks == null) {
+                        newBlocks = ArrayList(blocks.size)
+                        for (k in 0 until bIdx) newBlocks.add(blocks[k])
+                    }
+                    keptReversed.reverse()
+                    newBlocks.add(block.copy(instructions = keptReversed))
+                } else if (newBlocks != null) {
+                    newBlocks.add(block)
+                }
+            }
+            if (newBlocks != null) {
+                current = current.copy(blocks = newBlocks)
+            }
+        }
+        return current to hasMultiDef
     }
 
     private fun eliminateDeadWritesToUnreadLocals(

@@ -47,14 +47,16 @@ class NativeIrCompiler(
         return optimized
     }
 
-    fun optimizeFunction(fn: DynamoFunctionDecl): DynamoFunctionDecl {
-        verifier.verify(fn)
+    fun optimizeFunction(fn: DynamoFunctionDecl, optimizeNested: Boolean = true): DynamoFunctionDecl {
+        val stripNested = !optimizeNested && fn.nestedFunctions.isNotEmpty()
+        val targetFn = if (stripNested) fn.copy(nestedFunctions = emptyList()) else fn
+        verifier.verify(targetFn)
         if (optimizationLevel == DynamoOptimizationLevel.O0 && customPasses.isEmpty()) {
             return fn
         }
-        val optimized = pipeline.optimizeFunction(fn)
+        val optimized = pipeline.optimizeFunction(targetFn, optimizeNested = optimizeNested)
         verifier.verify(optimized)
-        return optimized
+        return if (stripNested) optimized.copy(nestedFunctions = fn.nestedFunctions) else optimized
     }
 
     fun compileModule(module: DynamoModule): List<NativeCompiledUnit> {

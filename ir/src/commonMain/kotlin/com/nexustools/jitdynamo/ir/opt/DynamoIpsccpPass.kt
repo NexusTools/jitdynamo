@@ -38,9 +38,81 @@ private sealed class IpsccpLiteral {
 
 private data class BlockWorkItem(val fnId: String, val blockId: Int)
 
+private class FnRegLayout(
+    val regCount: Int,
+    val defCount: IntArray,
+    val regToCompact: IntArray,
+    val multiDefCount: Int,
+    val singleDefLattice: Array<IpsccpValue>,
+    val localScratch: Array<IpsccpValue>,
+    val multiScratch: Array<IpsccpValue>
+) {
+    fun read(reg: Int, multiState: Array<IpsccpValue>): IpsccpValue {
+        if (reg !in 0 until regCount) return IpsccpValue.Overdefined
+        val cIdx = regToCompact[reg]
+        return when {
+            cIdx >= 0 -> multiState[cIdx]
+            defCount[reg] <= 1 -> singleDefLattice[reg]
+            else -> localScratch[reg]
+        }
+    }
+
+    fun readOrNull(reg: Int, multiState: Array<IpsccpValue>): IpsccpValue? {
+        if (reg !in 0 until regCount) return null
+        val cIdx = regToCompact[reg]
+        return when {
+            cIdx >= 0 -> multiState[cIdx]
+            defCount[reg] <= 1 -> singleDefLattice[reg]
+            else -> localScratch[reg]
+        }
+    }
+
+    fun writeMonotonic(reg: Int, value: IpsccpValue, multiState: Array<IpsccpValue>): Boolean {
+        if (reg !in 0 until regCount) return false
+        val cIdx = regToCompact[reg]
+        if (cIdx >= 0) {
+            multiState[cIdx] = value
+            return false
+        }
+        if (defCount[reg] <= 1) {
+            val prev = singleDefLattice[reg]
+            val merged = meetLattice(prev, value)
+            if (prev != merged) {
+                singleDefLattice[reg] = merged
+                return true
+            }
+            return false
+        }
+        localScratch[reg] = value
+        return false
+    }
+
+    fun writeRewrite(reg: Int, value: IpsccpValue, multiState: Array<IpsccpValue>) {
+        if (reg !in 0 until regCount) return
+        val cIdx = regToCompact[reg]
+        if (cIdx >= 0) {
+            multiState[cIdx] = value
+        } else if (defCount[reg] <= 1) {
+            singleDefLattice[reg] = value
+        } else {
+            localScratch[reg] = value
+        }
+    }
+}
+
+private fun meetLattice(a: IpsccpValue, b: IpsccpValue): IpsccpValue {
+    if (a === b) return a
+    if (a === IpsccpValue.Top) return b
+    if (b === IpsccpValue.Top) return a
+    if (a === IpsccpValue.Overdefined || b === IpsccpValue.Overdefined) return IpsccpValue.Overdefined
+    return if (a is IpsccpValue.Const && b is IpsccpValue.Const && a.literal == b.literal) a else IpsccpValue.Overdefined
+}
+
 private class IpsccpSolution(
     val fnExecutable: Map<String, BooleanArray>,
     val fnPreds: Map<String, Array<ArrayList<Int>>>,
+    val fnLayouts: Map<String, FnRegLayout>,
+    val fnInState: Map<String, Array<Array<IpsccpValue>?>>,
     val fnOutState: Map<String, Array<Array<IpsccpValue>?>>,
     val paramLattice: Map<String, Array<IpsccpValue>>,
     val resolveCallee: (String) -> DynamoFunctionDecl?
@@ -77,32 +149,88 @@ class DynamoIpsccpPass(
         var constantsPrecomputed = 0
         val rewritten = module.rewriteAllFunctions { fn ->
             val exec = solution.fnExecutable[fn.id] ?: return@rewriteAllFunctions fn
-            val preds = solution.fnPreds[fn.id] ?: return@rewriteAllFunctions fn
+            val layout = solution.fnLayouts[fn.id] ?: return@rewriteAllFunctions fn
+            val inStates = solution.fnInState[fn.id] ?: return@rewriteAllFunctions fn
             val outStates = solution.fnOutState[fn.id] ?: return@rewriteAllFunctions fn
             val fnParams = solution.paramLattice[fn.id] ?: return@rewriteAllFunctions fn
-            val (nextFn, folded) = rewriteFunctionWithFactsTracked(fn, exec, preds, outStates, fnParams, solution.resolveCallee)
+            val (nextFn, folded) = rewriteFunctionWithFactsTracked(fn, exec, layout, inStates, outStates, fnParams, solution.resolveCallee)
             constantsPrecomputed += folded
             nextFn
         }
         return IpsccpRunResult(rewritten, extractKnownConstants(rewritten, solution), constantsPrecomputed)
     }
 
+    private fun buildFnRegLayout(fn: DynamoFunctionDecl): FnRegLayout {
+        val regCount = fn.registerCount
+        val defCount = IntArray(regCount)
+        val defBlock = IntArray(regCount) { -1 }
+        val upwardExposed = BooleanArray(regCount)
+
+        for (bIdx in fn.blocks.indices) {
+            val block = fn.blocks[bIdx]
+            for (instr in block.instructions) {
+                instr.forEachReadReg { r ->
+                    if (r in 0 until regCount && defBlock[r] != bIdx) {
+                        upwardExposed[r] = true
+                    }
+                }
+                val d = instr.dst
+                if (d in 0 until regCount) {
+                    defCount[d]++
+                    defBlock[d] = bIdx
+                }
+            }
+        }
+        for (region in fn.tryRegions) {
+            val cr = region.catchReg
+            if (cr in 0 until regCount) {
+                defCount[cr] += 2
+                upwardExposed[cr] = true
+            }
+        }
+
+        val regToCompact = IntArray(regCount) { -1 }
+        var multiDefCount = 0
+        for (r in 0 until regCount) {
+            if (defCount[r] > 1 && upwardExposed[r]) {
+                regToCompact[r] = multiDefCount++
+            }
+        }
+
+        return FnRegLayout(
+            regCount = regCount,
+            defCount = defCount,
+            regToCompact = regToCompact,
+            multiDefCount = multiDefCount,
+            singleDefLattice = Array(regCount) { IpsccpValue.Top },
+            localScratch = Array(regCount) { IpsccpValue.Top },
+            multiScratch = if (multiDefCount > 0) Array(multiDefCount) { IpsccpValue.Top } else EMPTY_IPSCCP_ARRAY
+        )
+    }
+
     private fun extractKnownConstants(module: DynamoModule, solution: IpsccpSolution): Map<String, Map<Int, Any?>> {
         val result = LinkedHashMap<String, Map<Int, Any?>>()
         for (fn in module.allFunctions()) {
             val exec = solution.fnExecutable[fn.id] ?: continue
+            val layout = solution.fnLayouts[fn.id] ?: continue
             val outStates = solution.fnOutState[fn.id] ?: continue
             val regMap = LinkedHashMap<Int, Any?>()
-            val agg = Array<IpsccpValue>(fn.registerCount) { IpsccpValue.Top }
-            for (b in fn.blocks.indices) {
-                if (!exec[b]) continue
-                val st = outStates[b] ?: continue
-                for (r in agg.indices) {
-                    agg[r] = meet(agg[r], st[r])
+            for (r in 0 until layout.regCount) {
+                val cIdx = layout.regToCompact[r]
+                val v: IpsccpValue = if (cIdx >= 0) {
+                    var acc: IpsccpValue = IpsccpValue.Top
+                    for (b in fn.blocks.indices) {
+                        if (!exec[b]) continue
+                        val st = outStates[b] ?: continue
+                        acc = meet(acc, st[cIdx])
+                    }
+                    acc
+                } else if (layout.defCount[r] <= 1) {
+                    layout.singleDefLattice[r]
+                } else {
+                    continue
                 }
-            }
-            for (r in agg.indices) {
-                val c = agg[r] as? IpsccpValue.Const ?: continue
+                val c = v as? IpsccpValue.Const ?: continue
                 val raw = literalToRawOrSentinel(c.literal)
                 if (raw !== NON_SCALAR) {
                     regMap[r] = raw
@@ -165,6 +293,8 @@ class DynamoIpsccpPass(
         // Per-function state
         val fnExecutable = HashMap<String, BooleanArray>()
         val fnPreds = HashMap<String, Array<ArrayList<Int>>>()
+        val fnLayouts = HashMap<String, FnRegLayout>()
+        val fnInState = HashMap<String, Array<Array<IpsccpValue>?>>()
         val fnOutState = HashMap<String, Array<Array<IpsccpValue>?>>()
         val paramLattice = HashMap<String, Array<IpsccpValue>>()
         val returnLattice = HashMap<String, IpsccpValue>()
@@ -192,6 +322,8 @@ class DynamoIpsccpPass(
                 }
             }
             fnPreds[fn.id] = preds
+            fnLayouts[fn.id] = buildFnRegLayout(fn)
+            fnInState[fn.id] = arrayOfNulls(blockCount)
             fnOutState[fn.id] = arrayOfNulls(blockCount)
             val initVal = if (fn.id in externalEntryIds) IpsccpValue.Overdefined else IpsccpValue.Top
             paramLattice[fn.id] = Array(fn.params.size) { initVal }
@@ -226,30 +358,34 @@ class DynamoIpsccpPass(
             val bIdx = item.blockId
             val block = fn.blocks[bIdx]
             val exec = fnExecutable.getValue(fn.id)
-            val preds = fnPreds.getValue(fn.id)[bIdx]
+            val layout = fnLayouts.getValue(fn.id)
+            val inStates = fnInState.getValue(fn.id)
             val outStates = fnOutState.getValue(fn.id)
 
-            val state = Array<IpsccpValue>(fn.registerCount) { IpsccpValue.Top }
-            if (bIdx > 0) {
-                val execPreds = preds.filter { exec[it] && outStates[it] != null }
-                for (r in 0 until fn.registerCount) {
-                    var acc: IpsccpValue = IpsccpValue.Top
-                    for (p in execPreds) {
-                        acc = meet(acc, outStates[p]!![r])
-                    }
-                    state[r] = acc
+            val multiState = layout.multiScratch
+            val mCount = layout.multiDefCount
+            if (mCount > 0) {
+                val entryIn = inStates[bIdx]
+                if (entryIn != null) {
+                    entryIn.copyInto(multiState)
+                } else {
+                    multiState.fill(IpsccpValue.Top)
                 }
             }
 
             // Catch block entry clobbers catchReg to Overdefined.
             for (region in fn.tryRegions) {
-                if (region.catchBlock == bIdx && region.catchReg in 0 until fn.registerCount) {
-                    state[region.catchReg] = IpsccpValue.Overdefined
+                if (region.catchBlock == bIdx && region.catchReg in 0 until layout.regCount) {
+                    val cIdx = layout.regToCompact[region.catchReg]
+                    if (cIdx >= 0) {
+                        multiState[cIdx] = IpsccpValue.Overdefined
+                    }
                 }
             }
 
             val fnParams = paramLattice.getValue(fn.id)
             var mayThrowHere = false
+            var singleDefChanged = false
 
             for (instr in block.instructions) {
                 if (instr.canThrowException()) {
@@ -284,7 +420,7 @@ class DynamoIpsccpPass(
                         if (pIdx in fnParams.indices) fnParams[pIdx] else IpsccpValue.Overdefined
                     }
                     DynamoOpcode.MOVE -> {
-                        if (instr.srcA in state.indices) state[instr.srcA] else IpsccpValue.Overdefined
+                        layout.read(instr.srcA, multiState)
                     }
                     DynamoOpcode.NEW_OBJECT, DynamoOpcode.NEW_INSTANCE -> {
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
@@ -298,11 +434,11 @@ class DynamoIpsccpPass(
                     DynamoOpcode.MUL_F64, DynamoOpcode.DIV_F64, DynamoOpcode.REM_F64,
                     DynamoOpcode.NEG_F64, DynamoOpcode.CMP_F64, DynamoOpcode.CONV_I64_F64,
                     DynamoOpcode.CONV_F64_I64, DynamoOpcode.CONV_I32_I64, DynamoOpcode.CONV_I64_I32 ->
-                        evalTypedOp(instr, state)
-                    DynamoOpcode.STR_CONCAT_N -> evalStrConcatN(instr, state)
-                    DynamoOpcode.DYN_CONCAT -> evalDynConcat(instr, state)
+                        evalTypedOp(instr, layout, multiState)
+                    DynamoOpcode.STR_CONCAT_N -> evalStrConcatN(instr, layout, multiState)
+                    DynamoOpcode.DYN_CONCAT -> evalDynConcat(instr, layout, multiState)
                     DynamoOpcode.GUARD_TYPE -> {
-                        if (instr.srcA in state.indices) state[instr.srcA] else IpsccpValue.Overdefined
+                        layout.read(instr.srcA, multiState)
                     }
                     DynamoOpcode.CALL_DIRECT -> {
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex) ?: ""
@@ -312,7 +448,7 @@ class DynamoIpsccpPass(
                             val cParams = paramLattice.getValue(callee.id)
                             var paramChanged = false
                             for (p in cParams.indices) {
-                                val argVal = if (p < instr.argRegs.size) state[instr.argRegs[p]] else IpsccpValue.Const(IpsccpLiteral.NullLit)
+                                val argVal = if (p < instr.argRegs.size) layout.read(instr.argRegs[p], multiState) else IpsccpValue.Const(IpsccpLiteral.NullLit)
                                 val merged = meet(cParams[p], argVal)
                                 if (merged != cParams[p]) {
                                     cParams[p] = merged
@@ -324,11 +460,11 @@ class DynamoIpsccpPass(
                             }
                             returnLattice.getValue(callee.id)
                         } else {
-                            evalPureIntrinsic(sym, instr.argRegs, state)
+                            evalPureIntrinsic(sym, instr.argRegs, layout, multiState)
                         }
                     }
                     DynamoOpcode.RETURN -> {
-                        val retVal = if (instr.srcA in state.indices) state[instr.srcA] else IpsccpValue.Overdefined
+                        val retVal = layout.read(instr.srcA, multiState)
                         val merged = meet(returnLattice.getValue(fn.id), retVal)
                         if (merged != returnLattice.getValue(fn.id)) {
                             returnLattice[fn.id] = merged
@@ -351,46 +487,52 @@ class DynamoIpsccpPass(
                     else -> if (dst >= 0) IpsccpValue.Overdefined else null
                 }
 
-                if (dst in state.indices && evaluated != null) {
-                    state[dst] = normalizeForRegister(evaluated, fn.registerTypes.getOrNull(dst))
+                if (dst in 0 until layout.regCount && evaluated != null) {
+                    val normalized = normalizeForRegister(evaluated, fn.registerTypes.getOrNull(dst))
+                    if (layout.writeMonotonic(dst, normalized, multiState)) {
+                        singleDefChanged = true
+                    }
                 }
             }
 
             val prevOut = outStates[bIdx]
-            val outChanged = prevOut == null || !prevOut.contentEquals(state)
-            if (outChanged) {
-                outStates[bIdx] = state
+            val multiChanged = prevOut == null || (mCount > 0 && !prevOut.contentEquals(multiState))
+            if (multiChanged) {
+                outStates[bIdx] = if (mCount > 0) multiState.copyOf() else EMPTY_IPSCCP_ARRAY
             }
+            val outChanged = multiChanged || singleDefChanged
 
-            // Enqueue executable successors
+            // Enqueue executable successors using push-based monotonic inState merge
             val term = block.terminatorOrNull()
             if (term != null) {
                 when (term.opcode) {
-                    DynamoOpcode.JUMP -> enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
+                    DynamoOpcode.JUMP -> propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                     DynamoOpcode.BRANCH_IF_TRUE -> {
-                        val truth = truthinessOf(state.getOrNull(term.srcA))
+                        val condVal = layout.readOrNull(term.srcA, multiState)
+                        val truth = truthinessOf(condVal)
                         when (truth) {
-                            true -> enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
-                            false -> enqueueIfChanged(fn.id, term.falseBlock, outChanged, exec, ::enqueue)
-                            null -> if (state.getOrNull(term.srcA) !is IpsccpValue.Top) {
-                                enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
-                                enqueueIfChanged(fn.id, term.falseBlock, outChanged, exec, ::enqueue)
+                            true -> propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                            false -> propagateEdge(fn.id, term.falseBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                            null -> if (condVal !is IpsccpValue.Top) {
+                                propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                                propagateEdge(fn.id, term.falseBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                             }
                         }
                     }
                     DynamoOpcode.BRANCH_IF_FALSE -> {
-                        val truth = truthinessOf(state.getOrNull(term.srcA))
+                        val condVal = layout.readOrNull(term.srcA, multiState)
+                        val truth = truthinessOf(condVal)
                         when (truth) {
-                            false -> enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
-                            true -> enqueueIfChanged(fn.id, term.falseBlock, outChanged, exec, ::enqueue)
-                            null -> if (state.getOrNull(term.srcA) !is IpsccpValue.Top) {
-                                enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
-                                enqueueIfChanged(fn.id, term.falseBlock, outChanged, exec, ::enqueue)
+                            false -> propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                            true -> propagateEdge(fn.id, term.falseBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                            null -> if (condVal !is IpsccpValue.Top) {
+                                propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                                propagateEdge(fn.id, term.falseBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                             }
                         }
                     }
                     DynamoOpcode.SWITCH_TABLE -> {
-                        val keyVal = state.getOrNull(term.srcA)
+                        val keyVal = layout.readOrNull(term.srcA, multiState)
                         val keyLong = when (val lit = (keyVal as? IpsccpValue.Const)?.literal) {
                             is IpsccpLiteral.I32Lit -> lit.value.toLong()
                             is IpsccpLiteral.I64Lit -> lit.value
@@ -404,23 +546,23 @@ class DynamoIpsccpPass(
                                     break
                                 }
                             }
-                            enqueueIfChanged(fn.id, chosen, outChanged, exec, ::enqueue)
+                            propagateEdge(fn.id, chosen, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                         } else if (keyVal !is IpsccpValue.Top) {
-                            enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
+                            propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                             for (t in term.switchTargets) {
-                                enqueueIfChanged(fn.id, t, outChanged, exec, ::enqueue)
+                                propagateEdge(fn.id, t, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                             }
                         }
                     }
                     DynamoOpcode.GUARD_TYPE -> {
-                        val guardVal = state.getOrNull(term.srcA)
+                        val guardVal = layout.readOrNull(term.srcA, multiState)
                         val matches = guardMatches(guardVal, term.typeArg)
                         when (matches) {
-                            true -> enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
-                            false -> enqueueIfChanged(fn.id, term.falseBlock, outChanged, exec, ::enqueue)
+                            true -> propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                            false -> propagateEdge(fn.id, term.falseBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                             null -> if (guardVal !is IpsccpValue.Top) {
-                                if (term.targetBlock >= 0) enqueueIfChanged(fn.id, term.targetBlock, outChanged, exec, ::enqueue)
-                                if (term.falseBlock >= 0) enqueueIfChanged(fn.id, term.falseBlock, outChanged, exec, ::enqueue)
+                                if (term.targetBlock >= 0) propagateEdge(fn.id, term.targetBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
+                                if (term.falseBlock >= 0) propagateEdge(fn.id, term.falseBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                             }
                         }
                     }
@@ -431,9 +573,9 @@ class DynamoIpsccpPass(
             if (mayThrowHere) {
                 for (region in fn.tryRegions) {
                     if (bIdx in region.tryStartBlock..region.tryEndBlock) {
-                        enqueueIfChanged(fn.id, region.catchBlock, outChanged, exec, ::enqueue)
+                        propagateEdge(fn.id, region.catchBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                         if (region.finallyBlock >= 0) {
-                            enqueueIfChanged(fn.id, region.finallyBlock, outChanged, exec, ::enqueue)
+                            propagateEdge(fn.id, region.finallyBlock, multiState, singleDefChanged, exec, inStates, mCount, ::enqueue)
                         }
                     }
                 }
@@ -443,21 +585,53 @@ class DynamoIpsccpPass(
         return IpsccpSolution(
             fnExecutable = fnExecutable,
             fnPreds = fnPreds,
+            fnLayouts = fnLayouts,
+            fnInState = fnInState,
             fnOutState = fnOutState,
             paramLattice = paramLattice,
             resolveCallee = ::resolveCallee
         )
     }
 
-    private inline fun enqueueIfChanged(
+    private inline fun propagateEdge(
         fnId: String,
         targetBlock: Int,
-        outChanged: Boolean,
+        outMultiState: Array<IpsccpValue>,
+        singleDefChanged: Boolean,
         exec: BooleanArray,
+        inStates: Array<Array<IpsccpValue>?>,
+        multiDefCount: Int,
         enqueue: (String, Int) -> Unit
     ) {
         if (targetBlock !in exec.indices) return
-        if (!exec[targetBlock] || outChanged) {
+        if (!exec[targetBlock]) {
+            if (multiDefCount > 0) {
+                inStates[targetBlock] = outMultiState.copyOf()
+            }
+            enqueue(fnId, targetBlock)
+            return
+        }
+        var inChanged = false
+        if (multiDefCount > 0) {
+            val targetIn = inStates[targetBlock]
+            if (targetIn == null) {
+                inStates[targetBlock] = outMultiState.copyOf()
+                inChanged = true
+            } else {
+                for (cIdx in 0 until multiDefCount) {
+                    val cur = targetIn[cIdx]
+                    if (cur === IpsccpValue.Overdefined) continue
+                    val inc = outMultiState[cIdx]
+                    if (inc === IpsccpValue.Top || cur === inc) continue
+                    val merged = meet(cur, inc)
+                    if (merged !== cur && merged != cur) {
+                        targetIn[cIdx] = merged
+                        inChanged = true
+                    }
+                }
+            }
+        }
+        if (inChanged || singleDefChanged) {
             enqueue(fnId, targetBlock)
         }
     }
@@ -465,7 +639,8 @@ class DynamoIpsccpPass(
     private fun rewriteFunctionWithFactsTracked(
         fn: DynamoFunctionDecl,
         exec: BooleanArray,
-        preds: Array<ArrayList<Int>>,
+        layout: FnRegLayout,
+        inStates: Array<Array<IpsccpValue>?>,
         outStates: Array<Array<IpsccpValue>?>,
         fnParams: Array<IpsccpValue>,
         resolveCallee: (String) -> DynamoFunctionDecl?
@@ -478,20 +653,17 @@ class DynamoIpsccpPass(
         val newBlocks = fn.blocks.mapIndexed { bIdx, block ->
             if (!exec[bIdx]) return@mapIndexed block
 
-            val state = Array<IpsccpValue>(fn.registerCount) { IpsccpValue.Top }
-            if (bIdx > 0) {
-                val execPreds = preds[bIdx].filter { exec[it] && outStates[it] != null }
-                for (r in 0 until fn.registerCount) {
-                    var acc: IpsccpValue = IpsccpValue.Top
-                    for (p in execPreds) {
-                        acc = meet(acc, outStates[p]!![r])
-                    }
-                    state[r] = acc
-                }
+            val multiState = if (layout.multiDefCount > 0) {
+                inStates[bIdx]?.copyOf() ?: Array<IpsccpValue>(layout.multiDefCount) { IpsccpValue.Top }
+            } else {
+                EMPTY_IPSCCP_ARRAY
             }
             for (region in fn.tryRegions) {
-                if (region.catchBlock == bIdx && region.catchReg in 0 until fn.registerCount) {
-                    state[region.catchReg] = IpsccpValue.Overdefined
+                if (region.catchBlock == bIdx && region.catchReg in 0 until layout.regCount) {
+                    val cIdx = layout.regToCompact[region.catchReg]
+                    if (cIdx >= 0) {
+                        multiState[cIdx] = IpsccpValue.Overdefined
+                    }
                 }
             }
 
@@ -519,7 +691,7 @@ class DynamoIpsccpPass(
                         val pIdx = instr.immLong.toInt()
                         if (pIdx in fnParams.indices) fnParams[pIdx] else IpsccpValue.Overdefined
                     }
-                    DynamoOpcode.MOVE -> if (instr.srcA in state.indices) state[instr.srcA] else IpsccpValue.Overdefined
+                    DynamoOpcode.MOVE -> layout.read(instr.srcA, multiState)
                     DynamoOpcode.NEW_OBJECT, DynamoOpcode.NEW_INSTANCE -> {
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
                         if (sym != null) IpsccpValue.Const(IpsccpLiteral.RefTagLit(sym)) else IpsccpValue.Overdefined
@@ -532,22 +704,29 @@ class DynamoIpsccpPass(
                     DynamoOpcode.MUL_F64, DynamoOpcode.DIV_F64, DynamoOpcode.REM_F64,
                     DynamoOpcode.NEG_F64, DynamoOpcode.CMP_F64, DynamoOpcode.CONV_I64_F64,
                     DynamoOpcode.CONV_F64_I64, DynamoOpcode.CONV_I32_I64, DynamoOpcode.CONV_I64_I32 ->
-                        evalTypedOp(instr, state)
-                    DynamoOpcode.STR_CONCAT_N -> evalStrConcatN(instr, state)
-                    DynamoOpcode.DYN_CONCAT -> evalDynConcat(instr, state)
-                    DynamoOpcode.GUARD_TYPE -> if (instr.srcA in state.indices) state[instr.srcA] else IpsccpValue.Overdefined
+                        evalTypedOp(instr, layout, multiState)
+                    DynamoOpcode.STR_CONCAT_N -> evalStrConcatN(instr, layout, multiState)
+                    DynamoOpcode.DYN_CONCAT -> evalDynConcat(instr, layout, multiState)
+                    DynamoOpcode.GUARD_TYPE -> layout.read(instr.srcA, multiState)
                     DynamoOpcode.CALL_DIRECT -> {
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex) ?: ""
                         val callee = resolveCallee(sym)
                         if (callee != null) {
                             // Use the solved return lattice only when callee is pure, otherwise keep call.
                             if (callee.effects.isPure) {
-                                outStates[bIdx]?.getOrNull(dst) ?: IpsccpValue.Overdefined
+                                val cIdx = if (dst in 0 until layout.regCount) layout.regToCompact[dst] else -1
+                                if (cIdx >= 0) {
+                                    outStates[bIdx]?.getOrNull(cIdx) ?: IpsccpValue.Overdefined
+                                } else if (dst in 0 until layout.regCount && layout.defCount[dst] <= 1) {
+                                    layout.singleDefLattice[dst]
+                                } else {
+                                    IpsccpValue.Overdefined
+                                }
                             } else {
                                 IpsccpValue.Overdefined
                             }
                         } else {
-                            evalPureIntrinsic(sym, instr.argRegs, state)
+                            evalPureIntrinsic(sym, instr.argRegs, layout, multiState)
                         }
                     }
                     else -> if (dst >= 0) IpsccpValue.Overdefined else null
@@ -557,7 +736,7 @@ class DynamoIpsccpPass(
                 var emitted: DynamoInstruction? = null
                 when (instr.opcode) {
                     DynamoOpcode.BRANCH_IF_TRUE -> {
-                        val truth = truthinessOf(state.getOrNull(instr.srcA))
+                        val truth = truthinessOf(layout.readOrNull(instr.srcA, multiState))
                         if (truth != null) {
                             emitted = DynamoInstruction(
                                 DynamoOpcode.JUMP,
@@ -567,7 +746,7 @@ class DynamoIpsccpPass(
                         }
                     }
                     DynamoOpcode.BRANCH_IF_FALSE -> {
-                        val truth = truthinessOf(state.getOrNull(instr.srcA))
+                        val truth = truthinessOf(layout.readOrNull(instr.srcA, multiState))
                         if (truth != null) {
                             emitted = DynamoInstruction(
                                 DynamoOpcode.JUMP,
@@ -577,7 +756,7 @@ class DynamoIpsccpPass(
                         }
                     }
                     DynamoOpcode.SWITCH_TABLE -> {
-                        val lit = (state.getOrNull(instr.srcA) as? IpsccpValue.Const)?.literal
+                        val lit = (layout.readOrNull(instr.srcA, multiState) as? IpsccpValue.Const)?.literal
                         val keyLong = when (lit) {
                             is IpsccpLiteral.I32Lit -> lit.value.toLong()
                             is IpsccpLiteral.I64Lit -> lit.value
@@ -595,7 +774,7 @@ class DynamoIpsccpPass(
                         }
                     }
                     DynamoOpcode.GUARD_TYPE -> {
-                        val matches = guardMatches(state.getOrNull(instr.srcA), instr.typeArg)
+                        val matches = guardMatches(layout.readOrNull(instr.srcA, multiState), instr.typeArg)
                         if (matches != null && instr.targetBlock >= 0 && instr.falseBlock >= 0) {
                             val chosen = if (matches) instr.targetBlock else instr.falseBlock
                             if (matches && instr.dst >= 0 && instr.dst != instr.srcA) {
@@ -645,8 +824,8 @@ class DynamoIpsccpPass(
                 }
                 outInstrs.add(finalInstr)
 
-                if (dst in state.indices && normalizedEval != null) {
-                    state[dst] = normalizedEval
+                if (dst in 0 until layout.regCount && normalizedEval != null) {
+                    layout.writeRewrite(dst, normalizedEval, multiState)
                 }
             }
             block.copy(instructions = outInstrs)
@@ -697,17 +876,11 @@ class DynamoIpsccpPass(
         is IpsccpLiteral.RefTagLit -> null
     }
 
-    private fun meet(a: IpsccpValue, b: IpsccpValue): IpsccpValue = when {
-        a is IpsccpValue.Top -> b
-        b is IpsccpValue.Top -> a
-        a is IpsccpValue.Overdefined || b is IpsccpValue.Overdefined -> IpsccpValue.Overdefined
-        a is IpsccpValue.Const && b is IpsccpValue.Const -> if (a.literal == b.literal) a else IpsccpValue.Overdefined
-        else -> IpsccpValue.Overdefined
-    }
+    private fun meet(a: IpsccpValue, b: IpsccpValue): IpsccpValue = meetLattice(a, b)
 
-    private fun evalTypedOp(instr: DynamoInstruction, state: Array<IpsccpValue>): IpsccpValue {
-        val a = state.getOrNull(instr.srcA)
-        val b = state.getOrNull(instr.srcB)
+    private fun evalTypedOp(instr: DynamoInstruction, layout: FnRegLayout, multiState: Array<IpsccpValue>): IpsccpValue {
+        val a = layout.readOrNull(instr.srcA, multiState)
+        val b = layout.readOrNull(instr.srcB, multiState)
         if (a is IpsccpValue.Top || (instr.srcB >= 0 && b is IpsccpValue.Top)) {
             return IpsccpValue.Top
         }
@@ -748,10 +921,10 @@ class DynamoIpsccpPass(
         }
     }
 
-    private fun evalStrConcatN(instr: DynamoInstruction, state: Array<IpsccpValue>): IpsccpValue {
+    private fun evalStrConcatN(instr: DynamoInstruction, layout: FnRegLayout, multiState: Array<IpsccpValue>): IpsccpValue {
         val sb = StringBuilder()
         for (reg in instr.argRegs) {
-            when (val v = state.getOrNull(reg)) {
+            when (val v = layout.readOrNull(reg, multiState)) {
                 is IpsccpValue.Top -> return IpsccpValue.Top
                 is IpsccpValue.Overdefined, null -> return IpsccpValue.Overdefined
                 is IpsccpValue.Const -> {
@@ -763,9 +936,9 @@ class DynamoIpsccpPass(
         return IpsccpValue.Const(IpsccpLiteral.StrLit(sb.toString()))
     }
 
-    private fun evalDynConcat(instr: DynamoInstruction, state: Array<IpsccpValue>): IpsccpValue {
-        val a = state.getOrNull(instr.srcA)
-        val b = state.getOrNull(instr.srcB)
+    private fun evalDynConcat(instr: DynamoInstruction, layout: FnRegLayout, multiState: Array<IpsccpValue>): IpsccpValue {
+        val a = layout.readOrNull(instr.srcA, multiState)
+        val b = layout.readOrNull(instr.srcB, multiState)
         if (a is IpsccpValue.Top || b is IpsccpValue.Top) return IpsccpValue.Top
         val sa = (a as? IpsccpValue.Const)?.literal?.let(::literalToStringOrNull) ?: return IpsccpValue.Overdefined
         val sb = (b as? IpsccpValue.Const)?.literal?.let(::literalToStringOrNull) ?: return IpsccpValue.Overdefined
@@ -775,12 +948,13 @@ class DynamoIpsccpPass(
     private fun evalPureIntrinsic(
         name: String,
         argRegs: IntArray,
-        state: Array<IpsccpValue>
+        layout: FnRegLayout,
+        multiState: Array<IpsccpValue>
     ): IpsccpValue {
         if (!intrinsicRegistry.isPure(name)) return IpsccpValue.Overdefined
         val args = ArrayList<Any?>(argRegs.size)
         for (r in argRegs) {
-            when (val v = state.getOrNull(r)) {
+            when (val v = layout.readOrNull(r, multiState)) {
                 is IpsccpValue.Top -> return IpsccpValue.Top
                 is IpsccpValue.Overdefined, null -> return IpsccpValue.Overdefined
                 is IpsccpValue.Const -> {
@@ -905,5 +1079,6 @@ class DynamoIpsccpPass(
 
     private companion object {
         private val NON_SCALAR = Any()
+        private val EMPTY_IPSCCP_ARRAY = emptyArray<IpsccpValue>()
     }
 }

@@ -68,53 +68,70 @@ internal actual class InterpreterThreadLocal<T : Any> actual constructor(
     }
 }
 
-internal actual class InterpreterConcurrentMap<K : Any, V : Any> actual constructor() {
-    private val mapRef = AtomicReference<Map<K, V>>(emptyMap())
+@ThreadLocal
+private object InterpreterLockThreadToken {
+    val token = Any()
+}
 
-    actual operator fun get(key: K): V? = mapRef.load()[key]
+private class InterpreterReentrantSpinLock {
+    private val owner = AtomicReference<Any?>(null)
+    private var depth = 0
+
+    inline fun <T> withLock(block: () -> T): T {
+        val self = InterpreterLockThreadToken.token
+        if (owner.load() === self) {
+            depth++
+            return try {
+                block()
+            } finally {
+                depth--
+            }
+        }
+        while (!owner.compareAndSet(null, self)) {
+            // brief spin until lock released
+        }
+        depth = 1
+        return try {
+            block()
+        } finally {
+            depth = 0
+            owner.store(null)
+        }
+    }
+}
+
+internal actual class InterpreterConcurrentMap<K : Any, V : Any> actual constructor() {
+    private val lock = InterpreterReentrantSpinLock()
+    private val backing = LinkedHashMap<K, V>()
+
+    actual operator fun get(key: K): V? = lock.withLock { backing[key] }
 
     actual operator fun set(key: K, value: V) {
-        while (true) {
-            val current = mapRef.load()
-            val next = LinkedHashMap(current)
-            next[key] = value
-            if (mapRef.compareAndSet(current, next)) return
+        lock.withLock { backing[key] = value }
+    }
+
+    actual fun putIfAbsent(key: K, value: V): V? = lock.withLock {
+        val existing = backing[key]
+        if (existing != null) {
+            existing
+        } else {
+            backing[key] = value
+            null
         }
     }
 
-    actual fun putIfAbsent(key: K, value: V): V? {
-        while (true) {
-            val current = mapRef.load()
-            val existing = current[key]
-            if (existing != null) return existing
-            val next = LinkedHashMap(current)
-            next[key] = value
-            if (mapRef.compareAndSet(current, next)) return null
-        }
-    }
+    actual fun remove(key: K): V? = lock.withLock { backing.remove(key) }
 
-    actual fun remove(key: K): V? {
-        while (true) {
-            val current = mapRef.load()
-            val prev = current[key] ?: return null
-            val next = LinkedHashMap(current)
-            next.remove(key)
-            if (mapRef.compareAndSet(current, next)) return prev
-        }
-    }
-
-    actual fun removeIfSame(key: K, expected: V): Boolean {
-        while (true) {
-            val current = mapRef.load()
-            val existing = current[key]
-            if (existing !== expected) return false
-            val next = LinkedHashMap(current)
-            next.remove(key)
-            if (mapRef.compareAndSet(current, next)) return true
+    actual fun removeIfSame(key: K, expected: V): Boolean = lock.withLock {
+        if (backing[key] !== expected) {
+            false
+        } else {
+            backing.remove(key)
+            true
         }
     }
 
     actual fun clear() {
-        mapRef.store(emptyMap())
+        lock.withLock { backing.clear() }
     }
 }

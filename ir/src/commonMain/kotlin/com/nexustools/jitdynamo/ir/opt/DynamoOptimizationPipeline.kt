@@ -75,6 +75,7 @@ class DynamoOptimizationPipeline(
         }
 
         val analysisCache = FunctionAnalysisCache()
+        val effectSummaryCache = EffectSummaryCache()
         var current = module
         var rounds = 0
         var blocksSimplified = 0
@@ -138,7 +139,7 @@ class DynamoOptimizationPipeline(
             }
 
             // 1. Effect analysis
-            val afterEffects = effectAnalyzer.analyzeModule(current)
+            val afterEffects = effectAnalyzer.analyzeModule(current, effectSummaryCache)
             if (afterEffects !== current) {
                 current = afterEffects
                 roundChanged = true
@@ -299,20 +300,23 @@ class DynamoOptimizationPipeline(
         return current
     }
 
-    fun optimizeFunction(fn: DynamoFunctionDecl): DynamoFunctionDecl {
+    fun optimizeFunction(fn: DynamoFunctionDecl, optimizeNested: Boolean = true): DynamoFunctionDecl {
         if (fn.blocks.isEmpty() || (level == DynamoOptimizationLevel.O0 && passesByPhase.isEmpty())) {
             if (level == DynamoOptimizationLevel.O0 && passesByPhase.isEmpty()) {
                 lastStats = DynamoOptimizationStats()
             }
             return fn
         }
+        val stripNested = !optimizeNested && fn.nestedFunctions.isNotEmpty()
+        val targetFn = if (stripNested) fn.copy(nestedFunctions = emptyList()) else fn
         val synthetic = DynamoModule(
-            name = "__single_fn_${fn.id}",
-            functions = listOf(fn),
-            exports = listOf(fn.id)
+            name = "__single_fn_${targetFn.id}",
+            functions = listOf(targetFn),
+            exports = listOf(targetFn.id)
         )
         val optimized = optimizeModule(synthetic)
-        return optimized.functions.firstOrNull { it.id == fn.id } ?: optimized.functions.firstOrNull() ?: fn
+        val optFn = optimized.functions.firstOrNull { it.id == targetFn.id } ?: optimized.functions.firstOrNull() ?: targetFn
+        return if (stripNested) optFn.copy(nestedFunctions = fn.nestedFunctions) else optFn
     }
 
     private fun runCustomPhase(
@@ -326,7 +330,15 @@ class DynamoOptimizationPipeline(
         var reuseConstants = cachedConstants
         var anyChanged = false
         for (pass in passes) {
-            val context = buildPassContext(current, analysisCache, reuseConstants)
+            val context = if (pass.requiresAnalysisContext) {
+                buildPassContext(current, analysisCache, reuseConstants)
+            } else {
+                DynamoOptimizationPassContext(
+                    module = current,
+                    level = level,
+                    intrinsics = intrinsicRegistry
+                )
+            }
             val next = pass.optimize(current, context)
             if (next !== current) {
                 current = next

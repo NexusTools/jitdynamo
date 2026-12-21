@@ -2,6 +2,7 @@ package com.nexustools.jitdynamo.native
 
 import com.nexustools.jitdynamo.interpreter.DynamoInterpretedFunction
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
+import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
 import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
@@ -45,7 +46,8 @@ class NativeCompiledFunction internal constructor(
     private val classHierarchy: NativeClassHierarchyTable? = moduleCompileContext?.classHierarchy,
     private val directCallTable: CArrayPointer<LongVar>? = null,
     private val moduleCalleeSlot: Int = -1,
-    private val ownerSlab: NativeCodeSlab? = null
+    private val ownerSlab: NativeCodeSlab? = null,
+    private val moduleAlreadyOptimized: Boolean = true
 ) : DynamoCompiledFunction, AutoCloseable {
 
     private class NativeState(
@@ -65,8 +67,19 @@ class NativeCompiledFunction internal constructor(
     }
 
     private val nativeState = AtomicReference<NativeState?>(null)
-    private val compileAndPoolLock = NativeConditionLock()
+    private val compileAndPoolLockRef = AtomicReference<NativeConditionLock?>(null)
     private val contextPool = ArrayList<NativeExecutionContext>()
+
+    private fun getOrCreateCompileAndPoolLock(): NativeConditionLock {
+        compileAndPoolLockRef.load()?.let { return it }
+        val created = NativeConditionLock()
+        return if (compileAndPoolLockRef.compareAndSet(null, created)) {
+            created
+        } else {
+            created.close()
+            compileAndPoolLockRef.load() ?: created
+        }
+    }
     private val allContexts = ArrayList<NativeExecutionContext>()
     private val closedFlag = AtomicInt(0)
     private val reclaimedFlag = AtomicInt(0)
@@ -112,7 +125,7 @@ class NativeCompiledFunction internal constructor(
         }
         if (nativeState.load() != null) return
 
-        compileAndPoolLock.withLock {
+        getOrCreateCompileAndPoolLock().withLock {
             if (closedFlag.load() != 0) {
                 throw DynamoException(null, "NativeCompiledFunction '${declaration.name}' has been closed")
             }
@@ -120,7 +133,8 @@ class NativeCompiledFunction internal constructor(
 
             val unit = try {
                 if (moduleCompileContext != null) {
-                    compiler.compileOptimized(declaration, moduleCompileContext)
+                    val fnToEmit = if (moduleAlreadyOptimized) declaration else compiler.optimizeFunction(declaration, optimizeNested = false)
+                    compiler.compileOptimized(fnToEmit, moduleCompileContext, originalFunction = declaration)
                 } else {
                     compiler.compile(declaration)
                 }
@@ -167,7 +181,7 @@ class NativeCompiledFunction internal constructor(
             val state = NativeState(unit, standaloneMem, slabSlice, meta, metaRef)
             nativeState.store(state)
 
-            if (directCallTable != null && moduleCalleeSlot >= 0) {
+            if (directCallTable != null && moduleCalleeSlot >= 0 && moduleAlreadyOptimized) {
                 val baseIdx = moduleCalleeSlot * NativeFrameLayout.DIRECT_CALL_ENTRY_STRIDE_SLOTS
                 directCallTable[baseIdx + 1] = metaRef.asCPointer().toLong()
                 // Full atomic seq_cst fence orders metaRef visibility before publishing fnPtr for ARM64 LDAR.
@@ -180,6 +194,7 @@ class NativeCompiledFunction internal constructor(
     internal fun tryPromoteToNative() {
         if (nativeState.load() != null || closedFlag.load() != 0 || promotionFailed.load() != 0) return
         if (policy.forceTier == DynamoExecutionTier.INTERPRETER) return
+        if (!moduleAlreadyOptimized && invocationCount <= 1L && declaration.blocks.sumOf { it.instructions.size } > 2000) return
         try {
             compileNativeNow(deferSlabSeal = false)
         } catch (e: Error) {
@@ -322,7 +337,7 @@ class NativeCompiledFunction internal constructor(
     }
 
     private fun acquireContext(state: NativeState): NativeExecutionContext {
-        compileAndPoolLock.withLock {
+        getOrCreateCompileAndPoolLock().withLock {
             if (contextPool.isNotEmpty()) {
                 return contextPool.removeAt(contextPool.lastIndex)
             }
@@ -343,7 +358,7 @@ class NativeCompiledFunction internal constructor(
                 executor
             }
         )
-        val closedDuringAlloc = compileAndPoolLock.withLock {
+        val closedDuringAlloc = getOrCreateCompileAndPoolLock().withLock {
             if (reclaimedFlag.load() != 0) {
                 true
             } else {
@@ -359,7 +374,7 @@ class NativeCompiledFunction internal constructor(
     }
 
     private fun releaseContext(ctx: NativeExecutionContext) {
-        val closeImmediately = compileAndPoolLock.withLock {
+        val closeImmediately = getOrCreateCompileAndPoolLock().withLock {
             if (closedFlag.load() != 0) {
                 allContexts.remove(ctx)
                 true
@@ -400,7 +415,15 @@ class NativeCompiledFunction internal constructor(
     }
 
     private fun reclaimResources() {
-        val contextsSnapshot = compileAndPoolLock.withLock {
+        val lock = compileAndPoolLockRef.load()
+        if (lock == null) {
+            reclaimedFlag.store(1)
+            for (ic in icSlots) {
+                ic.reset()
+            }
+            return
+        }
+        val contextsSnapshot = lock.withLock {
             reclaimedFlag.store(1)
             val snapshot = allContexts.toList()
             allContexts.clear()
@@ -419,7 +442,7 @@ class NativeCompiledFunction internal constructor(
             state.meta.close()
             state.metaRef.dispose()
         }
-        compileAndPoolLock.close()
+        lock.close()
     }
 
     private companion object {

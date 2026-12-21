@@ -26,7 +26,7 @@ private sealed class GvnExprKey {
     data class GetFieldKey(val objVn: Int, val field: String, val epoch: Int) : GvnExprKey()
 }
 
-private data class GvnAvail(val reg: Int, val vn: Int)
+private data class GvnAvail(val reg: Int, val vn: Int, val regVnAtInsert: Int)
 
 private data class TypedGvnKey(val key: GvnExprKey, val narrowDstType: DynamoType?)
 
@@ -373,26 +373,73 @@ class DynamoGvnCsePass {
             return region
         }
 
+        val regVn = IntArray(fn.registerCount) { nextVn++ }
+        val exprMap = HashMap<TypedGvnKey, GvnAvail>()
+        val fieldEpochs = HashMap<String, Int>()
+        val vnUndoReg = ArrayList<Int>(256)
+        val vnUndoVal = ArrayList<Int>(256)
+        val exprUndoKey = ArrayList<TypedGvnKey>(256)
+        val exprUndoVal = ArrayList<GvnAvail?>(256)
+        val fieldUndoKey = ArrayList<String>(64)
+        val fieldUndoVal = ArrayList<Int?>(64)
+
+        fun setRegVn(r: Int, v: Int) {
+            if (r !in regVn.indices) return
+            val prev = regVn[r]
+            if (prev != v) {
+                vnUndoReg.add(r)
+                vnUndoVal.add(prev)
+                regVn[r] = v
+            }
+        }
+
+        fun putExpr(k: TypedGvnKey, v: GvnAvail) {
+            val prev = exprMap.put(k, v)
+            exprUndoKey.add(k)
+            exprUndoVal.add(prev)
+        }
+
+        fun bumpFieldEpoch(sym: String) {
+            val prev = fieldEpochs[sym]
+            fieldEpochs[sym] = (prev ?: 0) + 1
+            fieldUndoKey.add(sym)
+            fieldUndoVal.add(prev)
+        }
+
+        fun unwind(vnMark: Int, exprMark: Int, fieldMark: Int) {
+            while (vnUndoReg.size > vnMark) {
+                val r = vnUndoReg.removeAt(vnUndoReg.lastIndex)
+                val v = vnUndoVal.removeAt(vnUndoVal.lastIndex)
+                regVn[r] = v
+            }
+            while (exprUndoKey.size > exprMark) {
+                val k = exprUndoKey.removeAt(exprUndoKey.lastIndex)
+                val prev = exprUndoVal.removeAt(exprUndoVal.lastIndex)
+                if (prev == null) exprMap.remove(k) else exprMap[k] = prev
+            }
+            while (fieldUndoKey.size > fieldMark) {
+                val k = fieldUndoKey.removeAt(fieldUndoKey.lastIndex)
+                val prev = fieldUndoVal.removeAt(fieldUndoVal.lastIndex)
+                if (prev == null) fieldEpochs.remove(k) else fieldEpochs[k] = prev
+            }
+        }
+
         fun visit(
             b: Int,
-            incomingVn: IntArray,
-            incomingExprs: Map<TypedGvnKey, GvnAvail>,
             inStaticEpoch: Int,
-            inFieldEpochs: Map<String, Int>,
             inWildcardFieldEpoch: Int
         ) {
-            val regVn = incomingVn.copyOf()
-            val exprMap = LinkedHashMap<TypedGvnKey, GvnAvail>(incomingExprs)
+            val vnMark = vnUndoReg.size
+            val exprMark = exprUndoKey.size
+            val fieldMark = fieldUndoKey.size
             var staticEpoch = inStaticEpoch
             var wildcardFieldEpoch = inWildcardFieldEpoch
-            val fieldEpochs = HashMap(inFieldEpochs)
 
             // At join points / loop headers or exception handler entries, invalidate any register/epoch clobbered along intervening or protected paths.
             var clobbered: HashSet<Int>? = null
             if (b != 0 && dom.preds[b].size > 1) {
                 val idomB = dom.idom[b]
                 val intervening = collectInterveningRegion(b, idomB)
-                // Also account for instructions inside loop header `b` itself if `b` is a loop header!
                 val isLoopHeader = dom.preds[b].any { dom.dominates(b, it) }
                 val toCheck = if (isLoopHeader) intervening + b else intervening
                 val set = HashSet<Int>()
@@ -425,33 +472,30 @@ class DynamoGvnCsePass {
             val allClobbered = clobbered
             if (allClobbered != null && allClobbered.isNotEmpty()) {
                 for (r in allClobbered) {
-                    if (r in regVn.indices) regVn[r] = nextVn++
-                }
-                val iter = exprMap.entries.iterator()
-                while (iter.hasNext()) {
-                    val avail = iter.next().value
-                    if (avail.reg in allClobbered) iter.remove()
+                    if (r in regVn.indices) setRegVn(r, nextVn++)
                 }
             }
             for (region in fn.tryRegions) {
                 if (region.catchBlock == b && region.catchReg in regVn.indices) {
-                    regVn[region.catchReg] = nextVn++
+                    setRegVn(region.catchReg, nextVn++)
                 }
             }
 
-            // Snapshot entry state for any dominator child entered via exception edges (not end-of-block fallthrough).
-            val hasExceptionalChild = dom.domChildren[b].any { isExceptionalDomChild(b, it) }
-            val entryRegVn = if (hasExceptionalChild) regVn.copyOf() else null
-            val entryExprMap = if (hasExceptionalChild) HashMap(exprMap) else null
-            val entryStaticEpoch = staticEpoch
-            val entryFieldEpochs = if (hasExceptionalChild) HashMap(fieldEpochs) else null
-            val entryWildcardFieldEpoch = wildcardFieldEpoch
+            // Visit exceptional dominator children against b's exact entry state (zero snapshot copies).
+            val children = dom.domChildren[b]
+            for (ci in 0 until children.size) {
+                val child = children[ci]
+                if (isExceptionalDomChild(b, child)) {
+                    visit(child, staticEpoch, wildcardFieldEpoch)
+                }
+            }
 
             // Local block constants only CSE within the same block to avoid extending cheap immediate lifetimes across blocks.
             val localConstMap = HashMap<TypedGvnKey, GvnAvail>()
 
             val block = fn.blocks[b]
             val outInstrs = ArrayList<DynamoInstruction>(block.instructions.size)
+            var blockChanged = false
 
             for (instr in block.instructions) {
                 // Update memory epochs on writes/calls.
@@ -470,7 +514,7 @@ class DynamoGvnCsePass {
                     DynamoOpcode.SET_FIELD, DynamoOpcode.SET_PROP_IC, DynamoOpcode.DELETE_PROP -> {
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
                         if (sym != null) {
-                            fieldEpochs[sym] = (fieldEpochs[sym] ?: 0) + 1
+                            bumpFieldEpoch(sym)
                         } else {
                             wildcardFieldEpoch++
                         }
@@ -482,11 +526,12 @@ class DynamoGvnCsePass {
                     outInstrs.add(instr)
                     val dstNarrow = narrowGvnTag(fn.registerTypes.getOrNull(instr.dst))
                     val srcType = fn.registerTypes.getOrNull(instr.srcA)
-                    regVn[instr.dst] = if (dstNarrow == null || dstNarrow == srcType) {
+                    val next = if (dstNarrow == null || dstNarrow == srcType) {
                         regVn[instr.srcA]
                     } else {
                         nextVn++
                     }
+                    setRegVn(instr.dst, next)
                     continue
                 }
 
@@ -507,19 +552,19 @@ class DynamoGvnCsePass {
                 }
 
                 val isLocalOnlyConst = baseKey is GvnExprKey.ConstIntKey || baseKey is GvnExprKey.ConstDoubleKey || baseKey is GvnExprKey.ConstBoolKey
-                val lookupTable = if (isLocalOnlyConst) localConstMap else exprMap
 
                 if (typedKey != null && instr.dst >= 0) {
-                    val avail = lookupTable[typedKey]
-                    if (avail != null && avail.reg in regVn.indices && regVn[avail.reg] == avail.vn) {
+                    val avail = if (isLocalOnlyConst) localConstMap[typedKey] else exprMap[typedKey]
+                    if (avail != null && avail.reg in regVn.indices && regVn[avail.reg] == avail.vn && regVn[avail.reg] == avail.regVnAtInsert) {
                         if (avail.reg == instr.dst) {
                             outInstrs.add(DynamoInstruction(DynamoOpcode.NOP, line = instr.line))
                         } else {
                             outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = avail.reg, line = instr.line))
                             gvnMovesEmitted++
                         }
-                        regVn[instr.dst] = avail.vn
+                        setRegVn(instr.dst, avail.vn)
                         changed = true
+                        blockChanged = true
                         continue
                     }
                 }
@@ -527,26 +572,30 @@ class DynamoGvnCsePass {
                 outInstrs.add(instr)
                 if (instr.dst in regVn.indices) {
                     val freshVn = nextVn++
-                    regVn[instr.dst] = freshVn
+                    setRegVn(instr.dst, freshVn)
                     if (typedKey != null) {
-                        lookupTable[typedKey] = GvnAvail(instr.dst, freshVn)
+                        val avail = GvnAvail(instr.dst, freshVn, freshVn)
+                        if (isLocalOnlyConst) {
+                            localConstMap[typedKey] = avail
+                        } else {
+                            putExpr(typedKey, avail)
+                        }
                     }
                 }
             }
 
-            outBlocks[b] = block.copy(instructions = outInstrs)
-            for (child in dom.domChildren[b]) {
-                if (entryRegVn != null && isExceptionalDomChild(b, child)) {
-                    visit(child, entryRegVn, entryExprMap!!, entryStaticEpoch, entryFieldEpochs!!, entryWildcardFieldEpoch)
-                } else {
-                    visit(child, regVn, exprMap, staticEpoch, fieldEpochs, wildcardFieldEpoch)
+            outBlocks[b] = if (blockChanged) block.copy(instructions = outInstrs) else block
+            for (ci in 0 until children.size) {
+                val child = children[ci]
+                if (!isExceptionalDomChild(b, child)) {
+                    visit(child, staticEpoch, wildcardFieldEpoch)
                 }
             }
+            unwind(vnMark, exprMark, fieldMark)
         }
 
         if (dom.reachable.isNotEmpty() && dom.reachable[0]) {
-            val initVns = IntArray(fn.registerCount) { nextVn++ }
-            visit(0, initVns, emptyMap(), 0, emptyMap(), 0)
+            visit(0, 0, 0)
         }
 
         return if (!changed) fn to 0 else fn.copy(blocks = outBlocks) to gvnMovesEmitted

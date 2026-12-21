@@ -81,11 +81,39 @@ class DynamoLivenessAnalyzer {
             return Array(blockCount) { LongArray(0) } to Array(blockCount) { LongArray(0) }
         }
 
+        if (blockCount == 1) {
+            val use = LongArray(words)
+            val def = LongArray(words)
+            for (region in fn.tryRegions) {
+                val cReg = region.catchReg
+                if (cReg in 0 until regCount && region.catchBlock == 0) {
+                    setBit(def, cReg)
+                }
+            }
+            val instrs = fn.blocks[0].instructions
+            for (i in 0 until instrs.size) {
+                val instr = instrs[i]
+                instr.forEachReadReg { r ->
+                    if (r in 0 until regCount && !testBit(def, r)) {
+                        setBit(use, r)
+                    }
+                }
+                val dst = instr.dst
+                if (dst in 0 until regCount) {
+                    setBit(def, dst)
+                }
+            }
+            return arrayOf(use) to arrayOf(LongArray(words))
+        }
+
         val useSets = Array(blockCount) { LongArray(words) }
         val defSets = Array(blockCount) { LongArray(words) }
         val successors = Array(blockCount) { ArrayList<Int>(4) }
+        val preds = Array(blockCount) { ArrayList<Int>(4) }
+        val seenStamp = IntArray(blockCount)
+        var stamp = 0
 
-        for (b in fn.blocks.indices) {
+        for (b in 0 until blockCount) {
             val block = fn.blocks[b]
             val use = useSets[b]
             val def = defSets[b]
@@ -97,7 +125,9 @@ class DynamoLivenessAnalyzer {
                 }
             }
 
-            for (instr in block.instructions) {
+            val instrs = block.instructions
+            for (i in 0 until instrs.size) {
+                val instr = instrs[i]
                 instr.forEachReadReg { r ->
                     if (r in 0 until regCount && !testBit(def, r)) {
                         setBit(use, r)
@@ -110,18 +140,27 @@ class DynamoLivenessAnalyzer {
             }
 
             val succ = successors[b]
+            stamp++
             block.terminatorOrNull()?.forEachSuccessor { s ->
-                if (s in 0 until blockCount && s !in succ) {
+                if (s in 0 until blockCount && seenStamp[s] != stamp) {
+                    seenStamp[s] = stamp
                     succ.add(s)
+                    preds[s].add(b)
                 }
             }
             for (region in fn.tryRegions) {
                 if (b in region.tryStartBlock..region.tryEndBlock) {
-                    if (region.catchBlock in 0 until blockCount && region.catchBlock !in succ) {
-                        succ.add(region.catchBlock)
+                    val cb = region.catchBlock
+                    if (cb in 0 until blockCount && seenStamp[cb] != stamp) {
+                        seenStamp[cb] = stamp
+                        succ.add(cb)
+                        preds[cb].add(b)
                     }
-                    if (region.finallyBlock in 0 until blockCount && region.finallyBlock !in succ) {
-                        succ.add(region.finallyBlock)
+                    val fb = region.finallyBlock
+                    if (fb in 0 until blockCount && seenStamp[fb] != stamp) {
+                        seenStamp[fb] = stamp
+                        succ.add(fb)
+                        preds[fb].add(b)
                     }
                 }
             }
@@ -132,36 +171,64 @@ class DynamoLivenessAnalyzer {
         val scratchOut = LongArray(words)
         val scratchIn = LongArray(words)
 
-        var changed = true
-        while (changed) {
-            changed = false
-            for (b in blockCount - 1 downTo 0) {
-                scratchOut.fill(0L)
-                for (s in successors[b]) {
-                    val sIn = liveIn[s]
-                    for (w in 0 until words) {
-                        scratchOut[w] = scratchOut[w] or sIn[w]
+        val queue = IntArray(blockCount)
+        val inQueue = BooleanArray(blockCount)
+        var head = 0
+        var tail = 0
+        for (b in blockCount - 1 downTo 0) {
+            queue[tail++] = b
+            inQueue[b] = true
+        }
+        val countInit = tail
+        tail = 0
+        var count = countInit
+
+        while (count > 0) {
+            val b = queue[head++]
+            if (head == blockCount) head = 0
+            count--
+            inQueue[b] = false
+
+            scratchOut.fill(0L)
+            val succ = successors[b]
+            for (i in 0 until succ.size) {
+                val sIn = liveIn[succ[i]]
+                for (w in 0 until words) {
+                    scratchOut[w] = scratchOut[w] or sIn[w]
+                }
+            }
+            val useB = useSets[b]
+            val defB = defSets[b]
+            for (w in 0 until words) {
+                scratchIn[w] = useB[w] or (scratchOut[w] and defB[w].inv())
+            }
+            val curOut = liveOut[b]
+            val curIn = liveIn[b]
+            var inDiff = false
+            var outDiff = false
+            for (w in 0 until words) {
+                if (scratchOut[w] != curOut[w]) {
+                    curOut[w] = scratchOut[w]
+                    outDiff = true
+                }
+                if (scratchIn[w] != curIn[w]) {
+                    curIn[w] = scratchIn[w]
+                    inDiff = true
+                }
+            }
+            if (inDiff) {
+                val pList = preds[b]
+                for (i in 0 until pList.size) {
+                    val p = pList[i]
+                    if (!inQueue[p]) {
+                        queue[tail++] = p
+                        if (tail == blockCount) tail = 0
+                        count++
+                        inQueue[p] = true
                     }
                 }
-                val useB = useSets[b]
-                val defB = defSets[b]
-                for (w in 0 until words) {
-                    scratchIn[w] = useB[w] or (scratchOut[w] and defB[w].inv())
-                }
-                val curOut = liveOut[b]
-                val curIn = liveIn[b]
-                var diff = false
-                for (w in 0 until words) {
-                    if (scratchOut[w] != curOut[w] || scratchIn[w] != curIn[w]) {
-                        diff = true
-                        break
-                    }
-                }
-                if (diff) {
-                    scratchOut.copyInto(curOut)
-                    scratchIn.copyInto(curIn)
-                    changed = true
-                }
+            } else if (outDiff) {
+                // Only liveOut changed; predecessors depend on liveIn, so nothing to enqueue.
             }
         }
 
