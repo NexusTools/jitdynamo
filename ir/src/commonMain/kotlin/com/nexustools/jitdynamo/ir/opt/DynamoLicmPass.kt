@@ -4,6 +4,7 @@ import com.nexustools.jitdynamo.ir.DynamoBasicBlock
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoLivenessAnalyzer
+import com.nexustools.jitdynamo.ir.DynamoMemoryFlags
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 
@@ -65,6 +66,8 @@ class DynamoLicmPass {
         val tryRegions = current.tryRegions.toMutableList()
         var changed = false
         var hoistedCount = 0
+        var cachedDom: DynamoCfgDomTree? = analysisCache?.domTree(current)
+        var cachedLiveIn: Array<LongArray>? = null
 
         for (loop in loops) {
             val header = loop.header
@@ -72,10 +75,8 @@ class DynamoLicmPass {
             val body = loop.body
 
             // Find all outside predecessors of header.
-            val currentDom = if (!changed && analysisCache != null) {
-                analysisCache.domTree(current)
-            } else {
-                DynamoCfgDomTree(current.copy(blocks = blocks, tryRegions = tryRegions))
+            val currentDom = cachedDom ?: DynamoCfgDomTree(current.copy(blocks = blocks, tryRegions = tryRegions)).also {
+                cachedDom = it
             }
             val outsidePreds = currentDom.preds[header].filter { it !in body }
             if (outsidePreds.isEmpty()) continue
@@ -86,9 +87,11 @@ class DynamoLicmPass {
             var loopClobbersAllFields = false
             var loopClobbersAllStatics = false
             var loopClobbersAllEnvs = false
+            var loopClobbersAllMem = false
             val storedFields = HashSet<String>()
             val storedStatics = HashSet<String>()
             val storedEnvs = HashSet<String>()
+            val storedMemRegions = HashSet<Long>()
 
             for (b in body) {
                 val block = blocks[b]
@@ -113,6 +116,14 @@ class DynamoLicmPass {
                             val sym = current.constantPool.symbols.getOrNull(ins.symbolIndex)
                             if (sym != null) storedEnvs.add(sym) else loopClobbersAllEnvs = true
                         }
+                        DynamoOpcode.MEM_STORE_F64, DynamoOpcode.MEM_STORE_I32,
+                        DynamoOpcode.MEM_STORE_I64, DynamoOpcode.MEM_STORE_U8 -> {
+                            val region = DynamoMemoryFlags.regionId(ins.immLong)
+                            if (region != 0L) storedMemRegions.add(region) else loopClobbersAllMem = true
+                        }
+                        DynamoOpcode.MEM_COPY, DynamoOpcode.MEM_FILL -> {
+                            loopClobbersAllMem = true
+                        }
                         DynamoOpcode.CALL_DIRECT -> {
                             val sym = current.constantPool.symbols.getOrNull(ins.symbolIndex) ?: ""
                             val callee = resolveCallee(sym)
@@ -121,14 +132,17 @@ class DynamoLicmPass {
                                 loopClobbersAllFields = true
                                 loopClobbersAllStatics = true
                                 loopClobbersAllEnvs = true
+                                loopClobbersAllMem = true
                             }
                         }
                         DynamoOpcode.CALL_VIRTUAL, DynamoOpcode.CALL_METHOD_IC, DynamoOpcode.CALL_DYNAMIC,
-                        DynamoOpcode.CONSTRUCT, DynamoOpcode.NEW_INSTANCE, DynamoOpcode.AWAIT, DynamoOpcode.YIELD -> {
+                        DynamoOpcode.CONSTRUCT, DynamoOpcode.NEW_INSTANCE, DynamoOpcode.HOST_SYSCALL,
+                        DynamoOpcode.AWAIT, DynamoOpcode.YIELD -> {
                             loopHasCall = true
                             loopClobbersAllFields = true
                             loopClobbersAllStatics = true
                             loopClobbersAllEnvs = true
+                            loopClobbersAllMem = true
                         }
                         else -> Unit
                     }
@@ -140,9 +154,10 @@ class DynamoLicmPass {
                 }
             }
 
-            val liveInHeaderBits = livenessAnalyzer.computeBlockLivenessBitsets(
-                current.copy(blocks = blocks, tryRegions = tryRegions)
-            ).first[header]
+            val liveInAll = cachedLiveIn ?: livenessAnalyzer.computeBlockLivenessBitsets(
+                if (!changed) current else current.copy(blocks = blocks, tryRegions = tryRegions)
+            ).first.also { cachedLiveIn = it }
+            val liveInHeaderBits = liveInAll[header]
 
             // Find exit blocks inside the loop (blocks in body that jump to a block outside body).
             val exitDomBlocks = body.filter { b -> blocks[b].allSuccessorIds().any { it !in body } }
@@ -151,11 +166,16 @@ class DynamoLicmPass {
             val invariantRegs = HashSet<Int>()
             val toHoist = ArrayList<Triple<Int, Int, DynamoInstruction>>() // (blockId, instrIdx, instr)
             val bodyRpo = currentDom.rpo.filter { it in body }
+            val dominatesExitsByBlock = BooleanArray(blocks.size)
+            for (b in bodyRpo) {
+                dominatesExitsByBlock[b] = exitDomBlocks.all { exitB -> currentDom.dominates(b, exitB) }
+            }
 
             var foundNew = true
             while (foundNew) {
                 foundNew = false
                 for (b in bodyRpo) {
+                    val dominatesExits = dominatesExitsByBlock[b]
                     val instrs = blocks[b].instructions
                     for (idx in instrs.indices) {
                         val ins = instrs[idx]
@@ -176,7 +196,6 @@ class DynamoLicmPass {
                         }
                         if (!inputsInvariant) continue
 
-                        val dominatesExits = exitDomBlocks.all { exitB -> currentDom.dominates(b, exitB) }
                         val safe = isSafeToHoist(
                             ins = ins,
                             fn = current,
@@ -185,9 +204,11 @@ class DynamoLicmPass {
                             loopClobbersAllFields = loopClobbersAllFields,
                             loopClobbersAllStatics = loopClobbersAllStatics,
                             loopClobbersAllEnvs = loopClobbersAllEnvs,
+                            loopClobbersAllMem = loopClobbersAllMem,
                             storedFields = storedFields,
                             storedStatics = storedStatics,
                             storedEnvs = storedEnvs,
+                            storedMemRegions = storedMemRegions,
                             resolveCallee = resolveCallee
                         )
                         if (safe) {
@@ -245,6 +266,8 @@ class DynamoLicmPass {
             }
             changed = true
             hoistedCount += toHoist.size
+            cachedDom = null
+            cachedLiveIn = null
         }
 
         return if (!changed) fn to 0 else current.copy(blocks = blocks, tryRegions = tryRegions) to hoistedCount
@@ -258,9 +281,11 @@ class DynamoLicmPass {
         loopClobbersAllFields: Boolean,
         loopClobbersAllStatics: Boolean,
         loopClobbersAllEnvs: Boolean,
+        loopClobbersAllMem: Boolean,
         storedFields: Set<String>,
         storedStatics: Set<String>,
         storedEnvs: Set<String>,
+        storedMemRegions: Set<Long>,
         resolveCallee: (String) -> DynamoFunctionDecl?
     ): Boolean = when (ins.opcode) {
         DynamoOpcode.CONST_I32,
@@ -296,10 +321,62 @@ class DynamoLicmPass {
         DynamoOpcode.CONV_F64_I64,
         DynamoOpcode.CONV_I32_I64,
         DynamoOpcode.CONV_I64_I32,
+        DynamoOpcode.ADD_I32,
+        DynamoOpcode.SUB_I32,
+        DynamoOpcode.MUL_I32,
+        DynamoOpcode.NEG_I32,
+        DynamoOpcode.AND_I32,
+        DynamoOpcode.OR_I32,
+        DynamoOpcode.XOR_I32,
+        DynamoOpcode.SHL_I32,
+        DynamoOpcode.SHR_I32,
+        DynamoOpcode.USHR_I32,
+        DynamoOpcode.CMP_I32,
+        DynamoOpcode.CONV_I32_F64,
+        DynamoOpcode.CONV_F64_I32,
+        DynamoOpcode.F64_TO_BITS_I64,
+        DynamoOpcode.I64_BITS_TO_F64,
+        DynamoOpcode.SELECT_I32,
+        DynamoOpcode.SELECT_I64,
+        DynamoOpcode.SELECT_F64,
+        DynamoOpcode.SQRT_F64,
+        DynamoOpcode.ABS_F64,
+        DynamoOpcode.MIN_F64,
+        DynamoOpcode.MAX_F64,
+        DynamoOpcode.FLOOR_F64,
+        DynamoOpcode.CEIL_F64,
+        DynamoOpcode.TRUNC_F64,
+        DynamoOpcode.COPYSIGN_F64,
+        DynamoOpcode.FMA_F64,
+        DynamoOpcode.EXP_F64,
+        DynamoOpcode.EXPM1_F64,
+        DynamoOpcode.LOG_F64,
+        DynamoOpcode.LOG1P_F64,
+        DynamoOpcode.POW_F64,
+        DynamoOpcode.SIN_F64,
+        DynamoOpcode.COS_F64,
+        DynamoOpcode.TANH_F64,
+        DynamoOpcode.SINH_F64,
+        DynamoOpcode.COSH_F64,
+        DynamoOpcode.ATAN2_F64,
+        DynamoOpcode.ERF_F64,
+        DynamoOpcode.HYPOT_F64,
         DynamoOpcode.STR_CONCAT_N,
         DynamoOpcode.MOVE -> true
 
-        DynamoOpcode.DIV_I64, DynamoOpcode.REM_I64 -> dominatesExits
+        DynamoOpcode.DIV_I64, DynamoOpcode.REM_I64,
+        DynamoOpcode.DIV_I32, DynamoOpcode.REM_I32 -> dominatesExits
+        DynamoOpcode.MEM_LOAD_F64, DynamoOpcode.MEM_LOAD_I32,
+        DynamoOpcode.MEM_LOAD_I64, DynamoOpcode.MEM_LOAD_U8,
+        DynamoOpcode.MEM_LEN -> {
+            val region = DynamoMemoryFlags.regionId(ins.immLong)
+            val regionUnaliased = if (region == 0L) storedMemRegions.isEmpty() else region !in storedMemRegions
+            DynamoMemoryFlags.isReadOnly(ins.immLong) &&
+                dominatesExits &&
+                !loopHasCall &&
+                !loopClobbersAllMem &&
+                regionUnaliased
+        }
         DynamoOpcode.LOAD_ENV -> {
             val sym = fn.constantPool.symbols.getOrNull(ins.symbolIndex)
             dominatesExits && !loopHasCall && !loopClobbersAllEnvs && (sym != null && sym !in storedEnvs)

@@ -16,6 +16,7 @@ kotlin {
     sourceSets {
         jvmMain.dependencies {
             api(project(":ir"))
+            api(project(":bytecode"))
             api(project(":runtime-spi"))
             api(project(":interpreter"))
             api(project(":aot-java"))

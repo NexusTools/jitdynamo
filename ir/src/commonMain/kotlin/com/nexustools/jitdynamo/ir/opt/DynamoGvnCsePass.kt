@@ -5,6 +5,7 @@ import com.nexustools.jitdynamo.ir.DynamoClassDecl
 import com.nexustools.jitdynamo.ir.DynamoCmpPredicate
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
+import com.nexustools.jitdynamo.ir.DynamoMemoryFlags
 import com.nexustools.jitdynamo.ir.DynamoModifier
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
@@ -22,6 +23,8 @@ private sealed class GvnExprKey {
     data object LoadThisKey : GvnExprKey()
     data class UnaryKey(val opcode: DynamoOpcode, val vnA: Int) : GvnExprKey()
     data class BinaryKey(val opcode: DynamoOpcode, val vnA: Int, val vnB: Int, val pred: DynamoCmpPredicate = DynamoCmpPredicate.EQ) : GvnExprKey()
+    data class TernaryKey(val opcode: DynamoOpcode, val vnA: Int, val vnB: Int, val vnC: Int) : GvnExprKey()
+    data class MemLoadKey(val opcode: DynamoOpcode, val baseVn: Int, val idxVn: Int, val flags: Long, val epoch: Int) : GvnExprKey()
     data class GetStaticKey(val symbol: String, val epoch: Int) : GvnExprKey()
     data class GetFieldKey(val objVn: Int, val field: String, val epoch: Int) : GvnExprKey()
 }
@@ -110,6 +113,18 @@ class DynamoGvnCsePass {
             return r
         }
 
+        fun allocI32(): Int {
+            val r = regTypes.size
+            regTypes.add(DynamoType.I32)
+            return r
+        }
+
+        fun canElideToMove(dst: Int, src: Int): Boolean {
+            if (src < 0) return false
+            val dstType = regTypes.getOrNull(dst)
+            return dstType != DynamoType.Dynamic || regTypes.getOrNull(src) == dstType
+        }
+
         val newBlocks = fn.blocks.map { block ->
             val constLongs = HashMap<Int, Long>()
             val nonNegRegs = HashSet<Int>()
@@ -119,34 +134,86 @@ class DynamoGvnCsePass {
                 var emitted = false
                 if (instr.dst >= 0) {
                     when (instr.opcode) {
+                        DynamoOpcode.ADD_I64 -> {
+                            val ca = constLongs[instr.srcA]
+                            val cb = constLongs[instr.srcB]
+                            when {
+                                cb == 0L && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == 0L && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.SUB_I64 -> {
+                            val cb = constLongs[instr.srcB]
+                            when {
+                                cb == 0L && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && instr.srcA >= 0 -> {
+                                    outInstrs.add(poolSession.constI64(instr.dst, 0L, instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
                         DynamoOpcode.MUL_I64 -> {
                             val ca = constLongs[instr.srcA]
                             val cb = constLongs[instr.srcB]
-                            val (xReg, pow2) = when {
-                                cb != null && isPositivePowerOfTwo(cb) -> instr.srcA to cb
-                                ca != null && isPositivePowerOfTwo(ca) -> instr.srcB to ca
-                                else -> -1 to 0L
-                            }
-                            if (xReg >= 0) {
-                                val shift = pow2.countTrailingZeroBits()
-                                if (shift == 0) {
-                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = xReg, line = instr.line))
-                                } else {
-                                    val kReg = allocI64()
-                                    outInstrs.add(poolSession.constI64(kReg, shift.toLong(), instr.line))
-                                    outInstrs.add(
-                                        DynamoInstruction(
-                                            DynamoOpcode.SHL_I64,
-                                            dst = instr.dst,
-                                            srcA = xReg,
-                                            srcB = kReg,
-                                            line = instr.line
-                                        )
-                                    )
-                                }
+                            if (ca == 0L || cb == 0L) {
+                                outInstrs.add(poolSession.constI64(instr.dst, 0L, instr.line))
                                 emitted = true
                                 changed = true
                                 reducedCount++
+                            } else if (cb == 1L && canElideToMove(instr.dst, instr.srcA)) {
+                                outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            } else if (ca == 1L && canElideToMove(instr.dst, instr.srcB)) {
+                                outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            } else {
+                                val (xReg, pow2) = when {
+                                    cb != null && isPositivePowerOfTwo(cb) -> instr.srcA to cb
+                                    ca != null && isPositivePowerOfTwo(ca) -> instr.srcB to ca
+                                    else -> -1 to 0L
+                                }
+                                if (xReg >= 0) {
+                                    val shift = pow2.countTrailingZeroBits()
+                                    if (shift == 0) {
+                                        outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = xReg, line = instr.line))
+                                    } else {
+                                        val kReg = allocI64()
+                                        outInstrs.add(poolSession.constI64(kReg, shift.toLong(), instr.line))
+                                        outInstrs.add(
+                                            DynamoInstruction(
+                                                DynamoOpcode.SHL_I64,
+                                                dst = instr.dst,
+                                                srcA = xReg,
+                                                srcB = kReg,
+                                                line = instr.line
+                                            )
+                                        )
+                                    }
+                                    emitted = true
+                                    changed = true
+                                    reducedCount++
+                                }
                             }
                         }
                         DynamoOpcode.DIV_I64 -> {
@@ -207,6 +274,320 @@ class DynamoGvnCsePass {
                                 reducedCount++
                             }
                         }
+                        DynamoOpcode.ADD_I32 -> {
+                            val ca = constLongs[instr.srcA]?.toInt()
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            when {
+                                cb == 0 && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == 0 && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.SUB_I32 -> {
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            when {
+                                cb == 0 && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && instr.srcA >= 0 -> {
+                                    outInstrs.add(poolSession.constI32(instr.dst, 0, instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.MUL_I32 -> {
+                            val ca = constLongs[instr.srcA]?.toInt()
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            if (ca == 0 || cb == 0) {
+                                outInstrs.add(poolSession.constI32(instr.dst, 0, instr.line))
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            } else if (cb == 1 && canElideToMove(instr.dst, instr.srcA)) {
+                                outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            } else if (ca == 1 && canElideToMove(instr.dst, instr.srcB)) {
+                                outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            } else {
+                                val (xReg, pow2) = when {
+                                    cb != null && cb > 0 && isPositivePowerOfTwo(cb.toLong()) -> instr.srcA to cb
+                                    ca != null && ca > 0 && isPositivePowerOfTwo(ca.toLong()) -> instr.srcB to ca
+                                    else -> -1 to 0
+                                }
+                                if (xReg >= 0) {
+                                    val shift = pow2.countTrailingZeroBits()
+                                    if (shift == 0 && canElideToMove(instr.dst, xReg)) {
+                                        outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = xReg, line = instr.line))
+                                        emitted = true
+                                        changed = true
+                                        reducedCount++
+                                    } else if (shift > 0) {
+                                        val kReg = allocI32()
+                                        outInstrs.add(poolSession.constI32(kReg, shift, instr.line))
+                                        outInstrs.add(
+                                            DynamoInstruction(
+                                                DynamoOpcode.SHL_I32,
+                                                dst = instr.dst,
+                                                srcA = xReg,
+                                                srcB = kReg,
+                                                line = instr.line
+                                            )
+                                        )
+                                        emitted = true
+                                        changed = true
+                                        reducedCount++
+                                    }
+                                }
+                            }
+                        }
+                        DynamoOpcode.DIV_I32 -> {
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            if (cb != null && cb > 0 && isPositivePowerOfTwo(cb.toLong())) {
+                                val shift = cb.countTrailingZeroBits()
+                                if (shift == 0 && canElideToMove(instr.dst, instr.srcA)) {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                    changed = true
+                                    reducedCount++
+                                } else if (shift > 0) {
+                                    if (instr.srcA in nonNegRegs) {
+                                        val kReg = allocI32()
+                                        outInstrs.add(poolSession.constI32(kReg, shift, instr.line))
+                                        outInstrs.add(
+                                            DynamoInstruction(
+                                                DynamoOpcode.SHR_I32,
+                                                dst = instr.dst,
+                                                srcA = instr.srcA,
+                                                srcB = kReg,
+                                                line = instr.line
+                                            )
+                                        )
+                                    } else {
+                                        emitSignedPow2DivI32(instr.dst, instr.srcA, shift, instr.line, outInstrs, poolSession, ::allocI32)
+                                    }
+                                    emitted = true
+                                    changed = true
+                                    reducedCount++
+                                }
+                            }
+                        }
+                        DynamoOpcode.REM_I32 -> {
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            if (cb != null && cb > 0 && isPositivePowerOfTwo(cb.toLong())) {
+                                val shift = cb.countTrailingZeroBits()
+                                if (shift == 0) {
+                                    outInstrs.add(poolSession.constI32(instr.dst, 0, instr.line))
+                                } else if (instr.srcA in nonNegRegs) {
+                                    val maskReg = allocI32()
+                                    outInstrs.add(poolSession.constI32(maskReg, cb - 1, instr.line))
+                                    outInstrs.add(
+                                        DynamoInstruction(
+                                            DynamoOpcode.AND_I32,
+                                            dst = instr.dst,
+                                            srcA = instr.srcA,
+                                            srcB = maskReg,
+                                            line = instr.line
+                                        )
+                                    )
+                                } else {
+                                    val qReg = allocI32()
+                                    emitSignedPow2DivI32(qReg, instr.srcA, shift, instr.line, outInstrs, poolSession, ::allocI32)
+                                    val kReg = allocI32()
+                                    val pReg = allocI32()
+                                    outInstrs.add(poolSession.constI32(kReg, shift, instr.line))
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.SHL_I32, dst = pReg, srcA = qReg, srcB = kReg, line = instr.line))
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.SUB_I32, dst = instr.dst, srcA = instr.srcA, srcB = pReg, line = instr.line))
+                                }
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.AND_I32 -> {
+                            val ca = constLongs[instr.srcA]?.toInt()
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            when {
+                                ca == 0 || cb == 0 -> {
+                                    outInstrs.add(poolSession.constI32(instr.dst, 0, instr.line))
+                                    emitted = true
+                                }
+                                cb == -1 && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == -1 && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.OR_I32 -> {
+                            val ca = constLongs[instr.srcA]?.toInt()
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            when {
+                                ca == -1 || cb == -1 -> {
+                                    outInstrs.add(poolSession.constI32(instr.dst, -1, instr.line))
+                                    emitted = true
+                                }
+                                cb == 0 && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == 0 && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.XOR_I32 -> {
+                            val ca = constLongs[instr.srcA]?.toInt()
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            when {
+                                cb == 0 && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == 0 && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && instr.srcA >= 0 -> {
+                                    outInstrs.add(poolSession.constI32(instr.dst, 0, instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.AND_I64 -> {
+                            val ca = constLongs[instr.srcA]
+                            val cb = constLongs[instr.srcB]
+                            when {
+                                ca == 0L || cb == 0L -> {
+                                    outInstrs.add(poolSession.constI64(instr.dst, 0L, instr.line))
+                                    emitted = true
+                                }
+                                cb == -1L && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == -1L && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.OR_I64 -> {
+                            val ca = constLongs[instr.srcA]
+                            val cb = constLongs[instr.srcB]
+                            when {
+                                ca == -1L || cb == -1L -> {
+                                    outInstrs.add(poolSession.constI64(instr.dst, -1L, instr.line))
+                                    emitted = true
+                                }
+                                cb == 0L && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == 0L && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.XOR_I64 -> {
+                            val ca = constLongs[instr.srcA]
+                            val cb = constLongs[instr.srcB]
+                            when {
+                                cb == 0L && canElideToMove(instr.dst, instr.srcA) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                    emitted = true
+                                }
+                                ca == 0L && canElideToMove(instr.dst, instr.srcB) -> {
+                                    outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcB, line = instr.line))
+                                    emitted = true
+                                }
+                                instr.srcA == instr.srcB && instr.srcA >= 0 -> {
+                                    outInstrs.add(poolSession.constI64(instr.dst, 0L, instr.line))
+                                    emitted = true
+                                }
+                            }
+                            if (emitted) {
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.SHL_I32, DynamoOpcode.SHR_I32, DynamoOpcode.USHR_I32 -> {
+                            val cb = constLongs[instr.srcB]
+                            if (cb != null && (cb.toInt() and 31) == 0 && canElideToMove(instr.dst, instr.srcA)) {
+                                outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            }
+                        }
+                        DynamoOpcode.SHL_I64, DynamoOpcode.SHR_I64, DynamoOpcode.USHR_I64 -> {
+                            val cb = constLongs[instr.srcB]
+                            if (cb != null && (cb and 63L) == 0L && canElideToMove(instr.dst, instr.srcA)) {
+                                outInstrs.add(DynamoInstruction(DynamoOpcode.MOVE, dst = instr.dst, srcA = instr.srcA, line = instr.line))
+                                emitted = true
+                                changed = true
+                                reducedCount++
+                            }
+                        }
                         else -> Unit
                     }
                 }
@@ -232,6 +613,21 @@ class DynamoGvnCsePass {
                         DynamoOpcode.MOVE -> {
                             constLongs[instr.srcA]?.let { constLongs[instr.dst] = it }
                             if (instr.srcA in nonNegRegs) nonNegRegs.add(instr.dst)
+                        }
+                        DynamoOpcode.AND_I32 -> {
+                            val ca = constLongs[instr.srcA]?.toInt()
+                            val cb = constLongs[instr.srcB]?.toInt()
+                            if ((ca != null && ca >= 0) || (cb != null && cb >= 0) ||
+                                (instr.srcA in nonNegRegs && instr.srcB in nonNegRegs)
+                            ) {
+                                nonNegRegs.add(instr.dst)
+                            }
+                        }
+                        DynamoOpcode.USHR_I32 -> {
+                            val shift = constLongs[instr.srcB]?.toInt()
+                            if ((shift != null && (shift and 31) > 0) || instr.srcA in nonNegRegs) {
+                                nonNegRegs.add(instr.dst)
+                            }
                         }
                         DynamoOpcode.AND_I64 -> {
                             val ca = constLongs[instr.srcA]
@@ -291,6 +687,30 @@ class DynamoGvnCsePass {
         outInstrs.add(DynamoInstruction(DynamoOpcode.SHR_I64, dst = dst, srcA = adjusted, srcB = cShift, line = line))
     }
 
+    private fun emitSignedPow2DivI32(
+        dst: Int,
+        xReg: Int,
+        shift: Int,
+        line: Int,
+        outInstrs: MutableList<DynamoInstruction>,
+        poolSession: DynamoConstantPoolSession,
+        allocI32: () -> Int
+    ) {
+        val c31 = allocI32()
+        val signMask = allocI32()
+        val cBiasShift = allocI32()
+        val bias = allocI32()
+        val adjusted = allocI32()
+        val cShift = allocI32()
+        outInstrs.add(poolSession.constI32(c31, 31, line))
+        outInstrs.add(DynamoInstruction(DynamoOpcode.SHR_I32, dst = signMask, srcA = xReg, srcB = c31, line = line))
+        outInstrs.add(poolSession.constI32(cBiasShift, 32 - shift, line))
+        outInstrs.add(DynamoInstruction(DynamoOpcode.USHR_I32, dst = bias, srcA = signMask, srcB = cBiasShift, line = line))
+        outInstrs.add(DynamoInstruction(DynamoOpcode.ADD_I32, dst = adjusted, srcA = xReg, srcB = bias, line = line))
+        outInstrs.add(poolSession.constI32(cShift, shift, line))
+        outInstrs.add(DynamoInstruction(DynamoOpcode.SHR_I32, dst = dst, srcA = adjusted, srcB = cShift, line = line))
+    }
+
     private fun isPositivePowerOfTwo(v: Long): Boolean = v > 0L && (v and (v - 1L)) == 0L
 
     private fun applyDominatorGvnCseTracked(
@@ -318,18 +738,25 @@ class DynamoGvnCsePass {
         }
         val blockClobbersStatic = BooleanArray(fn.blocks.size)
         val blockClobbersFields = BooleanArray(fn.blocks.size)
+        val blockClobbersMem = BooleanArray(fn.blocks.size)
         for (b in fn.blocks.indices) {
             for (ins in fn.blocks[b].instructions) {
                 when (ins.opcode) {
                     DynamoOpcode.SET_STATIC, DynamoOpcode.STORE_ENV, DynamoOpcode.DEFINE_ENV,
                     DynamoOpcode.CALL_DIRECT, DynamoOpcode.CALL_VIRTUAL, DynamoOpcode.CALL_METHOD_IC,
                     DynamoOpcode.CALL_DYNAMIC, DynamoOpcode.CONSTRUCT, DynamoOpcode.NEW_INSTANCE,
-                    DynamoOpcode.AWAIT, DynamoOpcode.YIELD -> {
+                    DynamoOpcode.HOST_SYSCALL, DynamoOpcode.AWAIT, DynamoOpcode.YIELD -> {
                         blockClobbersStatic[b] = true
                         blockClobbersFields[b] = true
+                        blockClobbersMem[b] = true
                     }
                     DynamoOpcode.SET_FIELD, DynamoOpcode.SET_PROP_IC, DynamoOpcode.DELETE_PROP -> {
                         blockClobbersFields[b] = true
+                    }
+                    DynamoOpcode.MEM_STORE_F64, DynamoOpcode.MEM_STORE_I32,
+                    DynamoOpcode.MEM_STORE_I64, DynamoOpcode.MEM_STORE_U8,
+                    DynamoOpcode.MEM_COPY, DynamoOpcode.MEM_FILL -> {
+                        blockClobbersMem[b] = true
                     }
                     else -> Unit
                 }
@@ -345,6 +772,8 @@ class DynamoGvnCsePass {
             }
         }
 
+        val blockCount = fn.blocks.size
+        val regCount = fn.registerCount
         fun isExceptionalDomChild(parentBlock: Int, childBlock: Int): Boolean {
             val regions = catchOrFinallyRegionsByBlock[childBlock] ?: return false
             for (r in regions) {
@@ -353,126 +782,177 @@ class DynamoGvnCsePass {
             }
             return false
         }
-
-        fun collectInterveningRegion(b: Int, idomB: Int): Set<Int> {
-            val region = HashSet<Int>()
-            val queue = ArrayDeque<Int>()
-            for (p in dom.preds[b]) {
-                if (p != idomB && dom.reachable[p] && region.add(p)) {
-                    queue.addLast(p)
-                }
-            }
-            while (queue.isNotEmpty()) {
-                val cur = queue.removeFirst()
-                for (p in dom.preds[cur]) {
-                    if (p != idomB && dom.reachable[p] && region.add(p)) {
-                        queue.addLast(p)
-                    }
-                }
-            }
-            return region
-        }
-
-        val regVn = IntArray(fn.registerCount) { nextVn++ }
+        val regVn = IntArray(regCount) { nextVn++ }
         val exprMap = HashMap<TypedGvnKey, GvnAvail>()
-        val fieldEpochs = HashMap<String, Int>()
-        val vnUndoReg = ArrayList<Int>(256)
-        val vnUndoVal = ArrayList<Int>(256)
-        val exprUndoKey = ArrayList<TypedGvnKey>(256)
-        val exprUndoVal = ArrayList<GvnAvail?>(256)
-        val fieldUndoKey = ArrayList<String>(64)
-        val fieldUndoVal = ArrayList<Int?>(64)
+        val fieldEpochs = HashMap<String, Int>(4)
+        val memRegionEpochs = HashMap<Long, Int>(4)
 
-        fun setRegVn(r: Int, v: Int) {
-            if (r !in regVn.indices) return
-            val prev = regVn[r]
-            if (prev != v) {
-                vnUndoReg.add(r)
-                vnUndoVal.add(prev)
-                regVn[r] = v
+        // Scoped undo trails so dominator tree children mutate state in O(1) without cloning maps/arrays.
+        var undoRegIdx = IntArray(maxOf(64, regCount * 2))
+        var undoRegOld = IntArray(undoRegIdx.size)
+        var undoRegSize = 0
+        fun setRegVn(r: Int, newVn: Int) {
+            if (undoRegSize == undoRegIdx.size) {
+                val newCap = undoRegIdx.size * 2
+                undoRegIdx = undoRegIdx.copyOf(newCap)
+                undoRegOld = undoRegOld.copyOf(newCap)
+            }
+            undoRegIdx[undoRegSize] = r
+            undoRegOld[undoRegSize] = regVn[r]
+            undoRegSize++
+            regVn[r] = newVn
+        }
+        fun unwindRegVn(mark: Int) {
+            while (undoRegSize > mark) {
+                undoRegSize--
+                regVn[undoRegIdx[undoRegSize]] = undoRegOld[undoRegSize]
             }
         }
 
-        fun putExpr(k: TypedGvnKey, v: GvnAvail) {
-            val prev = exprMap.put(k, v)
-            exprUndoKey.add(k)
-            exprUndoVal.add(prev)
+        val undoExprKeys = ArrayList<TypedGvnKey>(64)
+        val undoExprOld = ArrayList<GvnAvail?>(64)
+        fun putExpr(key: TypedGvnKey, avail: GvnAvail) {
+            undoExprKeys.add(key)
+            undoExprOld.add(exprMap.put(key, avail))
+        }
+        fun unwindExpr(mark: Int) {
+            while (undoExprKeys.size > mark) {
+                val idx = undoExprKeys.lastIndex
+                val key = undoExprKeys.removeAt(idx)
+                val prev = undoExprOld.removeAt(idx)
+                if (prev == null) {
+                    exprMap.remove(key)
+                } else {
+                    exprMap[key] = prev
+                }
+            }
         }
 
+        val undoFieldKeys = ArrayList<String>(8)
+        val undoFieldOld = ArrayList<Int>(8)
         fun bumpFieldEpoch(sym: String) {
-            val prev = fieldEpochs[sym]
-            fieldEpochs[sym] = (prev ?: 0) + 1
-            fieldUndoKey.add(sym)
-            fieldUndoVal.add(prev)
+            val prev = fieldEpochs[sym] ?: -1
+            undoFieldKeys.add(sym)
+            undoFieldOld.add(prev)
+            fieldEpochs[sym] = (if (prev < 0) 0 else prev) + 1
+        }
+        fun unwindFieldEpochs(mark: Int) {
+            while (undoFieldKeys.size > mark) {
+                val idx = undoFieldKeys.lastIndex
+                val key = undoFieldKeys.removeAt(idx)
+                val prev = undoFieldOld.removeAt(idx)
+                if (prev < 0) fieldEpochs.remove(key) else fieldEpochs[key] = prev
+            }
         }
 
-        fun unwind(vnMark: Int, exprMark: Int, fieldMark: Int) {
-            while (vnUndoReg.size > vnMark) {
-                val r = vnUndoReg.removeAt(vnUndoReg.lastIndex)
-                val v = vnUndoVal.removeAt(vnUndoVal.lastIndex)
-                regVn[r] = v
-            }
-            while (exprUndoKey.size > exprMark) {
-                val k = exprUndoKey.removeAt(exprUndoKey.lastIndex)
-                val prev = exprUndoVal.removeAt(exprUndoVal.lastIndex)
-                if (prev == null) exprMap.remove(k) else exprMap[k] = prev
-            }
-            while (fieldUndoKey.size > fieldMark) {
-                val k = fieldUndoKey.removeAt(fieldUndoKey.lastIndex)
-                val prev = fieldUndoVal.removeAt(fieldUndoVal.lastIndex)
-                if (prev == null) fieldEpochs.remove(k) else fieldEpochs[k] = prev
+        val undoMemKeys = ArrayList<Long>(8)
+        val undoMemOld = ArrayList<Int>(8)
+        fun bumpMemRegionEpoch(region: Long) {
+            val prev = memRegionEpochs[region] ?: -1
+            undoMemKeys.add(region)
+            undoMemOld.add(prev)
+            memRegionEpochs[region] = (if (prev < 0) 0 else prev) + 1
+        }
+        fun unwindMemRegionEpochs(mark: Int) {
+            while (undoMemKeys.size > mark) {
+                val idx = undoMemKeys.lastIndex
+                val key = undoMemKeys.removeAt(idx)
+                val prev = undoMemOld.removeAt(idx)
+                if (prev < 0) memRegionEpochs.remove(key) else memRegionEpochs[key] = prev
             }
         }
+
+        // Reusable join-point region & clobbered-register scratch buffers (consumed before recursion).
+        val interveningStamp = IntArray(blockCount)
+        val interveningList = IntArray(blockCount)
+        val interveningQueue = IntArray(blockCount)
+        val clobberedStamp = IntArray(regCount)
+        var stampCounter = 0
 
         fun visit(
             b: Int,
             inStaticEpoch: Int,
-            inWildcardFieldEpoch: Int
+            inWildcardFieldEpoch: Int,
+            inWildcardMemEpoch: Int
         ) {
-            val vnMark = vnUndoReg.size
-            val exprMark = exprUndoKey.size
-            val fieldMark = fieldUndoKey.size
+            val regMark = undoRegSize
+            val exprMark = undoExprKeys.size
+            val fieldMark = undoFieldKeys.size
+            val memMark = undoMemKeys.size
+
             var staticEpoch = inStaticEpoch
             var wildcardFieldEpoch = inWildcardFieldEpoch
+            var wildcardMemEpoch = inWildcardMemEpoch
 
             // At join points / loop headers or exception handler entries, invalidate any register/epoch clobbered along intervening or protected paths.
-            var clobbered: HashSet<Int>? = null
+            val clobberStamp = ++stampCounter
             if (b != 0 && dom.preds[b].size > 1) {
                 val idomB = dom.idom[b]
-                val intervening = collectInterveningRegion(b, idomB)
-                val isLoopHeader = dom.preds[b].any { dom.dominates(b, it) }
-                val toCheck = if (isLoopHeader) intervening + b else intervening
-                val set = HashSet<Int>()
-                for (x in toCheck) {
-                    set.addAll(blockWrittenRegs[x])
+                var interSize = 0
+                var qHead = 0
+                var qTail = 0
+                for (p in dom.preds[b]) {
+                    if (p != idomB && dom.reachable[p] && interveningStamp[p] != clobberStamp) {
+                        interveningStamp[p] = clobberStamp
+                        interveningList[interSize++] = p
+                        interveningQueue[qTail++] = p
+                    }
+                }
+                while (qHead < qTail) {
+                    val cur = interveningQueue[qHead++]
+                    for (p in dom.preds[cur]) {
+                        if (p != idomB && dom.reachable[p] && interveningStamp[p] != clobberStamp) {
+                            interveningStamp[p] = clobberStamp
+                            interveningList[interSize++] = p
+                            interveningQueue[qTail++] = p
+                        }
+                    }
+                }
+                if (interveningStamp[b] != clobberStamp && dom.preds[b].any { dom.dominates(b, it) }) {
+                    interveningStamp[b] = clobberStamp
+                    interveningList[interSize++] = b
+                }
+                for (i in 0 until interSize) {
+                    val x = interveningList[i]
+                    for (r in blockWrittenRegs[x]) {
+                        if (r in regVn.indices && clobberedStamp[r] != clobberStamp) {
+                            clobberedStamp[r] = clobberStamp
+                            setRegVn(r, nextVn++)
+                        }
+                    }
                     if (blockClobbersStatic[x]) staticEpoch++
                     if (blockClobbersFields[x]) wildcardFieldEpoch++
+                    if (blockClobbersMem[x]) wildcardMemEpoch++
                 }
-                clobbered = set
             }
             val handlerRegions = catchOrFinallyRegionsByBlock[b]
             if (handlerRegions != null) {
-                val set = clobbered ?: HashSet<Int>().also { clobbered = it }
                 for (region in handlerRegions) {
                     val startB = region.tryStartBlock.coerceAtLeast(0)
                     val endB = region.tryEndBlock.coerceAtMost(fn.blocks.lastIndex)
                     for (x in startB..endB) {
-                        set.addAll(blockWrittenRegs[x])
+                        for (r in blockWrittenRegs[x]) {
+                            if (r in regVn.indices && clobberedStamp[r] != clobberStamp) {
+                                clobberedStamp[r] = clobberStamp
+                                setRegVn(r, nextVn++)
+                            }
+                        }
                         if (blockClobbersStatic[x]) staticEpoch++
                         if (blockClobbersFields[x]) wildcardFieldEpoch++
+                        if (blockClobbersMem[x]) wildcardMemEpoch++
                     }
                     if (b == region.finallyBlock && region.catchBlock in fn.blocks.indices) {
                         val cx = region.catchBlock
-                        set.addAll(blockWrittenRegs[cx])
+                        for (r in blockWrittenRegs[cx]) {
+                            if (r in regVn.indices && clobberedStamp[r] != clobberStamp) {
+                                clobberedStamp[r] = clobberStamp
+                                setRegVn(r, nextVn++)
+                            }
+                        }
                         if (blockClobbersStatic[cx]) staticEpoch++
                         if (blockClobbersFields[cx]) wildcardFieldEpoch++
+                        if (blockClobbersMem[cx]) wildcardMemEpoch++
                     }
-                }
-            }
-            val allClobbered = clobbered
-            if (allClobbered != null && allClobbered.isNotEmpty()) {
-                for (r in allClobbered) {
-                    if (r in regVn.indices) setRegVn(r, nextVn++)
                 }
             }
             for (region in fn.tryRegions) {
@@ -486,7 +966,7 @@ class DynamoGvnCsePass {
             for (ci in 0 until children.size) {
                 val child = children[ci]
                 if (isExceptionalDomChild(b, child)) {
-                    visit(child, staticEpoch, wildcardFieldEpoch)
+                    visit(child, staticEpoch, wildcardFieldEpoch, wildcardMemEpoch)
                 }
             }
 
@@ -507,9 +987,10 @@ class DynamoGvnCsePass {
                     DynamoOpcode.STORE_ENV, DynamoOpcode.DEFINE_ENV,
                     DynamoOpcode.CALL_DIRECT, DynamoOpcode.CALL_VIRTUAL, DynamoOpcode.CALL_METHOD_IC,
                     DynamoOpcode.CALL_DYNAMIC, DynamoOpcode.CONSTRUCT, DynamoOpcode.NEW_INSTANCE,
-                    DynamoOpcode.AWAIT, DynamoOpcode.YIELD -> {
+                    DynamoOpcode.HOST_SYSCALL, DynamoOpcode.AWAIT, DynamoOpcode.YIELD -> {
                         staticEpoch++
                         wildcardFieldEpoch++
+                        wildcardMemEpoch++
                     }
                     DynamoOpcode.SET_FIELD, DynamoOpcode.SET_PROP_IC, DynamoOpcode.DELETE_PROP -> {
                         val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex)
@@ -519,6 +1000,18 @@ class DynamoGvnCsePass {
                             wildcardFieldEpoch++
                         }
                     }
+                    DynamoOpcode.MEM_STORE_F64, DynamoOpcode.MEM_STORE_I32,
+                    DynamoOpcode.MEM_STORE_I64, DynamoOpcode.MEM_STORE_U8 -> {
+                        val region = DynamoMemoryFlags.regionId(instr.immLong)
+                        if (region != 0L) {
+                            bumpMemRegionEpoch(region)
+                        } else {
+                            wildcardMemEpoch++
+                        }
+                    }
+                    DynamoOpcode.MEM_COPY, DynamoOpcode.MEM_FILL -> {
+                        wildcardMemEpoch++
+                    }
                     else -> Unit
                 }
 
@@ -526,12 +1019,12 @@ class DynamoGvnCsePass {
                     outInstrs.add(instr)
                     val dstNarrow = narrowGvnTag(fn.registerTypes.getOrNull(instr.dst))
                     val srcType = fn.registerTypes.getOrNull(instr.srcA)
-                    val next = if (dstNarrow == null || dstNarrow == srcType) {
+                    val nextRegVn = if (dstNarrow == null || dstNarrow == srcType) {
                         regVn[instr.srcA]
                     } else {
                         nextVn++
                     }
-                    setRegVn(instr.dst, next)
+                    setRegVn(instr.dst, nextRegVn)
                     continue
                 }
 
@@ -542,6 +1035,8 @@ class DynamoGvnCsePass {
                     staticEpoch = staticEpoch,
                     fieldEpochs = fieldEpochs,
                     wildcardFieldEpoch = wildcardFieldEpoch,
+                    memRegionEpochs = memRegionEpochs,
+                    wildcardMemEpoch = wildcardMemEpoch,
                     readonlyStatics = readonlyStatics,
                     readonlyFields = readonlyFields
                 )
@@ -588,14 +1083,17 @@ class DynamoGvnCsePass {
             for (ci in 0 until children.size) {
                 val child = children[ci]
                 if (!isExceptionalDomChild(b, child)) {
-                    visit(child, staticEpoch, wildcardFieldEpoch)
+                    visit(child, staticEpoch, wildcardFieldEpoch, wildcardMemEpoch)
                 }
             }
-            unwind(vnMark, exprMark, fieldMark)
+            unwindRegVn(regMark)
+            unwindExpr(exprMark)
+            unwindFieldEpochs(fieldMark)
+            unwindMemRegionEpochs(memMark)
         }
 
         if (dom.reachable.isNotEmpty() && dom.reachable[0]) {
-            visit(0, 0, 0)
+            visit(0, 0, 0, 0)
         }
 
         return if (!changed) fn to 0 else fn.copy(blocks = outBlocks) to gvnMovesEmitted
@@ -608,6 +1106,8 @@ class DynamoGvnCsePass {
         staticEpoch: Int,
         fieldEpochs: Map<String, Int>,
         wildcardFieldEpoch: Int,
+        memRegionEpochs: Map<Long, Int>,
+        wildcardMemEpoch: Int,
         readonlyStatics: Set<String>,
         readonlyFields: Set<String>
     ): GvnExprKey? = when (instr.opcode) {
@@ -635,30 +1135,72 @@ class DynamoGvnCsePass {
         DynamoOpcode.LOAD_THIS -> GvnExprKey.LoadThisKey
         DynamoOpcode.NEG_I64, DynamoOpcode.NEG_F64,
         DynamoOpcode.CONV_I64_F64, DynamoOpcode.CONV_F64_I64,
-        DynamoOpcode.CONV_I32_I64, DynamoOpcode.CONV_I64_I32 -> {
+        DynamoOpcode.CONV_I32_I64, DynamoOpcode.CONV_I64_I32,
+        DynamoOpcode.NEG_I32, DynamoOpcode.CONV_I32_F64, DynamoOpcode.CONV_F64_I32,
+        DynamoOpcode.F64_TO_BITS_I64, DynamoOpcode.I64_BITS_TO_F64,
+        DynamoOpcode.SQRT_F64, DynamoOpcode.ABS_F64,
+        DynamoOpcode.FLOOR_F64, DynamoOpcode.CEIL_F64, DynamoOpcode.TRUNC_F64,
+        DynamoOpcode.EXP_F64, DynamoOpcode.EXPM1_F64, DynamoOpcode.LOG_F64, DynamoOpcode.LOG1P_F64,
+        DynamoOpcode.SIN_F64, DynamoOpcode.COS_F64, DynamoOpcode.TANH_F64,
+        DynamoOpcode.SINH_F64, DynamoOpcode.COSH_F64, DynamoOpcode.ERF_F64 -> {
             val va = regVn.getOrNull(instr.srcA) ?: return null
             GvnExprKey.UnaryKey(instr.opcode, va)
         }
         DynamoOpcode.ADD_I64, DynamoOpcode.MUL_I64,
         DynamoOpcode.AND_I64, DynamoOpcode.OR_I64, DynamoOpcode.XOR_I64,
+        DynamoOpcode.ADD_I32, DynamoOpcode.MUL_I32,
+        DynamoOpcode.AND_I32, DynamoOpcode.OR_I32, DynamoOpcode.XOR_I32,
         DynamoOpcode.ADD_F64, DynamoOpcode.MUL_F64 -> {
             val va = regVn.getOrNull(instr.srcA) ?: return null
             val vb = regVn.getOrNull(instr.srcB) ?: return null
             if (va <= vb) GvnExprKey.BinaryKey(instr.opcode, va, vb) else GvnExprKey.BinaryKey(instr.opcode, vb, va)
         }
         DynamoOpcode.SUB_I64, DynamoOpcode.SHL_I64, DynamoOpcode.SHR_I64, DynamoOpcode.USHR_I64,
-        DynamoOpcode.SUB_F64, DynamoOpcode.DIV_F64, DynamoOpcode.REM_F64 -> {
+        DynamoOpcode.SUB_I32, DynamoOpcode.SHL_I32, DynamoOpcode.SHR_I32, DynamoOpcode.USHR_I32,
+        DynamoOpcode.SUB_F64, DynamoOpcode.DIV_F64, DynamoOpcode.REM_F64,
+        DynamoOpcode.MIN_F64, DynamoOpcode.MAX_F64, DynamoOpcode.COPYSIGN_F64,
+        DynamoOpcode.POW_F64, DynamoOpcode.ATAN2_F64, DynamoOpcode.HYPOT_F64 -> {
             val va = regVn.getOrNull(instr.srcA) ?: return null
             val vb = regVn.getOrNull(instr.srcB) ?: return null
             GvnExprKey.BinaryKey(instr.opcode, va, vb)
         }
-        DynamoOpcode.CMP_I64, DynamoOpcode.CMP_F64 -> {
+        DynamoOpcode.CMP_I64, DynamoOpcode.CMP_I32, DynamoOpcode.CMP_F64 -> {
             val va = regVn.getOrNull(instr.srcA) ?: return null
             val vb = regVn.getOrNull(instr.srcB) ?: return null
             if ((instr.predicate == DynamoCmpPredicate.EQ || instr.predicate == DynamoCmpPredicate.NE) && va > vb) {
                 GvnExprKey.BinaryKey(instr.opcode, vb, va, instr.predicate)
             } else {
                 GvnExprKey.BinaryKey(instr.opcode, va, vb, instr.predicate)
+            }
+        }
+        DynamoOpcode.SELECT_I32, DynamoOpcode.SELECT_I64, DynamoOpcode.SELECT_F64, DynamoOpcode.FMA_F64 -> {
+            val va = regVn.getOrNull(instr.srcA) ?: return null
+            val vb = regVn.getOrNull(instr.srcB) ?: return null
+            val vc = regVn.getOrNull(instr.srcC) ?: return null
+            GvnExprKey.TernaryKey(instr.opcode, va, vb, vc)
+        }
+        DynamoOpcode.MEM_LOAD_F64, DynamoOpcode.MEM_LOAD_I32,
+        DynamoOpcode.MEM_LOAD_I64, DynamoOpcode.MEM_LOAD_U8 -> {
+            if (!DynamoMemoryFlags.isReadOnly(instr.immLong)) {
+                null
+            } else {
+                val baseVn = if (instr.srcA >= 0) regVn.getOrNull(instr.srcA) ?: return null else -1
+                val idxVn = regVn.getOrNull(instr.srcB) ?: return null
+                val region = DynamoMemoryFlags.regionId(instr.immLong)
+                val regionEpoch = if (region == 0L) memRegionEpochs.values.sum() else (memRegionEpochs[region] ?: 0)
+                val epoch = wildcardMemEpoch * 10007 + regionEpoch
+                GvnExprKey.MemLoadKey(instr.opcode, baseVn, idxVn, instr.immLong, epoch)
+            }
+        }
+        DynamoOpcode.MEM_LEN -> {
+            if (!DynamoMemoryFlags.isReadOnly(instr.immLong)) {
+                null
+            } else {
+                val baseVn = if (instr.srcA >= 0) regVn.getOrNull(instr.srcA) ?: return null else -1
+                val region = DynamoMemoryFlags.regionId(instr.immLong)
+                val regionEpoch = if (region == 0L) memRegionEpochs.values.sum() else (memRegionEpochs[region] ?: 0)
+                val epoch = wildcardMemEpoch * 10007 + regionEpoch
+                GvnExprKey.MemLoadKey(instr.opcode, baseVn, -1, instr.immLong, epoch)
             }
         }
         DynamoOpcode.GET_STATIC -> {

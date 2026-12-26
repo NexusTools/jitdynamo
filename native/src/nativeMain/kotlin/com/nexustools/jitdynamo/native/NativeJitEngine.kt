@@ -35,7 +35,9 @@ class NativeJitEngine(
     val stats: DynamoExecutionStats = DynamoExecutionStats(),
     val optimizationLevel: DynamoOptimizationLevel = DynamoOptimizationLevel.O3,
     val intrinsicRegistry: DynamoPureIntrinsicRegistry = DynamoPureIntrinsicRegistry.DEFAULT,
-    val customPasses: List<DynamoIrOptimizationPass> = emptyList()
+    val customPasses: List<DynamoIrOptimizationPass> = emptyList(),
+    val enableLoopFuelCheck: Boolean = false,
+    val defaultLoopFuel: Long = Long.MAX_VALUE
 ) : AutoCloseable {
 
     private val abi: NativeCallingConvention = NativeArchitecture.defaultAbiFor(targetArchitecture)
@@ -43,7 +45,8 @@ class NativeJitEngine(
         abi = abi,
         optimizationLevel = optimizationLevel,
         intrinsicRegistry = intrinsicRegistry,
-        customPasses = customPasses
+        customPasses = customPasses,
+        enableLoopFuelCheck = enableLoopFuelCheck
     )
     private val trampoline = NativeRuntimeTrampoline()
     private val engineLock = NativeConditionLock()
@@ -122,7 +125,8 @@ class NativeJitEngine(
                     directCallTable = directCallTable,
                     moduleCalleeSlot = slot,
                     ownerSlab = codeSlab,
-                    moduleAlreadyOptimized = eagerNative
+                    moduleAlreadyOptimized = eagerNative,
+                    defaultLoopFuel = defaultLoopFuel
                 )
                 val winner = engineLock.withLock {
                     byId[decl.id]?.let { return@withLock it }
@@ -163,7 +167,8 @@ class NativeJitEngine(
                     directCallTable = directCallTable,
                     moduleCalleeSlot = slot,
                     ownerSlab = codeSlab,
-                    moduleAlreadyOptimized = eagerNative
+                    moduleAlreadyOptimized = eagerNative,
+                    defaultLoopFuel = defaultLoopFuel
                 )
                 byId[fnDecl.id] = compiledFn
                 byName[fnDecl.name] = compiledFn
@@ -330,7 +335,8 @@ class NativeJitEngine(
                     targetArchitecture = targetArchitecture,
                     functionLookup = functionLookup,
                     closureCompiler = ::getOrCompileClosure,
-                    interpretedFn = nestedInterp
+                    interpretedFn = nestedInterp,
+                    defaultLoopFuel = defaultLoopFuel
                 )
                 val winner = engineLock.withLock {
                     byId[decl.id]?.let { return@withLock it }
@@ -357,7 +363,8 @@ class NativeJitEngine(
                 targetArchitecture = targetArchitecture,
                 functionLookup = functionLookup,
                 closureCompiler = ::getOrCompileClosure,
-                interpretedFn = interpFn
+                interpretedFn = interpFn,
+                defaultLoopFuel = defaultLoopFuel
             )
             byId[effectiveFn.id] = compiled
             functionLookup[effectiveFn.id] = compiled
@@ -420,7 +427,8 @@ class NativeJitEngine(
                 targetArchitecture = targetArchitecture,
                 functionLookup = functionLookup,
                 closureCompiler = closureCompiler,
-                interpretedFn = nestedInterp
+                interpretedFn = nestedInterp,
+                defaultLoopFuel = defaultLoopFuel
             )
             byId[nested.id] = nestedCompiled
             functionLookup[nested.id] = nestedCompiled

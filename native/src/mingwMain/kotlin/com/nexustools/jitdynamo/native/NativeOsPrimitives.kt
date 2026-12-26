@@ -25,6 +25,7 @@ import platform.windows.DeleteCriticalSection
 import platform.windows.EnterCriticalSection
 import platform.windows.FlushInstructionCache
 import platform.windows.GetCurrentProcess
+import platform.windows.GetCurrentThreadId
 import platform.windows.GetLastError
 import platform.windows.INFINITE
 import platform.windows.InitializeConditionVariable
@@ -155,3 +156,5 @@ internal actual fun osSealExecutablePages(
 internal actual fun osFreeExecutablePages(basePtr: COpaquePointer, sizeBytes: Int) {
     VirtualFree(basePtr, 0uL, MEM_RELEASE.toUInt())
 }
+
+internal actual fun osCurrentThreadId(): Long = GetCurrentThreadId().toLong()

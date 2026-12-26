@@ -9,6 +9,7 @@ import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoInterfaceDecl
 import com.nexustools.jitdynamo.ir.DynamoLiveInterval
 import com.nexustools.jitdynamo.ir.DynamoLivenessAnalyzer
+import com.nexustools.jitdynamo.ir.DynamoMemoryFlags
 import com.nexustools.jitdynamo.ir.DynamoMethodDecl
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoTryRegion
@@ -29,7 +30,8 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
     private val constantPool: JvmConstantPoolBuilder,
     private val dexCompatible: Boolean = false,
     private val parentClassLoader: ClassLoader? = null,
-    private val moduleSuperResolver: ((String) -> String?)? = null
+    private val moduleSuperResolver: ((String) -> String?)? = null,
+    private val requiresLoopHooks: Boolean = true
 ) {
     class Label {
         internal var pc: Int = -1
@@ -95,7 +97,8 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         val enumsByName: Map<String, DynamoEnumDecl> = emptyMap(),
         val functionsByIdOrName: Map<String, JvmHooksContext.FunctionBinding> = emptyMap(),
         val knownInternalNames: Set<String> = emptySet(),
-        val parentClassLoader: ClassLoader? = null
+        val parentClassLoader: ClassLoader? = null,
+        val requiresLoopHooks: Boolean = true
     ) {
         fun resolveSuperInternalName(internalName: String): String? {
             val cls = classesByName[internalName]
@@ -499,11 +502,16 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
 
         val reachableBlocks = computeReachableBlocks(fn)
         val emittedBlockIds = fn.blocks.indices.filter { reachableBlocks[it] }
-        val backEdgeTargetBlocks = computeBackEdgeTargetBlocks(fn, emittedBlockIds)
+        val backEdgeTargetBlocks = if (requiresLoopHooks) {
+            computeBackEdgeTargetBlocks(fn, emittedBlockIds)
+        } else {
+            emptySet()
+        }
 
         val alwaysThisRegs = computeAlwaysThisRegisters(fn)
         val needsHooks = functionNeedsHooks(fn, moduleContext, alwaysThisRegs)
         val hooksSlot = if (needsHooks) nextSlot++ else -1
+        val arenaSlot = if (functionUsesArenaSlot(fn, effectiveRegTypes)) nextSlot++ else -1
         val loopBackEdgeSlot = if (backEdgeTargetBlocks.isNotEmpty()) nextSlot++ else -1
         val pendingExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
         val tempExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
@@ -572,6 +580,14 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                 "(Ljava/lang/Class;)Lcom/nexustools/jitdynamo/spi/DynamoRuntimeHooks;"
             )
             emitAstore(hooksSlot)
+        }
+        if (arenaSlot >= 0) {
+            emitInvokeStatic(
+                JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                "currentArenaOrNull",
+                "()Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;"
+            )
+            emitAstore(arenaSlot)
         }
         if (loopBackEdgeSlot >= 0) {
             emitIconst(0)
@@ -722,6 +738,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                             regSlots = regSlots,
                             effectiveRegTypes = effectiveRegTypes,
                             hooksSlot = hooksSlot,
+                            arenaSlot = arenaSlot,
                             pendingExSlot = pendingExSlot,
                             isConstructor = isConstructor,
                             moduleContext = moduleContext,
@@ -759,6 +776,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                         regSlots = regSlots,
                         effectiveRegTypes = effectiveRegTypes,
                         hooksSlot = hooksSlot,
+                        arenaSlot = arenaSlot,
                         pendingExSlot = pendingExSlot,
                         isConstructor = isConstructor,
                         moduleContext = moduleContext,
@@ -920,6 +938,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         regSlots: IntArray,
         effectiveRegTypes: Array<DynamoType>,
         hooksSlot: Int,
+        arenaSlot: Int = -1,
         pendingExSlot: Int,
         tempExSlot: Int,
         finallyByRegionIdx: Map<Int, FinallyRegionState>,
@@ -1189,9 +1208,14 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
 
         val reachableBlocks = computeReachableBlocks(fn)
         val emittedBlockIds = fn.blocks.indices.filter { reachableBlocks[it] }
-        val backEdgeTargetBlocks = computeBackEdgeTargetBlocks(fn, emittedBlockIds)
+        val backEdgeTargetBlocks = if (requiresLoopHooks) {
+            computeBackEdgeTargetBlocks(fn, emittedBlockIds)
+        } else {
+            emptySet()
+        }
 
         val hooksSlot = nextSlot++
+        val arenaSlot = if (functionUsesArenaSlot(fn, effectiveRegTypes)) nextSlot++ else -1
         val loopBackEdgeSlot = if (backEdgeTargetBlocks.isNotEmpty()) nextSlot++ else -1
         val pendingExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
         val tempExSlot = if (fn.tryRegions.isNotEmpty()) nextSlot++ else -1
@@ -1204,6 +1228,14 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             "(Ljava/lang/Class;)Lcom/nexustools/jitdynamo/spi/DynamoRuntimeHooks;"
         )
         emitAstore(hooksSlot)
+        if (arenaSlot >= 0) {
+            emitInvokeStatic(
+                JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                "currentArenaOrNull",
+                "()Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;"
+            )
+            emitAstore(arenaSlot)
+        }
         if (loopBackEdgeSlot >= 0) {
             emitIconst(0)
             emitIstore(loopBackEdgeSlot)
@@ -1364,6 +1396,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                             regSlots = regSlots,
                             effectiveRegTypes = effectiveRegTypes,
                             hooksSlot = hooksSlot,
+                            arenaSlot = arenaSlot,
                             pendingExSlot = pendingExSlot,
                             isConstructor = false,
                             moduleContext = moduleContext,
@@ -1413,6 +1446,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         regSlots: IntArray,
         effectiveRegTypes: Array<DynamoType>,
         hooksSlot: Int,
+        arenaSlot: Int = -1,
         pendingExSlot: Int,
         isConstructor: Boolean,
         moduleContext: ModuleCompileContext,
@@ -1636,6 +1670,38 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                 emitOp(0x94) // lcmp
                 emitCmpBranchResult(instr.predicate)
                 storeFromType(instr.dst, DynamoType.Bool)
+            }
+
+            DynamoOpcode.UDIV_I64 -> {
+                loadAsI64(instr.srcA)
+                loadAsI64(instr.srcB)
+                emitInvokeStatic("java/lang/Long", "divideUnsigned", "(JJ)J")
+                storeFromType(instr.dst, DynamoType.I64)
+            }
+            DynamoOpcode.UREM_I64 -> {
+                loadAsI64(instr.srcA)
+                loadAsI64(instr.srcB)
+                emitInvokeStatic("java/lang/Long", "remainderUnsigned", "(JJ)J")
+                storeFromType(instr.dst, DynamoType.I64)
+            }
+            DynamoOpcode.CMP_U64 -> {
+                loadAsI64(instr.srcA)
+                loadAsI64(instr.srcB)
+                emitInvokeStatic("java/lang/Long", "compareUnsigned", "(JJ)I")
+                emitCmpBranchResult(instr.predicate)
+                storeFromType(instr.dst, DynamoType.Bool)
+            }
+            DynamoOpcode.F64_TO_F32 -> {
+                loadAsF64(instr.srcA)
+                emitOp(0x90) // d2f
+                emitOp(0x8D) // f2d
+                storeFromType(instr.dst, DynamoType.F64)
+            }
+            DynamoOpcode.F32_TO_F64 -> {
+                loadAsF64(instr.srcA)
+                emitOp(0x90) // d2f
+                emitOp(0x8D) // f2d
+                storeFromType(instr.dst, DynamoType.F64)
             }
 
             DynamoOpcode.ADD_F64 -> { loadAsF64(instr.srcA); loadAsF64(instr.srcB); emitOp(0x63); storeFromType(instr.dst, DynamoType.F64) }
@@ -1983,10 +2049,29 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             }
 
             DynamoOpcode.NEW_ARRAY -> {
-                loadHooks()
-                pushArgsArray(instr.argRegs)
-                emitInvokeInterface(HOOKS_INTERNAL, "newArray", "([Ljava/lang/Object;)Ljava/lang/Object;")
-                storeBoxed(instr.dst)
+                val dstType = effectiveRegTypes[instr.dst]
+                val primAtype = (dstType as? DynamoType.ArrayOf)?.let { primitiveArrayTypeCode(it.elementType) }
+                if (dstType is DynamoType.ArrayOf && primAtype != null) {
+                    val elemType = dstType.elementType
+                    emitIconst(instr.argRegs.size)
+                    emitOp(0xBC) // newarray
+                    code.write(primAtype)
+                    val storeOp = primitiveArrayStoreOpcode(elemType)
+                    for (i in instr.argRegs.indices) {
+                        emitOp(0x59) // dup
+                        emitIconst(i)
+                        val argReg = instr.argRegs[i]
+                        loadRegSlot(regSlots[argReg], effectiveRegTypes[argReg])
+                        emitConvert(effectiveRegTypes[argReg], elemType)
+                        emitOp(storeOp)
+                    }
+                    storeFromType(instr.dst, dstType)
+                } else {
+                    loadHooks()
+                    pushArgsArray(instr.argRegs)
+                    emitInvokeInterface(HOOKS_INTERNAL, "newArray", "([Ljava/lang/Object;)Ljava/lang/Object;")
+                    storeBoxed(instr.dst)
+                }
             }
 
             DynamoOpcode.NEW_INSTANCE -> {
@@ -2127,19 +2212,35 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
             }
 
             DynamoOpcode.GET_INDEX -> {
-                loadHooks()
-                loadBoxed(instr.srcA)
-                loadBoxed(instr.srcB)
-                emitInvokeInterface(HOOKS_INTERNAL, "getIndex", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
-                storeBoxed(instr.dst)
+                val arrType = effectiveRegTypes[instr.srcA]
+                if (arrType is DynamoType.ArrayOf) {
+                    loadRegSlot(regSlots[instr.srcA], arrType)
+                    loadAsI32(instr.srcB)
+                    emitTypedArrayLoadOp(arrType.elementType, instr.dst, ::storeFromType)
+                } else {
+                    loadHooks()
+                    loadBoxed(instr.srcA)
+                    loadBoxed(instr.srcB)
+                    emitInvokeInterface(HOOKS_INTERNAL, "getIndex", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+                    storeBoxed(instr.dst)
+                }
             }
 
             DynamoOpcode.SET_INDEX -> {
-                loadHooks()
-                loadBoxed(instr.srcA)
-                loadBoxed(instr.srcB)
-                loadBoxed(instr.srcC)
-                emitInvokeInterface(HOOKS_INTERNAL, "setIndex", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V")
+                val arrType = effectiveRegTypes[instr.srcA]
+                if (arrType is DynamoType.ArrayOf) {
+                    loadRegSlot(regSlots[instr.srcA], arrType)
+                    loadAsI32(instr.srcB)
+                    loadRegSlot(regSlots[instr.srcC], effectiveRegTypes[instr.srcC])
+                    emitConvert(effectiveRegTypes[instr.srcC], arrType.elementType)
+                    emitOp(primitiveArrayStoreOpcode(arrType.elementType))
+                } else {
+                    loadHooks()
+                    loadBoxed(instr.srcA)
+                    loadBoxed(instr.srcB)
+                    loadBoxed(instr.srcC)
+                    emitInvokeInterface(HOOKS_INTERNAL, "setIndex", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V")
+                }
             }
 
             DynamoOpcode.DELETE_PROP -> {
@@ -2325,6 +2426,25 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                 storeBoxed(instr.dst)
             }
 
+            DynamoOpcode.CALL_INDIRECT_TABLE -> {
+                val tableName = if (instr.symbolIndex >= 0 && instr.symbolIndex < pool.symbols.size) {
+                    pool.symbols[instr.symbolIndex]
+                } else {
+                    ""
+                }
+                emitLdcClass(ownerInternalName)
+                loadHooks()
+                emitLdcString(tableName)
+                loadAsI32(instr.srcA)
+                pushArgsArray(instr.argRegs)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "callIndirectTable",
+                    "(Ljava/lang/Class;Lcom/nexustools/jitdynamo/spi/DynamoRuntimeHooks;Ljava/lang/String;I[Ljava/lang/Object;)Ljava/lang/Object;"
+                )
+                storeBoxed(instr.dst)
+            }
+
             DynamoOpcode.MAKE_CLOSURE -> {
                 val fnId = pool.symbols[instr.symbolIndex]
                 emitLdcClass(ownerInternalName)
@@ -2422,30 +2542,12 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
 
             DynamoOpcode.BRANCH_IF_TRUE, DynamoOpcode.BRANCH_IF_FALSE -> {
                 val branchTrue = instr.opcode == DynamoOpcode.BRANCH_IF_TRUE
-                val condType = effectiveRegTypes[instr.srcA]
-                loadRegSlot(regSlots[instr.srcA], condType)
-                when (condType) {
-                    DynamoType.Bool,
-                    DynamoType.I8,
-                    DynamoType.U8,
-                    DynamoType.I16,
-                    DynamoType.I32 -> Unit
-                    DynamoType.I64 -> {
-                        emitLconst(0L)
-                        emitOp(0x94) // lcmp
-                    }
-                    DynamoType.F32 -> {
-                        emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "isF32Truthy", "(F)Z")
-                    }
-                    DynamoType.F64 -> {
-                        emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "isF64Truthy", "(D)Z")
-                    }
-                    else -> {
-                        loadHooks()
-                        emitOp(0x5F) // swap
-                        emitInvokeInterface(HOOKS_INTERNAL, "isTruthy", "(Ljava/lang/Object;)Z")
-                    }
-                }
+                emitLoadConditionAsInt(
+                    condReg = instr.srcA,
+                    regSlots = regSlots,
+                    effectiveRegTypes = effectiveRegTypes,
+                    loadHooks = ::loadHooks
+                )
                 val targetLbl = branchLabelResolver(blockId, instr.targetBlock)
                 emitJump(if (branchTrue) 0x9A else 0x99, targetLbl) // ifne / ifeq
                 jumpToBlock(instr.falseBlock)
@@ -2600,6 +2702,395 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                 loadBoxed(instr.srcA)
                 emitInvokeInterface(HOOKS_INTERNAL, "awaitValue", "(Ljava/lang/Object;)Ljava/lang/Object;")
                 storeBoxed(instr.dst)
+            }
+
+            // ---- Typed 32-bit integer arithmetic, bitwise, comparison & F64 conversions ----
+            DynamoOpcode.ADD_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x60); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.SUB_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x64); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.MUL_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x68); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.DIV_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x6C); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.REM_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x70); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.NEG_I32 -> { loadAsI32(instr.srcA); emitOp(0x74); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.AND_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x7E); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.OR_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x80); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.XOR_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x82); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.SHL_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x78); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.SHR_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x7A); storeFromType(instr.dst, DynamoType.I32) }
+            DynamoOpcode.USHR_I32 -> { loadAsI32(instr.srcA); loadAsI32(instr.srcB); emitOp(0x7C); storeFromType(instr.dst, DynamoType.I32) }
+
+            DynamoOpcode.CMP_I32 -> {
+                loadAsI32(instr.srcA)
+                loadAsI32(instr.srcB)
+                val trueLbl = newLabel()
+                val endLbl = newLabel()
+                val branchOp = when (instr.predicate) {
+                    DynamoCmpPredicate.EQ -> 0x9F // if_icmpeq
+                    DynamoCmpPredicate.NE -> 0xA0 // if_icmpne
+                    DynamoCmpPredicate.LT -> 0xA1 // if_icmplt
+                    DynamoCmpPredicate.GE -> 0xA2 // if_icmpge
+                    DynamoCmpPredicate.GT -> 0xA3 // if_icmpgt
+                    DynamoCmpPredicate.LE -> 0xA4 // if_icmple
+                }
+                emitJump(branchOp, trueLbl)
+                emitIconst(0)
+                emitGoto(endLbl)
+                mark(trueLbl)
+                emitIconst(1)
+                mark(endLbl)
+                storeFromType(instr.dst, DynamoType.Bool)
+            }
+
+            DynamoOpcode.UDIV_I32 -> {
+                loadAsI32(instr.srcA)
+                loadAsI32(instr.srcB)
+                emitInvokeStatic("java/lang/Integer", "divideUnsigned", "(II)I")
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            DynamoOpcode.UREM_I32 -> {
+                loadAsI32(instr.srcA)
+                loadAsI32(instr.srcB)
+                emitInvokeStatic("java/lang/Integer", "remainderUnsigned", "(II)I")
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            DynamoOpcode.CMP_U32 -> {
+                loadAsI32(instr.srcA)
+                loadAsI32(instr.srcB)
+                emitInvokeStatic("java/lang/Integer", "compareUnsigned", "(II)I")
+                emitCmpBranchResult(instr.predicate)
+                storeFromType(instr.dst, DynamoType.Bool)
+            }
+
+            DynamoOpcode.CONV_I32_F64 -> { loadAsI32(instr.srcA); emitOp(0x87); storeFromType(instr.dst, DynamoType.F64) }
+            DynamoOpcode.CONV_F64_I32 -> { loadAsF64(instr.srcA); emitOp(0x8E); storeFromType(instr.dst, DynamoType.I32) }
+
+            // ---- Bitcasts & branchless select ----
+            DynamoOpcode.F64_TO_BITS_I64 -> {
+                loadAsF64(instr.srcA)
+                emitInvokeStatic("java/lang/Double", "doubleToRawLongBits", "(D)J")
+                storeFromType(instr.dst, DynamoType.I64)
+            }
+            DynamoOpcode.I64_BITS_TO_F64 -> {
+                loadAsI64(instr.srcA)
+                emitInvokeStatic("java/lang/Double", "longBitsToDouble", "(J)D")
+                storeFromType(instr.dst, DynamoType.F64)
+            }
+            DynamoOpcode.SELECT_I32 -> {
+                emitSelect(instr, DynamoType.I32, regSlots, effectiveRegTypes, ::loadHooks, ::loadAsI32, ::storeFromType)
+            }
+            DynamoOpcode.SELECT_I64 -> {
+                emitSelect(instr, DynamoType.I64, regSlots, effectiveRegTypes, ::loadHooks, ::loadAsI64, ::storeFromType)
+            }
+            DynamoOpcode.SELECT_F64 -> {
+                emitSelect(instr, DynamoType.F64, regSlots, effectiveRegTypes, ::loadHooks, ::loadAsF64, ::storeFromType)
+            }
+
+            // ---- Hardware & transcendental FP math ----
+            DynamoOpcode.SQRT_F64 -> emitMathUnary("java/lang/Math", "sqrt", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.ABS_F64 -> emitMathUnary("java/lang/Math", "abs", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.MIN_F64 -> emitMathBinary("java/lang/Math", "min", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.MAX_F64 -> emitMathBinary("java/lang/Math", "max", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.FLOOR_F64 -> emitMathUnary("java/lang/Math", "floor", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.CEIL_F64 -> emitMathUnary("java/lang/Math", "ceil", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.TRUNC_F64 -> emitMathUnary(JvmMathSupport.INTERNAL_NAME, "trunc", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.COPYSIGN_F64 -> emitMathBinary("java/lang/Math", "copySign", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.FMA_F64 -> {
+                loadAsF64(instr.srcA)
+                loadAsF64(instr.srcB)
+                loadAsF64(instr.srcC)
+                emitInvokeStatic("java/lang/Math", "fma", "(DDD)D")
+                storeFromType(instr.dst, DynamoType.F64)
+            }
+            DynamoOpcode.EXP_F64 -> emitMathUnary("java/lang/Math", "exp", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.EXPM1_F64 -> emitMathUnary("java/lang/Math", "expm1", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.LOG_F64 -> emitMathUnary("java/lang/Math", "log", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.LOG1P_F64 -> emitMathUnary("java/lang/Math", "log1p", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.POW_F64 -> emitMathBinary("java/lang/Math", "pow", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.SIN_F64 -> emitMathUnary("java/lang/Math", "sin", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.COS_F64 -> emitMathUnary("java/lang/Math", "cos", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.TANH_F64 -> emitMathUnary("java/lang/Math", "tanh", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.SINH_F64 -> emitMathUnary("java/lang/Math", "sinh", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.COSH_F64 -> emitMathUnary("java/lang/Math", "cosh", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.ATAN2_F64 -> emitMathBinary("java/lang/Math", "atan2", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.ERF_F64 -> emitMathUnary(JvmMathSupport.INTERNAL_NAME, "erf", instr, ::loadAsF64, ::storeFromType)
+            DynamoOpcode.HYPOT_F64 -> emitMathBinary("java/lang/Math", "hypot", instr, ::loadAsF64, ::storeFromType)
+
+            // ---- Typed buffer / linear arena memory operations ----
+            DynamoOpcode.MEM_LOAD_F64 -> emitMemLoad(
+                instr = instr,
+                elemType = DynamoType.F64,
+                elemBytes = 8,
+                arenaMethod = "readF64",
+                arenaDesc = "(I)D",
+                bytesHelper = "readF64Bytes",
+                bytesDesc = "([BI)D",
+                dynHelper = "memLoadF64",
+                dynDesc = "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)D",
+                arrayLoadOp = 0x31,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed,
+                storeFromType = ::storeFromType
+            )
+            DynamoOpcode.MEM_STORE_F64 -> emitMemStore(
+                instr = instr,
+                elemType = DynamoType.F64,
+                elemBytes = 8,
+                arenaMethod = "writeF64",
+                arenaDesc = "(ID)V",
+                bytesHelper = "writeF64Bytes",
+                bytesDesc = "([BID)V",
+                dynHelper = "memStoreF64",
+                dynDesc = "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJD)V",
+                arrayStoreOp = 0x52,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed,
+                loadVal = ::loadAsF64
+            )
+            DynamoOpcode.MEM_LOAD_I32 -> emitMemLoad(
+                instr = instr,
+                elemType = DynamoType.I32,
+                elemBytes = 4,
+                arenaMethod = "readI32",
+                arenaDesc = "(I)I",
+                bytesHelper = "readI32Bytes",
+                bytesDesc = "([BI)I",
+                dynHelper = "memLoadI32",
+                dynDesc = "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)I",
+                arrayLoadOp = 0x2E,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed,
+                storeFromType = ::storeFromType
+            )
+            DynamoOpcode.MEM_STORE_I32 -> emitMemStore(
+                instr = instr,
+                elemType = DynamoType.I32,
+                elemBytes = 4,
+                arenaMethod = "writeI32",
+                arenaDesc = "(II)V",
+                bytesHelper = "writeI32Bytes",
+                bytesDesc = "([BII)V",
+                dynHelper = "memStoreI32",
+                dynDesc = "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJI)V",
+                arrayStoreOp = 0x4F,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed,
+                loadVal = ::loadAsI32
+            )
+            DynamoOpcode.MEM_LOAD_I64 -> emitMemLoad(
+                instr = instr,
+                elemType = DynamoType.I64,
+                elemBytes = 8,
+                arenaMethod = "readI64",
+                arenaDesc = "(I)J",
+                bytesHelper = "readI64Bytes",
+                bytesDesc = "([BI)J",
+                dynHelper = "memLoadI64",
+                dynDesc = "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)J",
+                arrayLoadOp = 0x2F,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed,
+                storeFromType = ::storeFromType
+            )
+            DynamoOpcode.MEM_STORE_I64 -> emitMemStore(
+                instr = instr,
+                elemType = DynamoType.I64,
+                elemBytes = 8,
+                arenaMethod = "writeI64",
+                arenaDesc = "(IJ)V",
+                bytesHelper = "writeI64Bytes",
+                bytesDesc = "([BIJ)V",
+                dynHelper = "memStoreI64",
+                dynDesc = "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJJ)V",
+                arrayStoreOp = 0x50,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed,
+                loadVal = ::loadAsI64
+            )
+            DynamoOpcode.MEM_LOAD_U8 -> emitMemLoadU8(
+                instr = instr,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed,
+                storeFromType = ::storeFromType
+            )
+            DynamoOpcode.MEM_STORE_U8 -> emitMemStoreU8(
+                instr = instr,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed
+            )
+            DynamoOpcode.MEM_LOAD_I8 -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memLoadI8",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)I"
+                )
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            DynamoOpcode.MEM_LOAD_I16 -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memLoadI16",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)I"
+                )
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            DynamoOpcode.MEM_LOAD_U16 -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memLoadU16",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)I"
+                )
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            DynamoOpcode.MEM_STORE_I16 -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                loadAsI32(instr.srcC)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memStoreI16",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJI)V"
+                )
+            }
+            DynamoOpcode.MEM_LOAD_F32 -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memLoadF32",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)D"
+                )
+                storeFromType(instr.dst, DynamoType.F64)
+            }
+            DynamoOpcode.MEM_STORE_F32 -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                loadAsF64(instr.srcC)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memStoreF32",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJD)V"
+                )
+            }
+            DynamoOpcode.MEM_GROW -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+                loadAsI32(instr.srcB)
+                if (instr.srcC >= 0) loadAsI32(instr.srcC)
+                else if (instr.immLong > 0L) emitIconst(instr.immLong.toInt())
+                else emitIconst(Int.MAX_VALUE)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memGrow",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;II)I"
+                )
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            DynamoOpcode.MEM_COPY -> emitMemCopy(
+                instr = instr,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed
+            )
+            DynamoOpcode.MEM_FILL -> emitMemFill(
+                instr = instr,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadAsI32 = ::loadAsI32,
+                loadAsI64 = ::loadAsI64,
+                loadBoxed = ::loadBoxed
+            )
+            DynamoOpcode.MEM_LEN -> emitMemLen(
+                instr = instr,
+                arenaSlot = arenaSlot,
+                regSlots = regSlots,
+                effectiveRegTypes = effectiveRegTypes,
+                loadBoxed = ::loadBoxed,
+                storeFromType = ::storeFromType
+            )
+
+            DynamoOpcode.HOST_SYSCALL -> {
+                val target = pool.symbols[instr.symbolIndex]
+                if (!instr.immBool) {
+                    loadHooks()
+                    emitLdcString(target)
+                    pushArgsArray(instr.argRegs)
+                    emitInvokeStatic(
+                        JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                        "hostSyscall",
+                        "(Lcom/nexustools/jitdynamo/spi/DynamoRuntimeHooks;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;"
+                    )
+                    storeBoxed(instr.dst)
+                } else {
+                    val capId = (instr.immLong ushr 32).toInt()
+                    val opId = instr.immLong.toInt()
+                    loadHooks()
+                    emitLdcString(target)
+                    emitIconst(capId)
+                    emitIconst(opId)
+                    loadAsI32(instr.srcA)
+                    loadAsI32(instr.srcB)
+                    loadAsI32(instr.srcC)
+                    loadAsI32(instr.argRegs[0])
+                    emitInvokeStatic(
+                        JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                        "hostSyscallArena",
+                        "(Lcom/nexustools/jitdynamo/spi/DynamoRuntimeHooks;Ljava/lang/String;IIIIII)I"
+                    )
+                    storeFromType(instr.dst, DynamoType.I32)
+                }
             }
         }
     }
@@ -2955,6 +3446,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         DynamoType.Str -> SlotBucket.RefSlot(JvmTypeDescriptor.STRING_INTERNAL)
         is DynamoType.Ref -> SlotBucket.RefSlot(JvmTypeDescriptor.toInternalName(type.fqn))
         is DynamoType.GenericRef -> SlotBucket.RefSlot(JvmTypeDescriptor.toInternalName(type.fqn))
+        is DynamoType.ArrayOf -> SlotBucket.RefSlot(JvmTypeDescriptor.descriptorOf(type))
         else -> SlotBucket.RefSlot(JvmTypeDescriptor.OBJECT_INTERNAL)
     }
 
@@ -3055,6 +3547,17 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
         is DynamoType.GenericRef -> {
             val resolved = resolveKnownJvmInternalName(type.fqn, context)
             if (resolved != null) DynamoType.Ref(resolved) else DynamoType.Dynamic
+        }
+        is DynamoType.ArrayOf -> when (type.elementType) {
+            DynamoType.Bool,
+            DynamoType.I8,
+            DynamoType.U8,
+            DynamoType.I16,
+            DynamoType.I32,
+            DynamoType.I64,
+            DynamoType.F32,
+            DynamoType.F64 -> type
+            else -> DynamoType.Dynamic
         }
         else -> DynamoType.Dynamic
     }
@@ -3528,10 +4031,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                 when (instr.opcode) {
                     DynamoOpcode.STR_CONCAT_N,
                     DynamoOpcode.NEW_OBJECT,
-                    DynamoOpcode.NEW_ARRAY,
                     DynamoOpcode.CONSTRUCT,
-                    DynamoOpcode.GET_INDEX,
-                    DynamoOpcode.SET_INDEX,
                     DynamoOpcode.DELETE_PROP,
                     DynamoOpcode.DELETE_INDEX,
                     DynamoOpcode.CALL_DYNAMIC,
@@ -3541,7 +4041,20 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                     DynamoOpcode.STORE_CELL,
                     DynamoOpcode.DEFINE_ENV,
                     DynamoOpcode.THROW,
-                    DynamoOpcode.AWAIT -> return true
+                    DynamoOpcode.AWAIT,
+                    DynamoOpcode.HOST_SYSCALL -> return true
+
+                    DynamoOpcode.NEW_ARRAY -> {
+                        val dstType = effectiveLocalType(fn.registerTypes[instr.dst], moduleContext)
+                        if (dstType !is DynamoType.ArrayOf || primitiveArrayTypeCode(dstType.elementType) == null) {
+                            return true
+                        }
+                    }
+
+                    DynamoOpcode.GET_INDEX, DynamoOpcode.SET_INDEX -> {
+                        val arrType = effectiveLocalType(fn.registerTypes[instr.srcA], moduleContext)
+                        if (arrType !is DynamoType.ArrayOf) return true
+                    }
 
                     DynamoOpcode.DYN_CAST -> {
                         val targetType = instr.typeArg ?: fn.registerTypes[instr.dst]
@@ -3617,12 +4130,631 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
                         }
                     }
 
+                    DynamoOpcode.SELECT_I32, DynamoOpcode.SELECT_I64, DynamoOpcode.SELECT_F64 -> {
+                        val condType = effectiveLocalType(fn.registerTypes[instr.srcC], moduleContext)
+                        if (!condType.isPrimitiveNumeric()) {
+                            return true
+                        }
+                    }
+
                     else -> Unit
                 }
                 updateThisRegsForInstruction(instr, blockThisRegs)
             }
         }
         return false
+    }
+
+    private inline fun emitLoadConditionAsInt(
+        condReg: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadHooks: () -> Unit
+    ) {
+        val condType = effectiveRegTypes[condReg]
+        when (condType) {
+            DynamoType.Bool,
+            DynamoType.I8,
+            DynamoType.U8,
+            DynamoType.I16,
+            DynamoType.I32 -> loadRegSlot(regSlots[condReg], condType)
+            DynamoType.I64 -> {
+                loadRegSlot(regSlots[condReg], condType)
+                emitLconst(0L)
+                emitOp(0x94) // lcmp
+            }
+            DynamoType.F32 -> {
+                loadRegSlot(regSlots[condReg], condType)
+                emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "isF32Truthy", "(F)Z")
+            }
+            DynamoType.F64 -> {
+                loadRegSlot(regSlots[condReg], condType)
+                emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "isF64Truthy", "(D)Z")
+            }
+            else -> {
+                loadHooks()
+                loadRegSlot(regSlots[condReg], condType)
+                emitConvert(condType, DynamoType.Dynamic)
+                emitInvokeInterface(HOOKS_INTERNAL, "isTruthy", "(Ljava/lang/Object;)Z")
+            }
+        }
+    }
+
+    private inline fun emitSelect(
+        instr: DynamoInstruction,
+        resultType: DynamoType,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadHooks: () -> Unit,
+        loadVal: (Int) -> Unit,
+        storeFromType: (Int, DynamoType) -> Unit
+    ) {
+        emitLoadConditionAsInt(instr.srcC, regSlots, effectiveRegTypes, loadHooks)
+        val falseLbl = newLabel()
+        val endLbl = newLabel()
+        emitIfeq(falseLbl)
+        loadVal(instr.srcA)
+        emitGoto(endLbl)
+        mark(falseLbl)
+        loadVal(instr.srcB)
+        mark(endLbl)
+        storeFromType(instr.dst, resultType)
+    }
+
+    private inline fun emitMathUnary(
+        ownerInternal: String,
+        methodName: String,
+        instr: DynamoInstruction,
+        loadAsF64: (Int) -> Unit,
+        storeFromType: (Int, DynamoType) -> Unit
+    ) {
+        loadAsF64(instr.srcA)
+        emitInvokeStatic(ownerInternal, methodName, "(D)D")
+        storeFromType(instr.dst, DynamoType.F64)
+    }
+
+    private inline fun emitMathBinary(
+        ownerInternal: String,
+        methodName: String,
+        instr: DynamoInstruction,
+        loadAsF64: (Int) -> Unit,
+        storeFromType: (Int, DynamoType) -> Unit
+    ) {
+        loadAsF64(instr.srcA)
+        loadAsF64(instr.srcB)
+        emitInvokeStatic(ownerInternal, methodName, "(DD)D")
+        storeFromType(instr.dst, DynamoType.F64)
+    }
+
+    private fun primitiveArrayTypeCode(elemType: DynamoType): Int? = when (elemType) {
+        DynamoType.Bool -> 4
+        DynamoType.F32 -> 6
+        DynamoType.F64 -> 7
+        DynamoType.I8, DynamoType.U8 -> 8
+        DynamoType.I16 -> 9
+        DynamoType.I32 -> 10
+        DynamoType.I64 -> 11
+        else -> null
+    }
+
+    private fun primitiveArrayStoreOpcode(elemType: DynamoType): Int = when (elemType) {
+        DynamoType.F64 -> 0x52 // dastore
+        DynamoType.I32 -> 0x4F // iastore
+        DynamoType.I64 -> 0x50 // lastore
+        DynamoType.F32 -> 0x51 // fastore
+        DynamoType.I8, DynamoType.U8, DynamoType.Bool -> 0x54 // bastore
+        DynamoType.I16 -> 0x56 // sastore
+        else -> 0x53 // aastore
+    }
+
+    private inline fun emitTypedArrayLoadOp(
+        elemType: DynamoType,
+        dst: Int,
+        storeFromType: (Int, DynamoType) -> Unit
+    ) {
+        when (elemType) {
+            DynamoType.F64 -> { emitOp(0x31); storeFromType(dst, DynamoType.F64) }
+            DynamoType.I32 -> { emitOp(0x2E); storeFromType(dst, DynamoType.I32) }
+            DynamoType.I64 -> { emitOp(0x2F); storeFromType(dst, DynamoType.I64) }
+            DynamoType.F32 -> { emitOp(0x30); storeFromType(dst, DynamoType.F32) }
+            DynamoType.I8 -> { emitOp(0x33); storeFromType(dst, DynamoType.I8) }
+            DynamoType.U8 -> { emitOp(0x33); emitIconst(0xFF); emitOp(0x7E); storeFromType(dst, DynamoType.U8) }
+            DynamoType.I16 -> { emitOp(0x35); storeFromType(dst, DynamoType.I16) }
+            DynamoType.Bool -> { emitOp(0x33); storeFromType(dst, DynamoType.Bool) }
+            else -> { emitOp(0x32); storeFromType(dst, elemType) }
+        }
+    }
+
+    private fun functionUsesArenaSlot(fn: DynamoFunctionDecl, effectiveRegTypes: Array<DynamoType>): Boolean {
+        for (b in fn.blocks) {
+            for (ins in b.instructions) {
+                when (ins.opcode) {
+                    DynamoOpcode.MEM_LOAD_F64,
+                    DynamoOpcode.MEM_STORE_F64,
+                    DynamoOpcode.MEM_LOAD_I32,
+                    DynamoOpcode.MEM_STORE_I32,
+                    DynamoOpcode.MEM_LOAD_I64,
+                    DynamoOpcode.MEM_STORE_I64,
+                    DynamoOpcode.MEM_LOAD_U8,
+                    DynamoOpcode.MEM_STORE_U8,
+                    DynamoOpcode.MEM_LOAD_I8,
+                    DynamoOpcode.MEM_LOAD_I16,
+                    DynamoOpcode.MEM_LOAD_U16,
+                    DynamoOpcode.MEM_LOAD_F32,
+                    DynamoOpcode.MEM_STORE_I16,
+                    DynamoOpcode.MEM_STORE_F32,
+                    DynamoOpcode.MEM_GROW,
+                    DynamoOpcode.MEM_FILL,
+                    DynamoOpcode.MEM_LEN -> {
+                        val baseType = if (ins.srcA >= 0) effectiveRegTypes[ins.srcA] else null
+                        if (baseType == null || baseType.isIntegerLike() || baseType == DynamoType.Dynamic) {
+                            return true
+                        }
+                    }
+                    DynamoOpcode.MEM_COPY -> {
+                        if (ins.argRegs.isEmpty()) return true
+                        val dstType = if (ins.srcA >= 0) effectiveRegTypes[ins.srcA] else null
+                        val srcType = if (ins.srcB >= 0) effectiveRegTypes[ins.srcB] else null
+                        if (dstType == null || dstType.isIntegerLike() || dstType == DynamoType.Dynamic ||
+                            srcType == null || srcType.isIntegerLike() || srcType == DynamoType.Dynamic
+                        ) {
+                            return true
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        return false
+    }
+
+    private inline fun emitArenaByteOffset(
+        offsetReg: Int,
+        immLong: Long,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit
+    ) {
+        val scale = DynamoMemoryFlags.byteScale(immLong)
+        val effectiveScale = if (scale > 0) scale else 1
+        if (effectiveScale == 1 && effectiveRegTypes[offsetReg] == DynamoType.I32) {
+            loadAsI32(offsetReg)
+        } else {
+            loadAsI64(offsetReg)
+            if (effectiveScale > 1) {
+                emitLconst(effectiveScale.toLong())
+                emitOp(0x69) // lmul
+            }
+            emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "checkedOffset", "(J)I")
+        }
+    }
+
+    private inline fun emitArrayIndexFromOffset(
+        offsetReg: Int,
+        immLong: Long,
+        elemBytes: Int,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit
+    ) {
+        val scale = DynamoMemoryFlags.byteScale(immLong)
+        if ((scale == 0 || scale == elemBytes) && effectiveRegTypes[offsetReg] == DynamoType.I32) {
+            loadAsI32(offsetReg)
+        } else if (scale == 0 || scale == elemBytes) {
+            loadAsI64(offsetReg)
+            emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "checkedOffset", "(J)I")
+        } else if (scale == 1 && effectiveRegTypes[offsetReg] == DynamoType.I32) {
+            loadAsI32(offsetReg)
+            emitIconst(elemBytes)
+            emitOp(0x6C) // idiv
+        } else {
+            loadAsI64(offsetReg)
+            if (scale > 1) {
+                emitLconst(scale.toLong())
+                emitOp(0x69) // lmul
+            }
+            emitLconst(elemBytes.toLong())
+            emitOp(0x6D) // ldiv
+            emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "checkedOffset", "(J)I")
+        }
+    }
+
+    private inline fun emitCheckedArenaIntArg(
+        reg: Int,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit
+    ) {
+        if (effectiveRegTypes[reg] == DynamoType.I32) {
+            loadAsI32(reg)
+        } else {
+            loadAsI64(reg)
+            emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "checkedOffset", "(J)I")
+        }
+    }
+
+    private fun emitRequireArena(arenaSlot: Int) {
+        if (arenaSlot >= 0) {
+            emitAload(arenaSlot)
+        } else {
+            emitAconstNull()
+        }
+        emitInvokeStatic(
+            JvmDynamoRuntimeSupport.INTERNAL_NAME,
+            "requireArena",
+            "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;)Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;"
+        )
+    }
+
+    private fun isDirectArenaType(type: DynamoType): Boolean =
+        type is DynamoType.Ref && JvmTypeDescriptor.toInternalName(type.fqn) == ARENA_INTERNAL
+
+    private inline fun emitMemLoad(
+        instr: DynamoInstruction,
+        elemType: DynamoType,
+        elemBytes: Int,
+        arenaMethod: String,
+        arenaDesc: String,
+        bytesHelper: String,
+        bytesDesc: String,
+        dynHelper: String,
+        dynDesc: String,
+        arrayLoadOp: Int,
+        arenaSlot: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit,
+        loadBoxed: (Int) -> Unit,
+        storeFromType: (Int, DynamoType) -> Unit
+    ) {
+        val baseType = if (instr.srcA >= 0) effectiveRegTypes[instr.srcA] else null
+        when {
+            baseType == null -> {
+                emitRequireArena(arenaSlot)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitInvokeVirtual(ARENA_INTERNAL, arenaMethod, arenaDesc)
+                storeFromType(instr.dst, elemType)
+            }
+            isDirectArenaType(baseType) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitInvokeVirtual(ARENA_INTERNAL, arenaMethod, arenaDesc)
+                storeFromType(instr.dst, elemType)
+            }
+            baseType is DynamoType.ArrayOf && baseType.elementType == elemType -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArrayIndexFromOffset(instr.srcB, instr.immLong, elemBytes, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitOp(arrayLoadOp)
+                storeFromType(instr.dst, elemType)
+            }
+            baseType is DynamoType.ArrayOf && (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, bytesHelper, bytesDesc)
+                storeFromType(instr.dst, elemType)
+            }
+            else -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                loadBoxed(instr.srcA)
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, dynHelper, dynDesc)
+                storeFromType(instr.dst, elemType)
+            }
+        }
+    }
+
+    private inline fun emitMemStore(
+        instr: DynamoInstruction,
+        elemType: DynamoType,
+        elemBytes: Int,
+        arenaMethod: String,
+        arenaDesc: String,
+        bytesHelper: String,
+        bytesDesc: String,
+        dynHelper: String,
+        dynDesc: String,
+        arrayStoreOp: Int,
+        arenaSlot: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit,
+        loadBoxed: (Int) -> Unit,
+        loadVal: (Int) -> Unit
+    ) {
+        val baseType = if (instr.srcA >= 0) effectiveRegTypes[instr.srcA] else null
+        when {
+            baseType == null -> {
+                emitRequireArena(arenaSlot)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                loadVal(instr.srcC)
+                emitInvokeVirtual(ARENA_INTERNAL, arenaMethod, arenaDesc)
+            }
+            isDirectArenaType(baseType) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                loadVal(instr.srcC)
+                emitInvokeVirtual(ARENA_INTERNAL, arenaMethod, arenaDesc)
+            }
+            baseType is DynamoType.ArrayOf && baseType.elementType == elemType -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArrayIndexFromOffset(instr.srcB, instr.immLong, elemBytes, effectiveRegTypes, loadAsI32, loadAsI64)
+                loadVal(instr.srcC)
+                emitOp(arrayStoreOp)
+            }
+            baseType is DynamoType.ArrayOf && (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                loadVal(instr.srcC)
+                emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, bytesHelper, bytesDesc)
+            }
+            else -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                loadBoxed(instr.srcA)
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                loadVal(instr.srcC)
+                emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, dynHelper, dynDesc)
+            }
+        }
+    }
+
+    private inline fun emitMemLoadU8(
+        instr: DynamoInstruction,
+        arenaSlot: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit,
+        loadBoxed: (Int) -> Unit,
+        storeFromType: (Int, DynamoType) -> Unit
+    ) {
+        val baseType = if (instr.srcA >= 0) effectiveRegTypes[instr.srcA] else null
+        when {
+            baseType == null -> {
+                emitRequireArena(arenaSlot)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitInvokeVirtual(ARENA_INTERNAL, "readU8", "(I)I")
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            isDirectArenaType(baseType) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitInvokeVirtual(ARENA_INTERNAL, "readU8", "(I)I")
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            baseType is DynamoType.ArrayOf && (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitOp(0x33) // baload
+                emitIconst(0xFF)
+                emitOp(0x7E) // iand
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            else -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                loadBoxed(instr.srcA)
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memLoadU8",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJ)I"
+                )
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+        }
+    }
+
+    private inline fun emitMemStoreU8(
+        instr: DynamoInstruction,
+        arenaSlot: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit,
+        loadBoxed: (Int) -> Unit
+    ) {
+        val baseType = if (instr.srcA >= 0) effectiveRegTypes[instr.srcA] else null
+        when {
+            baseType == null -> {
+                emitRequireArena(arenaSlot)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                loadAsI32(instr.srcC)
+                emitInvokeVirtual(ARENA_INTERNAL, "writeU8", "(II)V")
+            }
+            isDirectArenaType(baseType) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                loadAsI32(instr.srcC)
+                emitInvokeVirtual(ARENA_INTERNAL, "writeU8", "(II)V")
+            }
+            baseType is DynamoType.ArrayOf && (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitArenaByteOffset(instr.srcB, instr.immLong, effectiveRegTypes, loadAsI32, loadAsI64)
+                loadAsI32(instr.srcC)
+                emitOp(0x54) // bastore
+            }
+            else -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                loadBoxed(instr.srcA)
+                loadAsI64(instr.srcB)
+                emitLconst(instr.immLong)
+                loadAsI32(instr.srcC)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memStoreU8",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJI)V"
+                )
+            }
+        }
+    }
+
+    private inline fun emitMemCopy(
+        instr: DynamoInstruction,
+        arenaSlot: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit,
+        loadBoxed: (Int) -> Unit
+    ) {
+        if (instr.argRegs.isEmpty()) {
+            emitRequireArena(arenaSlot)
+            emitCheckedArenaIntArg(instr.srcA, effectiveRegTypes, loadAsI32, loadAsI64)
+            emitCheckedArenaIntArg(instr.srcB, effectiveRegTypes, loadAsI32, loadAsI64)
+            emitCheckedArenaIntArg(instr.srcC, effectiveRegTypes, loadAsI32, loadAsI64)
+            emitInvokeVirtual(ARENA_INTERNAL, "copyRange", "(III)V")
+            return
+        }
+        val dstType = if (instr.srcA >= 0) effectiveRegTypes[instr.srcA] else null
+        val srcType = if (instr.srcB >= 0) effectiveRegTypes[instr.srcB] else null
+        val isDstBytes = dstType is DynamoType.ArrayOf && (dstType.elementType == DynamoType.I8 || dstType.elementType == DynamoType.U8)
+        val isSrcBytes = srcType is DynamoType.ArrayOf && (srcType.elementType == DynamoType.I8 || srcType.elementType == DynamoType.U8)
+        if (isDstBytes && isSrcBytes) {
+            loadRegSlot(regSlots[instr.srcA], dstType!!)
+            emitCheckedArenaIntArg(instr.argRegs[0], effectiveRegTypes, loadAsI32, loadAsI64)
+            loadRegSlot(regSlots[instr.srcB], srcType!!)
+            emitCheckedArenaIntArg(instr.argRegs[1], effectiveRegTypes, loadAsI32, loadAsI64)
+            emitCheckedArenaIntArg(instr.srcC, effectiveRegTypes, loadAsI32, loadAsI64)
+            emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "copyBytesRange", "([BI[BII)V")
+            return
+        }
+        if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+        if (instr.srcA >= 0) loadBoxed(instr.srcA) else emitAconstNull()
+        loadAsI64(instr.argRegs[0])
+        if (instr.srcB >= 0) loadBoxed(instr.srcB) else emitAconstNull()
+        loadAsI64(instr.argRegs[1])
+        loadAsI64(instr.srcC)
+        emitInvokeStatic(
+            JvmDynamoRuntimeSupport.INTERNAL_NAME,
+            "memCopy",
+            "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JLjava/lang/Object;JJ)V"
+        )
+    }
+
+    private fun emitMemFill(
+        instr: DynamoInstruction,
+        arenaSlot: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadAsI32: (Int) -> Unit,
+        loadAsI64: (Int) -> Unit,
+        loadBoxed: (Int) -> Unit
+    ) {
+        val baseType = if (instr.srcA >= 0) effectiveRegTypes[instr.srcA] else null
+        fun pushFillByte() {
+            if (instr.argRegs.isNotEmpty()) {
+                loadAsI32(instr.argRegs[0])
+                emitOp(0x91) // i2b
+            } else {
+                emitIconst(((instr.immLong ushr 8) and 0xFFL).toByte().toInt())
+            }
+        }
+        when {
+            baseType == null -> {
+                emitRequireArena(arenaSlot)
+                emitCheckedArenaIntArg(instr.srcB, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitCheckedArenaIntArg(instr.srcC, effectiveRegTypes, loadAsI32, loadAsI64)
+                pushFillByte()
+                emitInvokeVirtual(ARENA_INTERNAL, "fillBytes", "(IIB)V")
+            }
+            isDirectArenaType(baseType) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitCheckedArenaIntArg(instr.srcB, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitCheckedArenaIntArg(instr.srcC, effectiveRegTypes, loadAsI32, loadAsI64)
+                pushFillByte()
+                emitInvokeVirtual(ARENA_INTERNAL, "fillBytes", "(IIB)V")
+            }
+            baseType is DynamoType.ArrayOf && (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitCheckedArenaIntArg(instr.srcB, effectiveRegTypes, loadAsI32, loadAsI64)
+                emitCheckedArenaIntArg(instr.srcC, effectiveRegTypes, loadAsI32, loadAsI64)
+                pushFillByte()
+                emitInvokeStatic(JvmDynamoRuntimeSupport.INTERNAL_NAME, "fillBytesRange", "([BIIB)V")
+            }
+            else -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                loadBoxed(instr.srcA)
+                loadAsI64(instr.srcB)
+                loadAsI64(instr.srcC)
+                pushFillByte()
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memFill",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;JJB)V"
+                )
+            }
+        }
+    }
+
+    private inline fun emitMemLen(
+        instr: DynamoInstruction,
+        arenaSlot: Int,
+        regSlots: IntArray,
+        effectiveRegTypes: Array<DynamoType>,
+        loadBoxed: (Int) -> Unit,
+        storeFromType: (Int, DynamoType) -> Unit
+    ) {
+        val baseType = if (instr.srcA >= 0) effectiveRegTypes[instr.srcA] else null
+        val scale = DynamoMemoryFlags.byteScale(instr.immLong)
+        when {
+            baseType == null -> {
+                emitRequireArena(arenaSlot)
+                emitInvokeVirtual(ARENA_INTERNAL, "getByteLength", "()I")
+                if (scale > 1) {
+                    emitIconst(scale)
+                    emitOp(0x6C) // idiv
+                }
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            isDirectArenaType(baseType) -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitInvokeVirtual(ARENA_INTERNAL, "getByteLength", "()I")
+                if (scale > 1) {
+                    emitIconst(scale)
+                    emitOp(0x6C) // idiv
+                }
+                storeFromType(instr.dst, DynamoType.I32)
+            }
+            baseType is DynamoType.ArrayOf -> {
+                loadRegSlot(regSlots[instr.srcA], baseType)
+                emitOp(0xBE) // arraylength
+                val elemBytes = when (baseType.elementType) {
+                    DynamoType.F64, DynamoType.I64 -> 8
+                    DynamoType.I32, DynamoType.F32 -> 4
+                    DynamoType.I16 -> 2
+                    else -> 1
+                }
+                if (scale == elemBytes) {
+                    storeFromType(instr.dst, DynamoType.I32)
+                } else {
+                    emitOp(0x85) // i2l
+                    if (elemBytes > 1) {
+                        emitLconst(elemBytes.toLong())
+                        emitOp(0x69) // lmul
+                    }
+                    if (scale > 1) {
+                        emitLconst(scale.toLong())
+                        emitOp(0x6D) // ldiv
+                    }
+                    storeFromType(instr.dst, DynamoType.I64)
+                }
+            }
+            else -> {
+                if (arenaSlot >= 0) emitAload(arenaSlot) else emitAconstNull()
+                loadBoxed(instr.srcA)
+                emitLconst(instr.immLong)
+                emitInvokeStatic(
+                    JvmDynamoRuntimeSupport.INTERNAL_NAME,
+                    "memLen",
+                    "(Lcom/nexustools/jitdynamo/spi/DynamoLinearArena;Ljava/lang/Object;J)J"
+                )
+                storeFromType(instr.dst, DynamoType.I64)
+            }
+        }
     }
 
     private fun sanitizeCallSiteName(raw: String, fallback: String): String {
@@ -3924,6 +5056,7 @@ class JvmMethodCodeEmitter @JvmOverloads constructor(
 
     companion object {
         private const val HOOKS_INTERNAL = "com/nexustools/jitdynamo/spi/DynamoRuntimeHooks"
+        private const val ARENA_INTERNAL = "com/nexustools/jitdynamo/spi/DynamoLinearArena"
         private val FLOAT_BINARY_OPCODES = setOf(
             DynamoOpcode.DYN_ADD,
             DynamoOpcode.DYN_SUB,

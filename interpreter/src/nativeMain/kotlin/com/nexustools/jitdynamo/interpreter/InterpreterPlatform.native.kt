@@ -5,7 +5,6 @@ package com.nexustools.jitdynamo.interpreter
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.experimental.ExperimentalNativeApi
-import kotlin.native.concurrent.ThreadLocal
 import kotlin.native.ref.WeakReference
 
 internal actual fun isNonCatchableFatal(t: Throwable): Boolean {
@@ -17,14 +16,28 @@ internal actual fun isNonCatchableFatal(t: Throwable): Boolean {
         fqName == "kotlinx.coroutines.TimeoutCancellationException"
 }
 
+internal expect fun currentInterpreterNativeThreadId(): Long
+
 private class NativeThreadLocalSlot(
     val ownerRef: WeakReference<InterpreterThreadLocal<*>>,
     val value: Any
 )
 
-@ThreadLocal
 private object NativeThreadLocalStore {
-    val slots = ArrayList<NativeThreadLocalSlot>()
+    private val threadSlots = AtomicReference<Map<Long, ArrayList<NativeThreadLocalSlot>>>(emptyMap())
+
+    fun currentSlots(): ArrayList<NativeThreadLocalSlot> {
+        val threadId = currentInterpreterNativeThreadId()
+        threadSlots.load()[threadId]?.let { return it }
+        val fresh = ArrayList<NativeThreadLocalSlot>()
+        while (true) {
+            val current = threadSlots.load()
+            current[threadId]?.let { return it }
+            val next = HashMap(current)
+            next[threadId] = fresh
+            if (threadSlots.compareAndSet(current, next)) return fresh
+        }
+    }
 }
 
 internal actual class InterpreterThreadLocal<T : Any> actual constructor(
@@ -32,7 +45,7 @@ internal actual class InterpreterThreadLocal<T : Any> actual constructor(
 ) {
     @Suppress("UNCHECKED_CAST")
     actual fun get(): T {
-        val slots = NativeThreadLocalStore.slots
+        val slots = NativeThreadLocalStore.currentSlots()
         var writeIdx = 0
         var found: T? = null
         for (i in 0 until slots.size) {
@@ -56,7 +69,7 @@ internal actual class InterpreterThreadLocal<T : Any> actual constructor(
     }
 
     actual fun removeCurrent() {
-        val slots = NativeThreadLocalStore.slots
+        val slots = NativeThreadLocalStore.currentSlots()
         var i = slots.lastIndex
         while (i >= 0) {
             val owner = slots[i].ownerRef.get()
@@ -68,7 +81,7 @@ internal actual class InterpreterThreadLocal<T : Any> actual constructor(
     }
 }
 
-@ThreadLocal
+@kotlin.native.concurrent.ThreadLocal
 private object InterpreterLockThreadToken {
     val token = Any()
 }

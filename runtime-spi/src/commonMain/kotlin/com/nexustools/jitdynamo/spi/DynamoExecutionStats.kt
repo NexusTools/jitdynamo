@@ -12,6 +12,8 @@ class DynamoExecutionStats {
     private val interpreterInvocationsRef = AtomicLong(0L)
     private val jvmInvocationsRef = AtomicLong(0L)
     private val nativeInvocationsRef = AtomicLong(0L)
+    private val wasmInvocationsRef = AtomicLong(0L)
+    private val jsInvocationsRef = AtomicLong(0L)
     private val loopBackEdgesRef = AtomicLong(0L)
     private val tierPromotionsRef = AtomicLong(0L)
     private val icHitsRef = AtomicLong(0L)
@@ -35,6 +37,18 @@ class DynamoExecutionStats {
         get() = nativeInvocationsRef.load()
         set(value) {
             nativeInvocationsRef.store(value)
+        }
+
+    var wasmInvocations: Long
+        get() = wasmInvocationsRef.load()
+        set(value) {
+            wasmInvocationsRef.store(value)
+        }
+
+    var jsInvocations: Long
+        get() = jsInvocationsRef.load()
+        set(value) {
+            jsInvocationsRef.store(value)
         }
 
     var loopBackEdges: Long
@@ -71,18 +85,30 @@ class DynamoExecutionStats {
         get() = promotionFailuresRef.load()
 
     fun totalInvocations(): Long =
-        interpreterInvocationsRef.load() + jvmInvocationsRef.load() + nativeInvocationsRef.load()
+        interpreterInvocationsRef.load() +
+            jvmInvocationsRef.load() +
+            nativeInvocationsRef.load() +
+            wasmInvocationsRef.load() +
+            jsInvocationsRef.load()
 
     fun recordInvocation(tier: DynamoExecutionTier) {
         when (tier) {
             DynamoExecutionTier.INTERPRETER -> interpreterInvocationsRef.fetchAndAdd(1L)
             DynamoExecutionTier.JVM_BYTECODE, DynamoExecutionTier.JVM_JAVAC -> jvmInvocationsRef.fetchAndAdd(1L)
             DynamoExecutionTier.NATIVE_JIT -> nativeInvocationsRef.fetchAndAdd(1L)
+            DynamoExecutionTier.WASM_JIT -> wasmInvocationsRef.fetchAndAdd(1L)
+            DynamoExecutionTier.JS_JIT -> jsInvocationsRef.fetchAndAdd(1L)
         }
     }
 
     fun recordLoopBackEdge() {
         loopBackEdgesRef.fetchAndAdd(1L)
+    }
+
+    fun recordLoopBackEdges(delta: Long) {
+        if (delta > 0L) {
+            loopBackEdgesRef.fetchAndAdd(delta)
+        }
     }
 
     fun recordTierPromotion() {
@@ -109,6 +135,8 @@ class DynamoExecutionStats {
         interpreterInvocationsRef.store(0L)
         jvmInvocationsRef.store(0L)
         nativeInvocationsRef.store(0L)
+        wasmInvocationsRef.store(0L)
+        jsInvocationsRef.store(0L)
         loopBackEdgesRef.store(0L)
         tierPromotionsRef.store(0L)
         icHitsRef.store(0L)
@@ -121,6 +149,8 @@ class DynamoExecutionStats {
         "DynamoExecutionStats(interpreterInvocations=${interpreterInvocationsRef.load()}, " +
             "jvmInvocations=${jvmInvocationsRef.load()}, " +
             "nativeInvocations=${nativeInvocationsRef.load()}, " +
+            "wasmInvocations=${wasmInvocationsRef.load()}, " +
+            "jsInvocations=${jsInvocationsRef.load()}, " +
             "loopBackEdges=${loopBackEdgesRef.load()}, " +
             "tierPromotions=${tierPromotionsRef.load()}, " +
             "icHits=${icHitsRef.load()}, " +

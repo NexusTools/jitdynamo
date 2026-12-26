@@ -11,6 +11,7 @@ import com.nexustools.jitdynamo.ir.DynamoFieldDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoInterfaceDecl
+import com.nexustools.jitdynamo.ir.DynamoMemoryFlags
 import com.nexustools.jitdynamo.ir.DynamoMethodDecl
 import com.nexustools.jitdynamo.ir.DynamoModifier
 import com.nexustools.jitdynamo.ir.DynamoModule
@@ -166,6 +167,8 @@ class KotlinSourceEmitter(
         if (sanitizedPkg.isNotEmpty()) {
             sb.append("package ").append(sanitizedPkg).append("\n\n")
         }
+        val allFns = en.methods.map { it.function } + en.staticMethods.map { it.function }
+        emitFileImports(sb, allFns)
         emitEnumBody(sb, en, isNested = false, indent = "", context = context)
         return sb.toString()
     }
@@ -241,6 +244,9 @@ class KotlinSourceEmitter(
         if (needsHooks) {
             emitHooksInfrastructure(sb, instanceMember = false, context = context, indent = compIndent)
         }
+        if (allFns.any { functionNeedsMemoryHelpers(it) }) {
+            emitMemoryInfrastructure(sb, compIndent)
+        }
 
         for (method in en.staticMethods) {
             sb.append("\n")
@@ -265,6 +271,7 @@ class KotlinSourceEmitter(
         if (sanitizedPkg.isNotEmpty()) {
             sb.append("package ").append(sanitizedPkg).append("\n\n")
         }
+        emitFileImports(sb, collectClassFunctions(cls))
         emitClassBody(sb, cls, isNested = false, indent = "", context = context)
         return sb.toString()
     }
@@ -341,7 +348,8 @@ class KotlinSourceEmitter(
         }
 
         val hasCompanionItems = cls.constants.isNotEmpty() || cls.staticFields.isNotEmpty() ||
-            cls.staticMethods.isNotEmpty() || allFns.any { it.nestedFunctions.isNotEmpty() } || needsHooks
+            cls.staticMethods.isNotEmpty() || allFns.any { it.nestedFunctions.isNotEmpty() } || needsHooks ||
+            allFns.any { functionNeedsMemoryHelpers(it) }
         if (hasCompanionItems) {
             sb.append("\n").append(memberIndent).append("companion object {\n")
             val compIndent = "$memberIndent    "
@@ -372,6 +380,9 @@ class KotlinSourceEmitter(
             for (fn in allFns) {
                 emitNestedFunctions(sb, fn, ownerClass = cls, context = context, indent = compIndent)
             }
+            if (allFns.any { functionNeedsMemoryHelpers(it) }) {
+                emitMemoryInfrastructure(sb, compIndent)
+            }
             sb.append(memberIndent).append("}\n")
         }
 
@@ -393,6 +404,7 @@ class KotlinSourceEmitter(
         if (sanitizedPkg.isNotEmpty()) {
             sb.append("package ").append(sanitizedPkg).append("\n\n")
         }
+        emitFileImports(sb, collectNamespaceFunctions(ns))
         emitNamespaceBody(sb, ns, indent = "", context = context)
         return sb.toString()
     }
@@ -423,6 +435,9 @@ class KotlinSourceEmitter(
         val needsHooks = ns.functions.any { functionNeedsHooks(it, context, null) }
         if (needsHooks) {
             emitHooksInfrastructure(sb, instanceMember = false, context = context, indent = memberIndent)
+        }
+        if (ns.functions.any { functionNeedsMemoryHelpers(it) }) {
+            emitMemoryInfrastructure(sb, memberIndent)
         }
 
         for (fn in ns.functions) {
@@ -466,6 +481,12 @@ class KotlinSourceEmitter(
             sb.append("package ").append(sanitizedPkg).append("\n\n")
         }
 
+        val allFns = buildList {
+            module.topLevelInit?.let { add(it) }
+            addAll(module.functions)
+        }
+        emitFileImports(sb, allFns)
+
         sb.append("object ").append(scriptName).append(" {\n")
         for ((constName, constVal) in module.constants) {
             val safeName = KotlinIdentifierSanitizer.sanitizeIdentifier(constName)
@@ -475,13 +496,12 @@ class KotlinSourceEmitter(
                 .append(" = ").append(formatLiteral(constVal, inferred)).append("\n")
         }
 
-        val allFns = buildList {
-            module.topLevelInit?.let { add(it) }
-            addAll(module.functions)
-        }
         val needsHooks = allFns.any { functionNeedsHooks(it, context, null) }
         if (needsHooks) {
             emitHooksInfrastructure(sb, instanceMember = false, context = context, indent = "    ")
+        }
+        if (allFns.any { functionNeedsMemoryHelpers(it) }) {
+            emitMemoryInfrastructure(sb, "    ")
         }
 
         module.topLevelInit?.let { initFn ->
@@ -1255,11 +1275,16 @@ class KotlinSourceEmitter(
                         idx in fn.params.indices -> {
                             val param = fn.params[idx]
                             val pName = KotlinIdentifierSanitizer.sanitizeIdentifier(param.name.ifEmpty { "p$idx" })
-                            if (param.isVariadic && param.type is DynamoType.ArrayOf) {
-                                val boxedArr = if (dstType == DynamoType.Dynamic) pName else "(arrayOf(*$pName))"
-                                KotlinTypeMapper.coerceExpr(boxedArr, DynamoType.Dynamic, dstType)
+                            val paramType = param.type
+                            if (param.isVariadic && paramType is DynamoType.ArrayOf) {
+                                if (isPrimitiveArrayElement(paramType.elementType)) {
+                                    KotlinTypeMapper.coerceExpr(pName, paramType, dstType)
+                                } else {
+                                    val boxedArr = if (dstType == DynamoType.Dynamic) pName else "(arrayOf(*$pName))"
+                                    KotlinTypeMapper.coerceExpr(boxedArr, DynamoType.Dynamic, dstType)
+                                }
                             } else {
-                                KotlinTypeMapper.coerceExpr(pName, param.type, dstType)
+                                KotlinTypeMapper.coerceExpr(pName, paramType, dstType)
                             }
                         }
                         hasCaptures && idx >= fn.params.size -> {
@@ -1517,10 +1542,19 @@ class KotlinSourceEmitter(
                 DynamoOpcode.NEW_ARRAY -> {
                     val dstType = fn.registerTypes[instr.dst]
                     if (dstType is DynamoType.ArrayOf && dstType.elementType != DynamoType.Dynamic) {
-                        val elems = instr.argRegs.joinToString(", ") { argReg ->
-                            KotlinTypeMapper.coerceExpr("r$argReg", fn.registerTypes[argReg], dstType.elementType)
+                        val arrayFactory = when (dstType.elementType) {
+                            DynamoType.F64 -> "doubleArrayOf"
+                            DynamoType.I32 -> "intArrayOf"
+                            DynamoType.I64 -> "longArrayOf"
+                            DynamoType.F32 -> "floatArrayOf"
+                            DynamoType.I8, DynamoType.U8 -> "byteArrayOf"
+                            else -> "arrayOf"
                         }
-                        sb.append(indent).append("r").append(instr.dst).append(" = arrayOf(").append(elems).append(")\n")
+                        val coerceTarget = if (dstType.elementType == DynamoType.U8) DynamoType.I8 else dstType.elementType
+                        val elems = instr.argRegs.joinToString(", ") { argReg ->
+                            KotlinTypeMapper.coerceExpr("r$argReg", fn.registerTypes[argReg], coerceTarget)
+                        }
+                        sb.append(indent).append("r").append(instr.dst).append(" = ").append(arrayFactory).append("(").append(elems).append(")\n")
                     } else {
                         val arrExpr = formatBoxedArgsArray(instr.argRegs)
                         val expr = KotlinTypeMapper.coerceExpr("__hooks.newArray($arrExpr)", DynamoType.Dynamic, dstType)
@@ -1596,8 +1630,12 @@ class KotlinSourceEmitter(
                 DynamoOpcode.GET_INDEX -> {
                     val arrType = fn.registerTypes[instr.srcA]
                     if (arrType is DynamoType.ArrayOf) {
-                        val idxExpr = readAsI64(fn, instr.srcB)
-                        emitOptionalDstAssignTyped(sb, fn, instr.dst, "r${instr.srcA}[($idxExpr).toInt()]", arrType.elementType, indent)
+                        val idxExpr = readAsI32(fn, instr.srcB)
+                        if (arrType.elementType == DynamoType.U8) {
+                            emitOptionalDstAssignTyped(sb, fn, instr.dst, "r${instr.srcA}[$idxExpr].toUByte()", DynamoType.U8, indent)
+                        } else {
+                            emitOptionalDstAssignTyped(sb, fn, instr.dst, "r${instr.srcA}[$idxExpr]", arrType.elementType, indent)
+                        }
                     } else {
                         val call = "__hooks.getIndex(r${instr.srcA}, r${instr.srcB})"
                         emitOptionalDstAssign(sb, fn, instr.dst, call, indent)
@@ -1607,9 +1645,10 @@ class KotlinSourceEmitter(
                 DynamoOpcode.SET_INDEX -> {
                     val arrType = fn.registerTypes[instr.srcA]
                     if (arrType is DynamoType.ArrayOf) {
-                        val idxExpr = readAsI64(fn, instr.srcB)
-                        val valExpr = KotlinTypeMapper.coerceExpr("r${instr.srcC}", fn.registerTypes[instr.srcC], arrType.elementType)
-                        sb.append(indent).append("r").append(instr.srcA).append("[(").append(idxExpr).append(").toInt()] = ")
+                        val idxExpr = readAsI32(fn, instr.srcB)
+                        val valTarget = if (arrType.elementType == DynamoType.U8) DynamoType.I8 else arrType.elementType
+                        val valExpr = KotlinTypeMapper.coerceExpr("r${instr.srcC}", fn.registerTypes[instr.srcC], valTarget)
+                        sb.append(indent).append("r").append(instr.srcA).append("[").append(idxExpr).append("] = ")
                             .append(valExpr).append("\n")
                     } else {
                         sb.append(indent).append("__hooks.setIndex(r").append(instr.srcA).append(", r")
@@ -1863,6 +1902,248 @@ class KotlinSourceEmitter(
                     val call = "__hooks.awaitValue(r${instr.srcA})"
                     emitOptionalDstAssign(sb, fn, instr.dst, call, indent)
                 }
+
+                // ---- Typed 32-bit integer arithmetic, bitwise, comparison & F64 conversions ----
+                DynamoOpcode.ADD_I32,
+                DynamoOpcode.SUB_I32,
+                DynamoOpcode.MUL_I32,
+                DynamoOpcode.DIV_I32,
+                DynamoOpcode.REM_I32 -> {
+                    val op = when (instr.opcode) {
+                        DynamoOpcode.ADD_I32 -> "+"
+                        DynamoOpcode.SUB_I32 -> "-"
+                        DynamoOpcode.MUL_I32 -> "*"
+                        DynamoOpcode.DIV_I32 -> "/"
+                        else -> "%"
+                    }
+                    val lhs = readAsI32(fn, instr.srcA)
+                    val rhs = readAsI32(fn, instr.srcB)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "(($lhs) $op ($rhs))", DynamoType.I32, indent)
+                }
+
+                DynamoOpcode.AND_I32,
+                DynamoOpcode.OR_I32,
+                DynamoOpcode.XOR_I32,
+                DynamoOpcode.SHL_I32,
+                DynamoOpcode.SHR_I32,
+                DynamoOpcode.USHR_I32 -> {
+                    val op = when (instr.opcode) {
+                        DynamoOpcode.AND_I32 -> "and"
+                        DynamoOpcode.OR_I32 -> "or"
+                        DynamoOpcode.XOR_I32 -> "xor"
+                        DynamoOpcode.SHL_I32 -> "shl"
+                        DynamoOpcode.SHR_I32 -> "shr"
+                        else -> "ushr"
+                    }
+                    val lhs = readAsI32(fn, instr.srcA)
+                    val rhs = readAsI32(fn, instr.srcB)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "(($lhs) $op ($rhs))", DynamoType.I32, indent)
+                }
+
+                DynamoOpcode.NEG_I32 -> {
+                    val src = readAsI32(fn, instr.srcA)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "(-($src))", DynamoType.I32, indent)
+                }
+
+                DynamoOpcode.CMP_I32 -> {
+                    val op = mapCmpPredicate(instr.predicate)
+                    val lhs = readAsI32(fn, instr.srcA)
+                    val rhs = readAsI32(fn, instr.srcB)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "(($lhs) $op ($rhs))", DynamoType.Bool, indent)
+                }
+
+                DynamoOpcode.CONV_I32_F64 -> {
+                    val src = readAsI32(fn, instr.srcA)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "($src).toDouble()", DynamoType.F64, indent)
+                }
+
+                DynamoOpcode.CONV_F64_I32 -> {
+                    val src = readAsF64(fn, instr.srcA)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "($src).toInt()", DynamoType.I32, indent)
+                }
+
+                // ---- Bitcasts & branchless select ----
+                DynamoOpcode.F64_TO_BITS_I64 -> {
+                    val src = readAsF64(fn, instr.srcA)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "($src).toRawBits()", DynamoType.I64, indent)
+                }
+
+                DynamoOpcode.I64_BITS_TO_F64 -> {
+                    val src = readAsI64(fn, instr.srcA)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "Double.fromBits($src)", DynamoType.F64, indent)
+                }
+
+                DynamoOpcode.SELECT_I32 -> {
+                    val cond = evalConditionExpr(fn, instr.srcC)
+                    val tExpr = readAsI32(fn, instr.srcA)
+                    val fExpr = readAsI32(fn, instr.srcB)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "(if ($cond) $tExpr else $fExpr)", DynamoType.I32, indent)
+                }
+
+                DynamoOpcode.SELECT_I64 -> {
+                    val cond = evalConditionExpr(fn, instr.srcC)
+                    val tExpr = readAsI64(fn, instr.srcA)
+                    val fExpr = readAsI64(fn, instr.srcB)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "(if ($cond) $tExpr else $fExpr)", DynamoType.I64, indent)
+                }
+
+                DynamoOpcode.SELECT_F64 -> {
+                    val cond = evalConditionExpr(fn, instr.srcC)
+                    val tExpr = readAsF64(fn, instr.srcA)
+                    val fExpr = readAsF64(fn, instr.srcB)
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, "(if ($cond) $tExpr else $fExpr)", DynamoType.F64, indent)
+                }
+
+                // ---- Hardware & transcendental FP math ----
+                DynamoOpcode.SQRT_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.sqrt(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.ABS_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.abs(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.MIN_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.min(${readAsF64(fn, instr.srcA)}, ${readAsF64(fn, instr.srcB)})", indent)
+                DynamoOpcode.MAX_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.max(${readAsF64(fn, instr.srcA)}, ${readAsF64(fn, instr.srcB)})", indent)
+                DynamoOpcode.FLOOR_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.floor(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.CEIL_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.ceil(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.TRUNC_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.truncate(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.COPYSIGN_F64 -> {
+                    val mag = readAsF64(fn, instr.srcA)
+                    val sgn = readAsF64(fn, instr.srcB)
+                    val expr = "Double.fromBits((($mag).toRawBits() and Long.MAX_VALUE) or (($sgn).toRawBits() and Long.MIN_VALUE))"
+                    emitMathExpr(sb, fn, instr.dst, expr, indent)
+                }
+                DynamoOpcode.FMA_F64 -> emitMathExpr(
+                    sb,
+                    fn,
+                    instr.dst,
+                    "com.nexustools.jitdynamo.ir.DynamoFma.fma(${readAsF64(fn, instr.srcA)}, ${readAsF64(fn, instr.srcB)}, ${readAsF64(fn, instr.srcC)})",
+                    indent
+                )
+                DynamoOpcode.EXP_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.exp(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.EXPM1_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.expm1(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.LOG_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.ln(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.LOG1P_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.ln1p(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.POW_F64 -> emitMathExpr(sb, fn, instr.dst, "(${readAsF64(fn, instr.srcA)}).pow(${readAsF64(fn, instr.srcB)})", indent)
+                DynamoOpcode.SIN_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.sin(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.COS_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.cos(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.TANH_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.tanh(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.SINH_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.sinh(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.COSH_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.cosh(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.ATAN2_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.atan2(${readAsF64(fn, instr.srcA)}, ${readAsF64(fn, instr.srcB)})", indent)
+                DynamoOpcode.ERF_F64 -> emitMathExpr(sb, fn, instr.dst, "com.nexustools.jitdynamo.ir.ErfApproximation.erf(${readAsF64(fn, instr.srcA)})", indent)
+                DynamoOpcode.HYPOT_F64 -> emitMathExpr(sb, fn, instr.dst, "kotlin.math.hypot(${readAsF64(fn, instr.srcA)}, ${readAsF64(fn, instr.srcB)})", indent)
+
+                // ---- Typed buffer / linear arena memory operations ----
+                DynamoOpcode.MEM_LOAD_F64,
+                DynamoOpcode.MEM_STORE_F64,
+                DynamoOpcode.MEM_LOAD_I32,
+                DynamoOpcode.MEM_STORE_I32,
+                DynamoOpcode.MEM_LOAD_I64,
+                DynamoOpcode.MEM_STORE_I64,
+                DynamoOpcode.MEM_LOAD_U8,
+                DynamoOpcode.MEM_STORE_U8,
+                DynamoOpcode.MEM_COPY,
+                DynamoOpcode.MEM_FILL,
+                DynamoOpcode.MEM_LEN -> emitKotlinMemoryOp(sb, fn, instr, indent)
+
+                DynamoOpcode.UDIV_I32 -> {
+                    val expr = "(${readAsI32(fn, instr.srcA)}.toUInt() / ${readAsI32(fn, instr.srcB)}.toUInt()).toInt()"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I32, indent)
+                }
+                DynamoOpcode.UREM_I32 -> {
+                    val expr = "(${readAsI32(fn, instr.srcA)}.toUInt() % ${readAsI32(fn, instr.srcB)}.toUInt()).toInt()"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I32, indent)
+                }
+                DynamoOpcode.UDIV_I64 -> {
+                    val expr = "(${readAsI64(fn, instr.srcA)}.toULong() / ${readAsI64(fn, instr.srcB)}.toULong()).toLong()"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I64, indent)
+                }
+                DynamoOpcode.UREM_I64 -> {
+                    val expr = "(${readAsI64(fn, instr.srcA)}.toULong() % ${readAsI64(fn, instr.srcB)}.toULong()).toLong()"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I64, indent)
+                }
+                DynamoOpcode.CMP_U32 -> {
+                    val op = when (instr.predicate) {
+                        DynamoCmpPredicate.EQ -> "=="
+                        DynamoCmpPredicate.NE -> "!="
+                        DynamoCmpPredicate.LT -> "<"
+                        DynamoCmpPredicate.LE -> "<="
+                        DynamoCmpPredicate.GT -> ">"
+                        DynamoCmpPredicate.GE -> ">="
+                    }
+                    val expr = "(${readAsI32(fn, instr.srcA)}.toUInt() $op ${readAsI32(fn, instr.srcB)}.toUInt())"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.Bool, indent)
+                }
+                DynamoOpcode.CMP_U64 -> {
+                    val op = when (instr.predicate) {
+                        DynamoCmpPredicate.EQ -> "=="
+                        DynamoCmpPredicate.NE -> "!="
+                        DynamoCmpPredicate.LT -> "<"
+                        DynamoCmpPredicate.LE -> "<="
+                        DynamoCmpPredicate.GT -> ">"
+                        DynamoCmpPredicate.GE -> ">="
+                    }
+                    val expr = "(${readAsI64(fn, instr.srcA)}.toULong() $op ${readAsI64(fn, instr.srcB)}.toULong())"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.Bool, indent)
+                }
+                DynamoOpcode.F64_TO_F32 -> {
+                    val expr = "${readAsF64(fn, instr.srcA)}.toFloat().toDouble()"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.F64, indent)
+                }
+                DynamoOpcode.F32_TO_F64 -> {
+                    val expr = "${readAsF64(fn, instr.srcA)}"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.F64, indent)
+                }
+                DynamoOpcode.MEM_LOAD_I8 -> {
+                    val expr = "__requireDynamoArena().readI8(${formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)})"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I32, indent)
+                }
+                DynamoOpcode.MEM_LOAD_I16 -> {
+                    val expr = "__requireDynamoArena().readI16(${formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)})"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I32, indent)
+                }
+                DynamoOpcode.MEM_LOAD_U16 -> {
+                    val expr = "__requireDynamoArena().readU16(${formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)})"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I32, indent)
+                }
+                DynamoOpcode.MEM_LOAD_F32 -> {
+                    val expr = "__requireDynamoArena().readF32(${formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)}).toDouble()"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.F64, indent)
+                }
+                DynamoOpcode.MEM_STORE_I16 -> {
+                    sb.append(indent).append("__requireDynamoArena().writeI16(")
+                        .append(formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong))
+                        .append(", ").append(readAsI32(fn, instr.srcC)).append(".toShort())\n")
+                }
+                DynamoOpcode.MEM_STORE_F32 -> {
+                    sb.append(indent).append("__requireDynamoArena().writeF32(")
+                        .append(formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong))
+                        .append(", ").append(readAsF64(fn, instr.srcC)).append(".toFloat())\n")
+                }
+                DynamoOpcode.MEM_GROW -> {
+                    val expr = "__requireDynamoArena().grow(${readAsI32(fn, instr.srcB)})"
+                    emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, DynamoType.I32, indent)
+                }
+                DynamoOpcode.CALL_INDIRECT_TABLE -> {
+                    val arrExpr = formatBoxedArgsArray(instr.argRegs)
+                    val call = "__hooks.callDynamic(r${instr.srcA}, null, $arrExpr)"
+                    emitOptionalDstAssign(sb, fn, instr.dst, call, indent)
+                }
+
+                DynamoOpcode.HOST_SYSCALL -> {
+                    val target = pool.symbols[instr.symbolIndex]
+                    val escapedTarget = KotlinIdentifierSanitizer.escapeStringLiteral(target)
+                    if (!instr.immBool) {
+                        val arrExpr = formatBoxedArgsArray(instr.argRegs)
+                        val call = "__hooks.hostSyscall(\"$escapedTarget\", $arrExpr)"
+                        emitOptionalDstAssign(sb, fn, instr.dst, call, indent)
+                    } else {
+                        val capId = (instr.immLong ushr 32).toInt()
+                        val opId = instr.immLong.toInt()
+                        val reqOffExpr = readAsI32(fn, instr.srcA)
+                        val reqLenExpr = readAsI32(fn, instr.srcB)
+                        val respOffExpr = readAsI32(fn, instr.srcC)
+                        val respCapExpr = readAsI32(fn, instr.argRegs[0])
+                        val call = "__hooks.hostSyscallArena(\"$escapedTarget\", $capId, $opId, __requireDynamoArena(), $reqOffExpr, $reqLenExpr, $respOffExpr, $respCapExpr)"
+                        emitOptionalDstAssignTyped(sb, fn, instr.dst, call, DynamoType.I32, indent)
+                    }
+                }
             }
         }
     }
@@ -1888,10 +2169,10 @@ class KotlinSourceEmitter(
 
     private fun inlineCmpExpr(fn: DynamoFunctionDecl, cmpInstr: DynamoInstruction): String {
         val op = mapCmpPredicate(cmpInstr.predicate)
-        return if (cmpInstr.opcode == DynamoOpcode.CMP_I64) {
-            "((${readAsI64(fn, cmpInstr.srcA)}) $op (${readAsI64(fn, cmpInstr.srcB)}))"
-        } else {
-            "((${readAsF64(fn, cmpInstr.srcA)}) $op (${readAsF64(fn, cmpInstr.srcB)}))"
+        return when (cmpInstr.opcode) {
+            DynamoOpcode.CMP_I32 -> "((${readAsI32(fn, cmpInstr.srcA)}) $op (${readAsI32(fn, cmpInstr.srcB)}))"
+            DynamoOpcode.CMP_I64 -> "((${readAsI64(fn, cmpInstr.srcA)}) $op (${readAsI64(fn, cmpInstr.srcB)}))"
+            else -> "((${readAsF64(fn, cmpInstr.srcA)}) $op (${readAsF64(fn, cmpInstr.srcB)}))"
         }
     }
 
@@ -1911,7 +2192,7 @@ class KotlinSourceEmitter(
         DynamoType.F32 -> "(($valueExpr as Any?) is Float)"
         DynamoType.F64 -> "(($valueExpr as Any?) is Double || ($valueExpr as Any?) is Float)"
         DynamoType.Str -> "(($valueExpr as Any?) is String)"
-        is DynamoType.ArrayOf -> "(($valueExpr as Any?) is Array<*> || ($valueExpr as Any?) is List<*> || ($valueExpr as Any?) is IntArray || ($valueExpr as Any?) is LongArray || ($valueExpr as Any?) is DoubleArray || ($valueExpr as Any?) is ByteArray || ($valueExpr as Any?) is BooleanArray)"
+        is DynamoType.ArrayOf -> "(($valueExpr as Any?) is Array<*> || ($valueExpr as Any?) is List<*> || ($valueExpr as Any?) is IntArray || ($valueExpr as Any?) is LongArray || ($valueExpr as Any?) is DoubleArray || ($valueExpr as Any?) is FloatArray || ($valueExpr as Any?) is ByteArray || ($valueExpr as Any?) is ShortArray || ($valueExpr as Any?) is BooleanArray)"
         is DynamoType.MapOf -> "(($valueExpr as Any?) is Map<*, *>)"
         is DynamoType.ByRef -> "(($valueExpr as Any?) != null)"
         is DynamoType.Nullable -> "(($valueExpr as Any?) == null || ${buildKotlinGuardExpr(valueExpr, targetType.inner, context)})"
@@ -2081,7 +2362,8 @@ class KotlinSourceEmitter(
                     DynamoOpcode.STORE_CELL,
                     DynamoOpcode.DEFINE_ENV,
                     DynamoOpcode.THROW,
-                    DynamoOpcode.AWAIT -> return true
+                    DynamoOpcode.AWAIT,
+                    DynamoOpcode.HOST_SYSCALL -> return true
                     DynamoOpcode.DYN_INSTANCEOF -> {
                         val sym = if (instr.symbolIndex >= 0) fn.constantPool.symbols[instr.symbolIndex] else null
                         if (sym == null || resolveKnownKotlinInstanceOfType(sym, context) == null) return true
@@ -2108,6 +2390,9 @@ class KotlinSourceEmitter(
                     }
                     DynamoOpcode.BRANCH_IF_TRUE, DynamoOpcode.BRANCH_IF_FALSE -> {
                         if (!fn.registerTypes[instr.srcA].isPrimitiveNumeric()) return true
+                    }
+                    DynamoOpcode.SELECT_I32, DynamoOpcode.SELECT_I64, DynamoOpcode.SELECT_F64 -> {
+                        if (!fn.registerTypes[instr.srcC].isPrimitiveNumeric()) return true
                     }
                     DynamoOpcode.NEW_ARRAY -> {
                         if (fn.registerTypes[instr.dst] !is DynamoType.ArrayOf) return true
@@ -2237,6 +2522,9 @@ class KotlinSourceEmitter(
     }
 
     private fun instrSafeDst(dst: Int): Int = dst
+
+    private fun readAsI32(fn: DynamoFunctionDecl, reg: Int): String =
+        KotlinTypeMapper.coerceExpr("r$reg", fn.registerTypes[reg], DynamoType.I32)
 
     private fun readAsI64(fn: DynamoFunctionDecl, reg: Int): String =
         KotlinTypeMapper.coerceExpr("r$reg", fn.registerTypes[reg], DynamoType.I64)
@@ -2487,6 +2775,398 @@ class KotlinSourceEmitter(
             "$simpleTypeName.kt"
         } else {
             "${sanitizedPkg.replace('.', '/')}/$simpleTypeName.kt"
+        }
+    }
+
+    private fun isPrimitiveArrayElement(type: DynamoType): Boolean = when (type) {
+        DynamoType.F64,
+        DynamoType.I32,
+        DynamoType.I64,
+        DynamoType.F32,
+        DynamoType.I8,
+        DynamoType.U8 -> true
+        else -> false
+    }
+
+    private fun isDirectArenaType(type: DynamoType?): Boolean =
+        type is DynamoType.Ref && (
+            type.fqn == "com.nexustools.jitdynamo.spi.DynamoLinearArena" ||
+                type.fqn == "DynamoLinearArena"
+            )
+
+    private fun collectClassFunctions(cls: DynamoClassDecl): List<DynamoFunctionDecl> = buildList {
+        cls.constructors.forEach { add(it.function) }
+        cls.methods.forEach { add(it.function) }
+        cls.staticMethods.forEach { add(it.function) }
+        cls.nestedClasses.forEach { addAll(collectClassFunctions(it)) }
+    }
+
+    private fun collectNamespaceFunctions(ns: DynamoNamespaceDecl): List<DynamoFunctionDecl> = buildList {
+        addAll(ns.functions)
+        ns.classes.forEach { addAll(collectClassFunctions(it)) }
+        ns.enums.forEach { en ->
+            en.methods.forEach { add(it.function) }
+            en.staticMethods.forEach { add(it.function) }
+        }
+        ns.namespaces.forEach { addAll(collectNamespaceFunctions(it)) }
+    }
+
+    private fun functionUsesOpcode(fn: DynamoFunctionDecl, opcode: DynamoOpcode): Boolean {
+        if (fn.blocks.any { b -> b.instructions.any { it.opcode == opcode } }) return true
+        return fn.nestedFunctions.any { functionUsesOpcode(it, opcode) }
+    }
+
+    private fun emitFileImports(sb: StringBuilder, functions: List<DynamoFunctionDecl>) {
+        if (functions.any { functionUsesOpcode(it, DynamoOpcode.POW_F64) }) {
+            sb.append("import kotlin.math.pow\n\n")
+        }
+    }
+
+    private fun functionNeedsMemoryHelpers(fn: DynamoFunctionDecl): Boolean {
+        for (b in fn.blocks) {
+            for (ins in b.instructions) {
+                when (ins.opcode) {
+                    DynamoOpcode.MEM_LOAD_F64,
+                    DynamoOpcode.MEM_STORE_F64,
+                    DynamoOpcode.MEM_LOAD_I32,
+                    DynamoOpcode.MEM_STORE_I32,
+                    DynamoOpcode.MEM_LOAD_I64,
+                    DynamoOpcode.MEM_STORE_I64,
+                    DynamoOpcode.MEM_LOAD_U8,
+                    DynamoOpcode.MEM_STORE_U8,
+                    DynamoOpcode.MEM_FILL,
+                    DynamoOpcode.MEM_LEN -> {
+                        val baseType = if (ins.srcA >= 0) fn.registerTypes[ins.srcA] else null
+                        if (baseType == null || baseType.isIntegerLike() || baseType == DynamoType.Dynamic ||
+                            (baseType is DynamoType.ArrayOf && (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) &&
+                                ins.opcode in setOf(
+                                    DynamoOpcode.MEM_LOAD_F64, DynamoOpcode.MEM_STORE_F64,
+                                    DynamoOpcode.MEM_LOAD_I32, DynamoOpcode.MEM_STORE_I32,
+                                    DynamoOpcode.MEM_LOAD_I64, DynamoOpcode.MEM_STORE_I64
+                                ))
+                        ) {
+                            return true
+                        }
+                    }
+                    DynamoOpcode.MEM_COPY -> return true
+                    DynamoOpcode.HOST_SYSCALL -> if (ins.immBool) return true
+                    else -> Unit
+                }
+            }
+        }
+        return fn.nestedFunctions.any { functionNeedsMemoryHelpers(it) }
+    }
+
+    private fun emitMemoryInfrastructure(sb: StringBuilder, indent: String) {
+        sb.append(indent).append("@kotlin.concurrent.Volatile\n")
+        sb.append(indent).append("private var __activeDynamoArena: com.nexustools.jitdynamo.spi.DynamoLinearArena? = null\n\n")
+        sb.append(indent).append("fun setDynamoArena(arena: com.nexustools.jitdynamo.spi.DynamoLinearArena?) {\n")
+        sb.append(indent).append("    __activeDynamoArena = arena\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __requireDynamoArena(): com.nexustools.jitdynamo.spi.DynamoLinearArena =\n")
+        sb.append(indent).append("    __activeDynamoArena ?: throw IllegalStateException(\"Memory operation requires active DynamoLinearArena\")\n\n")
+        sb.append(indent).append("private fun __dynamoArenaOff(baseOff: Long, idxOrOff: Long, immLong: Long): Int {\n")
+        sb.append(indent).append("    val scale = com.nexustools.jitdynamo.ir.DynamoMemoryFlags.byteScale(immLong)\n")
+        sb.append(indent).append("    val eff = if (scale > 0) scale.toLong() else 1L\n")
+        sb.append(indent).append("    return (baseOff + idxOrOff * eff).toInt()\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoArrayIdx(baseOff: Long, idxOrOff: Long, immLong: Long, elemBytes: Int): Int {\n")
+        sb.append(indent).append("    val scale = com.nexustools.jitdynamo.ir.DynamoMemoryFlags.byteScale(immLong)\n")
+        sb.append(indent).append("    return when (scale) {\n")
+        sb.append(indent).append("        0, elemBytes -> (baseOff / elemBytes + idxOrOff).toInt()\n")
+        sb.append(indent).append("        1 -> ((baseOff + idxOrOff) / elemBytes).toInt()\n")
+        sb.append(indent).append("        else -> ((baseOff + idxOrOff * scale) / elemBytes).toInt()\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoResolveTarget(obj: Any?): Pair<Any?, Long> = when (obj) {\n")
+        sb.append(indent).append("    is com.nexustools.jitdynamo.spi.DynamoLinearArena, is DoubleArray, is IntArray, is LongArray, is ByteArray -> obj to 0L\n")
+        sb.append(indent).append("    is Number -> __requireDynamoArena() to obj.toLong()\n")
+        sb.append(indent).append("    null -> __requireDynamoArena() to 0L\n")
+        sb.append(indent).append("    else -> throw IllegalStateException(\"Unsupported memory buffer: \${obj::class.simpleName}\")\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoReadI32Bytes(b: ByteArray, o: Int): Int =\n")
+        sb.append(indent).append("    (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8) or ((b[o + 2].toInt() and 0xFF) shl 16) or ((b[o + 3].toInt() and 0xFF) shl 24)\n\n")
+        sb.append(indent).append("private fun __dynamoWriteI32Bytes(b: ByteArray, o: Int, v: Int) {\n")
+        sb.append(indent).append("    b[o] = (v and 0xFF).toByte(); b[o + 1] = ((v ushr 8) and 0xFF).toByte(); b[o + 2] = ((v ushr 16) and 0xFF).toByte(); b[o + 3] = ((v ushr 24) and 0xFF).toByte()\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoReadI64Bytes(b: ByteArray, o: Int): Long =\n")
+        sb.append(indent).append("    (b[o].toLong() and 0xFFL) or ((b[o + 1].toLong() and 0xFFL) shl 8) or ((b[o + 2].toLong() and 0xFFL) shl 16) or ((b[o + 3].toLong() and 0xFFL) shl 24) or ((b[o + 4].toLong() and 0xFFL) shl 32) or ((b[o + 5].toLong() and 0xFFL) shl 40) or ((b[o + 6].toLong() and 0xFFL) shl 48) or ((b[o + 7].toLong() and 0xFFL) shl 56)\n\n")
+        sb.append(indent).append("private fun __dynamoWriteI64Bytes(b: ByteArray, o: Int, v: Long) {\n")
+        sb.append(indent).append("    for (i in 0 until 8) b[o + i] = ((v ushr (i * 8)) and 0xFFL).toByte()\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemLoadF64(targetObj: Any?, idxOrOff: Long, immLong: Long): Double {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    return when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.readF64(__dynamoArenaOff(base, idxOrOff, immLong))\n")
+        sb.append(indent).append("        is DoubleArray -> t[__dynamoArrayIdx(base, idxOrOff, immLong, 8)]\n")
+        sb.append(indent).append("        is ByteArray -> Double.fromBits(__dynamoReadI64Bytes(t, __dynamoArenaOff(base, idxOrOff, immLong)))\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_LOAD_F64 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemStoreF64(targetObj: Any?, idxOrOff: Long, immLong: Long, value: Double) {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.writeF64(__dynamoArenaOff(base, idxOrOff, immLong), value)\n")
+        sb.append(indent).append("        is DoubleArray -> t[__dynamoArrayIdx(base, idxOrOff, immLong, 8)] = value\n")
+        sb.append(indent).append("        is ByteArray -> __dynamoWriteI64Bytes(t, __dynamoArenaOff(base, idxOrOff, immLong), value.toRawBits())\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_STORE_F64 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemLoadI32(targetObj: Any?, idxOrOff: Long, immLong: Long): Int {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    return when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.readI32(__dynamoArenaOff(base, idxOrOff, immLong))\n")
+        sb.append(indent).append("        is IntArray -> t[__dynamoArrayIdx(base, idxOrOff, immLong, 4)]\n")
+        sb.append(indent).append("        is ByteArray -> __dynamoReadI32Bytes(t, __dynamoArenaOff(base, idxOrOff, immLong))\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_LOAD_I32 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemStoreI32(targetObj: Any?, idxOrOff: Long, immLong: Long, value: Int) {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.writeI32(__dynamoArenaOff(base, idxOrOff, immLong), value)\n")
+        sb.append(indent).append("        is IntArray -> t[__dynamoArrayIdx(base, idxOrOff, immLong, 4)] = value\n")
+        sb.append(indent).append("        is ByteArray -> __dynamoWriteI32Bytes(t, __dynamoArenaOff(base, idxOrOff, immLong), value)\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_STORE_I32 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemLoadI64(targetObj: Any?, idxOrOff: Long, immLong: Long): Long {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    return when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.readI64(__dynamoArenaOff(base, idxOrOff, immLong))\n")
+        sb.append(indent).append("        is LongArray -> t[__dynamoArrayIdx(base, idxOrOff, immLong, 8)]\n")
+        sb.append(indent).append("        is ByteArray -> __dynamoReadI64Bytes(t, __dynamoArenaOff(base, idxOrOff, immLong))\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_LOAD_I64 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemStoreI64(targetObj: Any?, idxOrOff: Long, immLong: Long, value: Long) {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.writeI64(__dynamoArenaOff(base, idxOrOff, immLong), value)\n")
+        sb.append(indent).append("        is LongArray -> t[__dynamoArrayIdx(base, idxOrOff, immLong, 8)] = value\n")
+        sb.append(indent).append("        is ByteArray -> __dynamoWriteI64Bytes(t, __dynamoArenaOff(base, idxOrOff, immLong), value)\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_STORE_I64 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemLoadU8(targetObj: Any?, idxOrOff: Long, immLong: Long): Int {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    val off = __dynamoArenaOff(base, idxOrOff, immLong)\n")
+        sb.append(indent).append("    return when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.readU8(off)\n")
+        sb.append(indent).append("        is ByteArray -> t[off].toInt() and 0xFF\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_LOAD_U8 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemStoreU8(targetObj: Any?, idxOrOff: Long, immLong: Long, value: Int) {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    val off = __dynamoArenaOff(base, idxOrOff, immLong)\n")
+        sb.append(indent).append("    when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.writeU8(off, value)\n")
+        sb.append(indent).append("        is ByteArray -> t[off] = (value and 0xFF).toByte()\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_STORE_U8 unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemCopy(dstObj: Any?, dstOffIn: Long, srcObj: Any?, srcOffIn: Long, length: Long) {\n")
+        sb.append(indent).append("    val len = length.toInt()\n")
+        sb.append(indent).append("    val (dt, db) = __dynamoResolveTarget(dstObj)\n")
+        sb.append(indent).append("    val (st, sb2) = __dynamoResolveTarget(srcObj)\n")
+        sb.append(indent).append("    val dstOff = (db + dstOffIn).toInt()\n")
+        sb.append(indent).append("    val srcOff = (sb2 + srcOffIn).toInt()\n")
+        sb.append(indent).append("    when {\n")
+        sb.append(indent).append("        dt is com.nexustools.jitdynamo.spi.DynamoLinearArena && st === dt -> dt.copyRange(dstOff, srcOff, len)\n")
+        sb.append(indent).append("        dt is ByteArray && st is ByteArray -> st.copyInto(dt, destinationOffset = dstOff, startIndex = srcOff, endIndex = srcOff + len)\n")
+        sb.append(indent).append("        dt is com.nexustools.jitdynamo.spi.DynamoLinearArena && st is com.nexustools.jitdynamo.spi.DynamoLinearArena -> for (i in 0 until len) dt.writeU8(dstOff + i, st.readU8(srcOff + i))\n")
+        sb.append(indent).append("        dt is com.nexustools.jitdynamo.spi.DynamoLinearArena && st is ByteArray -> for (i in 0 until len) dt.writeU8(dstOff + i, st[srcOff + i].toInt() and 0xFF)\n")
+        sb.append(indent).append("        dt is ByteArray && st is com.nexustools.jitdynamo.spi.DynamoLinearArena -> for (i in 0 until len) dt[dstOff + i] = st.readU8(srcOff + i).toByte()\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_COPY unsupported target combination\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemFill(targetObj: Any?, offset: Long, length: Long, fillByte: Byte) {\n")
+        sb.append(indent).append("    val (t, base) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    val off = (base + offset).toInt()\n")
+        sb.append(indent).append("    val len = length.toInt()\n")
+        sb.append(indent).append("    when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.fillBytes(off, len, fillByte)\n")
+        sb.append(indent).append("        is ByteArray -> if (len > 0) t.fill(fillByte, off, off + len)\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_FILL unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("}\n\n")
+        sb.append(indent).append("private fun __dynamoMemLen(targetObj: Any?, immLong: Long): Long {\n")
+        sb.append(indent).append("    val (t, _) = __dynamoResolveTarget(targetObj)\n")
+        sb.append(indent).append("    val rawBytes: Long = when (t) {\n")
+        sb.append(indent).append("        is com.nexustools.jitdynamo.spi.DynamoLinearArena -> t.byteLength.toLong()\n")
+        sb.append(indent).append("        is ByteArray -> t.size.toLong()\n")
+        sb.append(indent).append("        is DoubleArray -> t.size.toLong() * 8L\n")
+        sb.append(indent).append("        is IntArray -> t.size.toLong() * 4L\n")
+        sb.append(indent).append("        is LongArray -> t.size.toLong() * 8L\n")
+        sb.append(indent).append("        else -> throw IllegalStateException(\"MEM_LEN unsupported target\")\n")
+        sb.append(indent).append("    }\n")
+        sb.append(indent).append("    val scale = com.nexustools.jitdynamo.ir.DynamoMemoryFlags.byteScale(immLong)\n")
+        sb.append(indent).append("    return if (scale > 1) rawBytes / scale else rawBytes\n")
+        sb.append(indent).append("}\n\n")
+    }
+
+    private fun emitMathExpr(sb: StringBuilder, fn: DynamoFunctionDecl, dst: Int, expr: String, indent: String) {
+        emitOptionalDstAssignTyped(sb, fn, dst, expr, DynamoType.F64, indent)
+    }
+
+    private fun formatKtArenaByteOffsetExpr(fn: DynamoFunctionDecl, offsetReg: Int, immLong: Long): String {
+        val scale = DynamoMemoryFlags.byteScale(immLong)
+        val effScale = if (scale > 0) scale else 1
+        val idxExpr = readAsI32(fn, offsetReg)
+        return if (effScale == 1) idxExpr else "(($idxExpr) * $effScale)"
+    }
+
+    private fun formatKtArrayIndexExpr(fn: DynamoFunctionDecl, offsetReg: Int, immLong: Long, elemBytes: Int): String {
+        val scale = DynamoMemoryFlags.byteScale(immLong)
+        val idxExpr = readAsI32(fn, offsetReg)
+        return when (scale) {
+            0, elemBytes -> idxExpr
+            1 -> "(($idxExpr) / $elemBytes)"
+            else -> "((($idxExpr) * $scale) / $elemBytes)"
+        }
+    }
+
+    private fun emitKotlinMemoryOp(
+        sb: StringBuilder,
+        fn: DynamoFunctionDecl,
+        instr: DynamoInstruction,
+        indent: String
+    ) {
+        val baseType = if (instr.srcA >= 0) fn.registerTypes[instr.srcA] else null
+        when (instr.opcode) {
+            DynamoOpcode.MEM_LOAD_F64,
+            DynamoOpcode.MEM_LOAD_I32,
+            DynamoOpcode.MEM_LOAD_I64,
+            DynamoOpcode.MEM_LOAD_U8 -> {
+                val (expectedElem, elemBytes, resType, arenaFn, dynHelper) = when (instr.opcode) {
+                    DynamoOpcode.MEM_LOAD_F64 -> listOf(DynamoType.F64, 8, DynamoType.F64, "readF64", "__dynamoMemLoadF64")
+                    DynamoOpcode.MEM_LOAD_I32 -> listOf(DynamoType.I32, 4, DynamoType.I32, "readI32", "__dynamoMemLoadI32")
+                    DynamoOpcode.MEM_LOAD_I64 -> listOf(DynamoType.I64, 8, DynamoType.I64, "readI64", "__dynamoMemLoadI64")
+                    else -> listOf(DynamoType.U8, 1, DynamoType.I32, "readU8", "__dynamoMemLoadU8")
+                }
+                val expectedType = expectedElem as DynamoType
+                val bytes = elemBytes as Int
+                val outType = resType as DynamoType
+                val arenaMethod = arenaFn as String
+                val helperName = dynHelper as String
+                val expr = when {
+                    baseType == null ->
+                        "__requireDynamoArena().$arenaMethod(${formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)})"
+                    isDirectArenaType(baseType) ->
+                        "r${instr.srcA}.$arenaMethod(${formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)})"
+                    baseType is DynamoType.ArrayOf && baseType.elementType == expectedType && expectedType != DynamoType.U8 ->
+                        "r${instr.srcA}[${formatKtArrayIndexExpr(fn, instr.srcB, instr.immLong, bytes)}]"
+                    baseType is DynamoType.ArrayOf &&
+                        (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) &&
+                        instr.opcode == DynamoOpcode.MEM_LOAD_U8 ->
+                        "(r${instr.srcA}[${formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)}].toInt() and 0xFF)"
+                    else ->
+                        "$helperName(r${instr.srcA}, ${readAsI64(fn, instr.srcB)}, ${instr.immLong}L)"
+                }
+                emitOptionalDstAssignTyped(sb, fn, instr.dst, expr, outType, indent)
+            }
+            DynamoOpcode.MEM_STORE_F64,
+            DynamoOpcode.MEM_STORE_I32,
+            DynamoOpcode.MEM_STORE_I64,
+            DynamoOpcode.MEM_STORE_U8 -> {
+                val (expectedElem, elemBytes, valExpr, arenaFn, dynHelper) = when (instr.opcode) {
+                    DynamoOpcode.MEM_STORE_F64 -> listOf(DynamoType.F64, 8, readAsF64(fn, instr.srcC), "writeF64", "__dynamoMemStoreF64")
+                    DynamoOpcode.MEM_STORE_I32 -> listOf(DynamoType.I32, 4, readAsI32(fn, instr.srcC), "writeI32", "__dynamoMemStoreI32")
+                    DynamoOpcode.MEM_STORE_I64 -> listOf(DynamoType.I64, 8, readAsI64(fn, instr.srcC), "writeI64", "__dynamoMemStoreI64")
+                    else -> listOf(DynamoType.U8, 1, readAsI32(fn, instr.srcC), "writeU8", "__dynamoMemStoreU8")
+                }
+                val expectedType = expectedElem as DynamoType
+                val bytes = elemBytes as Int
+                val valueStr = valExpr as String
+                val arenaMethod = arenaFn as String
+                val helperName = dynHelper as String
+                when {
+                    baseType == null -> sb.append(indent).append("__requireDynamoArena().").append(arenaMethod)
+                        .append("(").append(formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong))
+                        .append(", ").append(valueStr).append(")\n")
+                    isDirectArenaType(baseType) -> sb.append(indent).append("r").append(instr.srcA).append(".").append(arenaMethod)
+                        .append("(").append(formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong))
+                        .append(", ").append(valueStr).append(")\n")
+                    baseType is DynamoType.ArrayOf && baseType.elementType == expectedType && expectedType != DynamoType.U8 ->
+                        sb.append(indent).append("r").append(instr.srcA)
+                            .append("[").append(formatKtArrayIndexExpr(fn, instr.srcB, instr.immLong, bytes)).append("] = ")
+                            .append(valueStr).append("\n")
+                    baseType is DynamoType.ArrayOf &&
+                        (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) &&
+                        instr.opcode == DynamoOpcode.MEM_STORE_U8 ->
+                        sb.append(indent).append("r").append(instr.srcA)
+                            .append("[").append(formatKtArenaByteOffsetExpr(fn, instr.srcB, instr.immLong)).append("] = ((")
+                            .append(valueStr).append(") and 0xFF).toByte()\n")
+                    else -> sb.append(indent).append(helperName).append("(r").append(instr.srcA).append(", ")
+                        .append(readAsI64(fn, instr.srcB)).append(", ").append(instr.immLong).append("L, ")
+                        .append(valueStr).append(")\n")
+                }
+            }
+            DynamoOpcode.MEM_COPY -> {
+                if (instr.argRegs.isEmpty()) {
+                    sb.append(indent).append("__requireDynamoArena().copyRange(")
+                        .append(readAsI32(fn, instr.srcA)).append(", ")
+                        .append(readAsI32(fn, instr.srcB)).append(", ")
+                        .append(readAsI32(fn, instr.srcC)).append(")\n")
+                } else {
+                    val dstObj = if (instr.srcA >= 0) "r${instr.srcA}" else "null"
+                    val srcObj = if (instr.srcB >= 0) "r${instr.srcB}" else "null"
+                    sb.append(indent).append("__dynamoMemCopy(")
+                        .append(dstObj).append(", ").append(readAsI64(fn, instr.argRegs[0])).append(", ")
+                        .append(srcObj).append(", ").append(readAsI64(fn, instr.argRegs[1])).append(", ")
+                        .append(readAsI64(fn, instr.srcC)).append(")\n")
+                }
+            }
+            DynamoOpcode.MEM_FILL -> {
+                val fillExpr = if (instr.argRegs.isNotEmpty()) {
+                    "(${readAsI32(fn, instr.argRegs[0])}).toByte()"
+                } else {
+                    "${((instr.immLong ushr 8) and 0xFFL).toByte()}.toByte()"
+                }
+                when {
+                    baseType == null -> sb.append(indent).append("__requireDynamoArena().fillBytes(")
+                        .append(readAsI32(fn, instr.srcB)).append(", ").append(readAsI32(fn, instr.srcC))
+                        .append(", ").append(fillExpr).append(")\n")
+                    isDirectArenaType(baseType) -> sb.append(indent).append("r").append(instr.srcA).append(".fillBytes(")
+                        .append(readAsI32(fn, instr.srcB)).append(", ").append(readAsI32(fn, instr.srcC))
+                        .append(", ").append(fillExpr).append(")\n")
+                    baseType is DynamoType.ArrayOf && (baseType.elementType == DynamoType.I8 || baseType.elementType == DynamoType.U8) -> {
+                        val offExpr = readAsI32(fn, instr.srcB)
+                        val lenExpr = readAsI32(fn, instr.srcC)
+                        sb.append(indent).append("if (").append(lenExpr).append(" > 0) r").append(instr.srcA)
+                            .append(".fill(").append(fillExpr).append(", ").append(offExpr).append(", (")
+                            .append(offExpr).append(") + (").append(lenExpr).append("))\n")
+                    }
+                    else -> sb.append(indent).append("__dynamoMemFill(r").append(instr.srcA).append(", ")
+                        .append(readAsI64(fn, instr.srcB)).append(", ").append(readAsI64(fn, instr.srcC))
+                        .append(", ").append(fillExpr).append(")\n")
+                }
+            }
+            DynamoOpcode.MEM_LEN -> {
+                val scale = DynamoMemoryFlags.byteScale(instr.immLong)
+                val rawExpr = when {
+                    baseType == null -> "__requireDynamoArena().byteLength.toLong()"
+                    isDirectArenaType(baseType) -> "r${instr.srcA}.byteLength.toLong()"
+                    baseType is DynamoType.ArrayOf -> {
+                        val elemBytes = when (baseType.elementType) {
+                            DynamoType.F64, DynamoType.I64 -> 8L
+                            DynamoType.I32, DynamoType.F32 -> 4L
+                            DynamoType.I16 -> 2L
+                            else -> 1L
+                        }
+                        if (elemBytes == 1L) "r${instr.srcA}.size.toLong()" else "(r${instr.srcA}.size.toLong() * ${elemBytes}L)"
+                    }
+                    else -> "__dynamoMemLen(r${instr.srcA}, ${instr.immLong}L)"
+                }
+                val finalExpr = if (scale > 1 && baseType !is DynamoType.Dynamic && baseType?.isIntegerLike() != true) {
+                    "(($rawExpr) / ${scale}L)"
+                } else {
+                    rawExpr
+                }
+                emitOptionalDstAssignTyped(sb, fn, instr.dst, finalExpr, DynamoType.I64, indent)
+            }
+            else -> Unit
         }
     }
 

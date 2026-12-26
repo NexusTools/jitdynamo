@@ -1,0 +1,139 @@
+#ifndef DYNAMO_ANDROID_BRIDGE_H
+#define DYNAMO_ANDROID_BRIDGE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 64-bit frame slot indices matching com.nexustools.jitdynamo.native.NativeFrameLayout */
+#define DYNAMO_SLOT_CONTEXT_REF 0
+#define DYNAMO_SLOT_CALL_TABLE 1
+#define DYNAMO_SLOT_EXC_FLAG 2
+#define DYNAMO_SLOT_CATCH_BLOCK 3
+#define DYNAMO_SLOT_CUR_BLOCK 4
+#define DYNAMO_SLOT_RECEIVER_HANDLE 5
+#define DYNAMO_SLOT_RETURN_KIND 6
+#define DYNAMO_SLOT_RESERVED 7
+#define DYNAMO_SLOT_DIRECT_CALL_TABLE 8
+#define DYNAMO_SLOT_FN_META 9
+#define DYNAMO_SLOT_STATS_PTR 10
+#define DYNAMO_SLOT_CUR_PC 11
+#define DYNAMO_SLOT_HANDLE_WATERMARK 12
+#define DYNAMO_SLOT_HANDLE_LIMIT 13
+#define DYNAMO_SLOT_HANDLE_COUNT_PTR 14
+#define DYNAMO_SLOT_CALL_DEPTH 15
+#define DYNAMO_SLOT_ARENA_BASE_PTR 16
+#define DYNAMO_SLOT_ARENA_BYTE_LEN 17
+#define DYNAMO_SLOT_ARENA_HANDLE 18
+#define DYNAMO_SLOT_TEMP_0 19
+#define DYNAMO_SLOT_LOOP_FUEL 20
+
+#define DYNAMO_FRAME_HEADER_SLOTS 21
+
+/* Return value kind markers matching NativeFrameLayout.RETURN_* */
+#define DYNAMO_RETURN_VOID 0
+#define DYNAMO_RETURN_BOOL 1
+#define DYNAMO_RETURN_I32 2
+#define DYNAMO_RETURN_I64 3
+#define DYNAMO_RETURN_F64 4
+#define DYNAMO_RETURN_OBJ_HANDLE 5
+#define DYNAMO_RETURN_I8 6
+#define DYNAMO_RETURN_U8 7
+#define DYNAMO_RETURN_I16 8
+#define DYNAMO_RETURN_F32 9
+
+/* Trampoline / call table indices matching NativeFrameLayout.FN_* */
+#define DYNAMO_FN_DYN_BINARY 0
+#define DYNAMO_FN_DYN_COMPARE 1
+#define DYNAMO_FN_DYN_UNARY 2
+#define DYNAMO_FN_GET_PROP_IC 3
+#define DYNAMO_FN_SET_PROP_IC 4
+#define DYNAMO_FN_CALL_DIRECT 5
+#define DYNAMO_FN_CALL_METHOD_IC 6
+#define DYNAMO_FN_CALL_DYNAMIC 7
+#define DYNAMO_FN_CONSTRUCT 8
+#define DYNAMO_FN_NEW_INSTANCE 9
+#define DYNAMO_FN_INDEX_OP 10
+#define DYNAMO_FN_STATIC_OP 11
+#define DYNAMO_FN_CLOSURE_OR_CELL 12
+#define DYNAMO_FN_ENV_OP 13
+#define DYNAMO_FN_CONST_STR 14
+#define DYNAMO_FN_CONST_NULL 15
+#define DYNAMO_FN_THROW 16
+#define DYNAMO_FN_READ_CATCH 17
+#define DYNAMO_FN_BOX 18
+#define DYNAMO_FN_UNBOX 19
+#define DYNAMO_FN_IS_TRUTHY 20
+#define DYNAMO_FN_INSTANCE_OF 21
+#define DYNAMO_FN_CAST 22
+#define DYNAMO_FN_NEW_OBJECT 23
+#define DYNAMO_FN_NEW_ARRAY 24
+#define DYNAMO_FN_FIELD_OP 25
+#define DYNAMO_FN_CALL_VIRTUAL 26
+#define DYNAMO_FN_AWAIT 27
+#define DYNAMO_FN_REM_F64 28
+#define DYNAMO_FN_THROW_DIV_ZERO 29
+#define DYNAMO_FN_CONST_BYTES 30
+#define DYNAMO_FN_LOAD_PRECOMPILED_REGEX 31
+#define DYNAMO_FN_LOAD_FORMAT_TEMPLATE 32
+#define DYNAMO_FN_LOAD_PRECOMPILED_OBJECT 33
+#define DYNAMO_FN_STR_CONCAT_N 34
+#define DYNAMO_FN_GUARD_TYPE 35
+#define DYNAMO_FN_RESET_BACKEDGE_HANDLES 36
+#define DYNAMO_FN_FINALLY_BRANCH 37
+#define DYNAMO_FN_FINALLY_RETURN 38
+#define DYNAMO_FN_UNWIND_FRAME 39
+#define DYNAMO_FN_BOX_RAW 40
+#define DYNAMO_FN_UNBOX_RAW 41
+#define DYNAMO_FN_CLEANUP_DIRECT_RETURN 42
+#define DYNAMO_FN_THROW_STACK_OVERFLOW 43
+
+#define DYNAMO_LIBM_EXP 44
+#define DYNAMO_LIBM_EXPM1 45
+#define DYNAMO_LIBM_LOG 46
+#define DYNAMO_LIBM_LOG1P 47
+#define DYNAMO_LIBM_POW 48
+#define DYNAMO_LIBM_SIN 49
+#define DYNAMO_LIBM_COS 50
+#define DYNAMO_LIBM_TANH 51
+#define DYNAMO_LIBM_SINH 52
+#define DYNAMO_LIBM_COSH 53
+#define DYNAMO_LIBM_ATAN2 54
+#define DYNAMO_LIBM_ERF 55
+#define DYNAMO_LIBM_HYPOT 56
+#define DYNAMO_LIBM_FMA 57
+#define DYNAMO_LIBM_FMOD 58
+
+#define DYNAMO_FN_MEM_LOAD 59
+#define DYNAMO_FN_MEM_STORE 60
+#define DYNAMO_FN_MEM_COPY 61
+#define DYNAMO_FN_MEM_FILL 62
+#define DYNAMO_FN_MEM_LEN 63
+#define DYNAMO_FN_THROW_MEM_OOB 64
+
+#define DYNAMO_FN_HOST_SYSCALL 65
+#define DYNAMO_FN_HOST_SYSCALL_ARENA 66
+#define DYNAMO_FN_LOOP_FUEL_EXHAUSTED 67
+
+#define DYNAMO_CALL_TABLE_SIZE 68
+
+/* Memory element kinds matching NativeFrameLayout.MEM_KIND_* */
+#define DYNAMO_MEM_KIND_F64 0
+#define DYNAMO_MEM_KIND_I32 1
+#define DYNAMO_MEM_KIND_I64 2
+#define DYNAMO_MEM_KIND_U8 3
+
+const char* dynamo_arch_abi_name(void);
+int64_t dynamo_arch_hwcap_flags(void);
+void dynamo_arch_clear_icache(void* start, size_t size_bytes);
+void dynamo_arch_populate_libm_table(int64_t* call_table);
+int64_t dynamo_arch_invoke_jit(void* entry_fn, int64_t* frame_slots);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DYNAMO_ANDROID_BRIDGE_H */

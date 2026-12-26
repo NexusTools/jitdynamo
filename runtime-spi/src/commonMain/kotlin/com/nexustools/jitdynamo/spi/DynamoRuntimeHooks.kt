@@ -80,6 +80,23 @@ interface DynamoRuntimeHooks {
 
     fun awaitValue(value: Any?): Any?
 
+    fun hostSyscall(target: String, args: Array<Any?>): Any? {
+        throw DynamoCapabilityDeniedException(target)
+    }
+
+    fun hostSyscallArena(
+        target: String,
+        capId: Int,
+        opId: Int,
+        arena: DynamoLinearArena,
+        reqOffset: Int,
+        reqLength: Int,
+        respOffset: Int,
+        respCapacity: Int
+    ): Int {
+        throw DynamoCapabilityDeniedException(target)
+    }
+
     fun onLoopBackEdge() {}
 
     fun onCallEnter(depth: Int) {}

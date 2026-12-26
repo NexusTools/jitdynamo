@@ -269,7 +269,7 @@ open class JitDynamoNativeSharedLibraryCatalog {
                 targetId = targetId,
                 kind = JitDynamoPackagingKind.SINGLE_WEB_BUNDLE,
                 singleArtifact = true,
-                embeddedModules = PORTABLE_MODULES,
+                embeddedModules = PORTABLE_MODULES + "wasm",
                 sharedLibraries = emptyList(),
                 includesNativeJitModule = false
             )

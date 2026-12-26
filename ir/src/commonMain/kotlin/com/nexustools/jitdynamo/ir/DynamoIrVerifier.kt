@@ -3,8 +3,8 @@ package com.nexustools.jitdynamo.ir
 /**
  * Structural verifier ensuring CFG, register, constant-pool, IC-slot, and try-region invariants on Dynamo IR.
  */
-class DynamoIrVerifier {
-    fun verifyModule(module: DynamoModule) {
+open class DynamoIrVerifier {
+    open fun verifyModule(module: DynamoModule) {
         for (fn in module.allFunctions()) {
             verify(fn)
         }
@@ -104,7 +104,7 @@ class DynamoIrVerifier {
         }
     }
 
-    private fun verifyInstruction(
+    protected open fun verifyInstruction(
         fn: DynamoFunctionDecl,
         blockId: Int,
         index: Int,
@@ -373,11 +373,149 @@ class DynamoIrVerifier {
                     )
                 }
             }
+            DynamoOpcode.ADD_I32,
+            DynamoOpcode.SUB_I32,
+            DynamoOpcode.MUL_I32,
+            DynamoOpcode.DIV_I32,
+            DynamoOpcode.REM_I32,
+            DynamoOpcode.AND_I32,
+            DynamoOpcode.OR_I32,
+            DynamoOpcode.XOR_I32,
+            DynamoOpcode.SHL_I32,
+            DynamoOpcode.SHR_I32,
+            DynamoOpcode.USHR_I32,
+            DynamoOpcode.CMP_I32,
+            DynamoOpcode.UDIV_I32,
+            DynamoOpcode.UREM_I32,
+            DynamoOpcode.UDIV_I64,
+            DynamoOpcode.UREM_I64,
+            DynamoOpcode.CMP_U32,
+            DynamoOpcode.CMP_U64,
+            DynamoOpcode.MIN_F64,
+            DynamoOpcode.MAX_F64,
+            DynamoOpcode.COPYSIGN_F64,
+            DynamoOpcode.POW_F64,
+            DynamoOpcode.ATAN2_F64,
+            DynamoOpcode.HYPOT_F64 -> {
+                requireReg(fn, blockId, index, "dst", instr.dst)
+                requireReg(fn, blockId, index, "srcA", instr.srcA)
+                requireReg(fn, blockId, index, "srcB", instr.srcB)
+            }
+            DynamoOpcode.NEG_I32,
+            DynamoOpcode.CONV_I32_F64,
+            DynamoOpcode.CONV_F64_I32,
+            DynamoOpcode.F64_TO_BITS_I64,
+            DynamoOpcode.I64_BITS_TO_F64,
+            DynamoOpcode.F64_TO_F32,
+            DynamoOpcode.F32_TO_F64,
+            DynamoOpcode.SQRT_F64,
+            DynamoOpcode.ABS_F64,
+            DynamoOpcode.FLOOR_F64,
+            DynamoOpcode.CEIL_F64,
+            DynamoOpcode.TRUNC_F64,
+            DynamoOpcode.EXP_F64,
+            DynamoOpcode.EXPM1_F64,
+            DynamoOpcode.LOG_F64,
+            DynamoOpcode.LOG1P_F64,
+            DynamoOpcode.SIN_F64,
+            DynamoOpcode.COS_F64,
+            DynamoOpcode.TANH_F64,
+            DynamoOpcode.SINH_F64,
+            DynamoOpcode.COSH_F64,
+            DynamoOpcode.ERF_F64 -> {
+                requireReg(fn, blockId, index, "dst", instr.dst)
+                requireReg(fn, blockId, index, "srcA", instr.srcA)
+            }
+            DynamoOpcode.SELECT_I32,
+            DynamoOpcode.SELECT_I64,
+            DynamoOpcode.SELECT_F64,
+            DynamoOpcode.FMA_F64 -> {
+                requireReg(fn, blockId, index, "dst", instr.dst)
+                requireReg(fn, blockId, index, "srcA", instr.srcA)
+                requireReg(fn, blockId, index, "srcB", instr.srcB)
+                requireReg(fn, blockId, index, "srcC", instr.srcC)
+            }
+            DynamoOpcode.MEM_LOAD_F64,
+            DynamoOpcode.MEM_LOAD_I32,
+            DynamoOpcode.MEM_LOAD_I64,
+            DynamoOpcode.MEM_LOAD_U8,
+            DynamoOpcode.MEM_LOAD_I8,
+            DynamoOpcode.MEM_LOAD_I16,
+            DynamoOpcode.MEM_LOAD_U16,
+            DynamoOpcode.MEM_LOAD_F32,
+            DynamoOpcode.MEM_GROW -> {
+                requireReg(fn, blockId, index, "dst", instr.dst)
+                requireReg(fn, blockId, index, "srcB", instr.srcB)
+            }
+            DynamoOpcode.MEM_STORE_F64,
+            DynamoOpcode.MEM_STORE_I32,
+            DynamoOpcode.MEM_STORE_I64,
+            DynamoOpcode.MEM_STORE_U8,
+            DynamoOpcode.MEM_STORE_I16,
+            DynamoOpcode.MEM_STORE_F32 -> {
+                requireReg(fn, blockId, index, "srcB", instr.srcB)
+                requireReg(fn, blockId, index, "srcC", instr.srcC)
+            }
+            DynamoOpcode.CALL_INDIRECT_TABLE -> {
+                requireReg(fn, blockId, index, "srcA", instr.srcA)
+                if (instr.symbolIndex !in fn.constantPool.symbols.indices) {
+                    throw DynamoIrVerificationException(
+                        "CALL_INDIRECT_TABLE requires valid symbolIndex (was ${instr.symbolIndex})",
+                        fn.id,
+                        blockId,
+                        index
+                    )
+                }
+            }
+            DynamoOpcode.MEM_COPY -> {
+                requireReg(fn, blockId, index, "srcC", instr.srcC)
+                if (instr.argRegs.isEmpty()) {
+                    requireReg(fn, blockId, index, "srcA", instr.srcA)
+                    requireReg(fn, blockId, index, "srcB", instr.srcB)
+                } else if (instr.argRegs.size < 2) {
+                    throw DynamoIrVerificationException(
+                        "MEM_COPY with argRegs requires [dstOffset, srcOffset] (size was ${instr.argRegs.size})",
+                        fn.id,
+                        blockId,
+                        index
+                    )
+                }
+            }
+            DynamoOpcode.MEM_FILL -> {
+                requireReg(fn, blockId, index, "srcB", instr.srcB)
+                requireReg(fn, blockId, index, "srcC", instr.srcC)
+            }
+            DynamoOpcode.MEM_LEN -> {
+                requireReg(fn, blockId, index, "dst", instr.dst)
+            }
+            DynamoOpcode.HOST_SYSCALL -> {
+                if (instr.symbolIndex !in fn.constantPool.symbols.indices) {
+                    throw DynamoIrVerificationException(
+                        "HOST_SYSCALL requires valid symbolIndex (was ${instr.symbolIndex})",
+                        fn.id,
+                        blockId,
+                        index
+                    )
+                }
+                if (instr.immBool) {
+                    requireReg(fn, blockId, index, "srcA", instr.srcA)
+                    requireReg(fn, blockId, index, "srcB", instr.srcB)
+                    requireReg(fn, blockId, index, "srcC", instr.srcC)
+                    if (instr.argRegs.size != 1) {
+                        throw DynamoIrVerificationException(
+                            "HOST_SYSCALL arena mode (immBool=true) requires argRegs.size == 1 (was ${instr.argRegs.size})",
+                            fn.id,
+                            blockId,
+                            index
+                        )
+                    }
+                }
+            }
             else -> Unit
         }
     }
 
-    private fun verifyRegField(fn: DynamoFunctionDecl, blockId: Int, index: Int, field: String, reg: Int) {
+    protected fun verifyRegField(fn: DynamoFunctionDecl, blockId: Int, index: Int, field: String, reg: Int) {
         if (reg < -1 || reg >= fn.registerCount) {
             throw DynamoIrVerificationException(
                 "$field register $reg out of bounds 0 until ${fn.registerCount}",
@@ -388,7 +526,7 @@ class DynamoIrVerifier {
         }
     }
 
-    private fun requireReg(fn: DynamoFunctionDecl, blockId: Int, index: Int, field: String, reg: Int) {
+    protected fun requireReg(fn: DynamoFunctionDecl, blockId: Int, index: Int, field: String, reg: Int) {
         if (reg !in 0 until fn.registerCount) {
             throw DynamoIrVerificationException(
                 "$field register required in 0 until ${fn.registerCount} (was $reg)",

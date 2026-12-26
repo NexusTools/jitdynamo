@@ -16,5 +16,7 @@ interface DynamoCompiledModule : AutoCloseable {
 
     fun executeTopLevelInit(): Any?
 
+    fun resolveNumericKernel(idOrName: String): DynamoNumericKernel? = null
+
     override fun close() {}
 }

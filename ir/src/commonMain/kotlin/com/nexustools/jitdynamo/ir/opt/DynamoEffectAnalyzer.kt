@@ -2,6 +2,7 @@ package com.nexustools.jitdynamo.ir.opt
 
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionEffects
+import com.nexustools.jitdynamo.ir.DynamoMemoryFlags
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoType
@@ -250,6 +251,28 @@ class DynamoEffectAnalyzer(
                             localNoThrow = false
                         }
                     }
+                    DynamoOpcode.DIV_I32, DynamoOpcode.REM_I32 -> {
+                        val divisor = localConstLongs[instr.srcB]
+                        if (divisor == null || divisor.toInt() == 0) {
+                            localNoThrow = false
+                        }
+                    }
+                    DynamoOpcode.MEM_LOAD_F64, DynamoOpcode.MEM_LOAD_I32,
+                    DynamoOpcode.MEM_LOAD_I64, DynamoOpcode.MEM_LOAD_U8,
+                    DynamoOpcode.MEM_LEN -> {
+                        if (!DynamoMemoryFlags.isReadOnly(instr.immLong)) {
+                            localPure = false
+                            localNoThrow = false
+                        }
+                    }
+                    DynamoOpcode.MEM_STORE_F64, DynamoOpcode.MEM_STORE_I32,
+                    DynamoOpcode.MEM_STORE_I64, DynamoOpcode.MEM_STORE_U8,
+                    DynamoOpcode.MEM_COPY, DynamoOpcode.MEM_FILL -> {
+                        localPure = false
+                        localReadOnly = false
+                        localNoThrow = false
+                        localMayMutateGlobals = true
+                    }
                     DynamoOpcode.THROW, DynamoOpcode.GUARD_TYPE, DynamoOpcode.UNBOX,
                     DynamoOpcode.DYN_CAST, DynamoOpcode.DYN_INSTANCEOF -> {
                         localNoThrow = false
@@ -384,6 +407,15 @@ class DynamoEffectAnalyzer(
                         ) {
                             localMayEscapeArgs = true
                         }
+                    }
+                    DynamoOpcode.HOST_SYSCALL -> {
+                        isLeaf = false
+                        localPure = false
+                        localReadOnly = false
+                        localNoThrow = false
+                        localNoAlloc = false
+                        localMayMutateGlobals = true
+                        localMayEscapeArgs = true
                     }
                     DynamoOpcode.YIELD, DynamoOpcode.AWAIT -> {
                         isLeaf = false

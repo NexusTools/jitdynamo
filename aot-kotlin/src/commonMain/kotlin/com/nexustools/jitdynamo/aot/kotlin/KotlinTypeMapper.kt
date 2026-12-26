@@ -40,9 +40,14 @@ object KotlinTypeMapper {
                 else -> "Any?"
             }
         }
-        is DynamoType.ArrayOf -> {
-            val elem = if (type.elementType == DynamoType.Void) "Any?" else mapType(type.elementType)
-            "Array<$elem>"
+        is DynamoType.ArrayOf -> when (type.elementType) {
+            DynamoType.F64 -> "DoubleArray"
+            DynamoType.I32 -> "IntArray"
+            DynamoType.I64 -> "LongArray"
+            DynamoType.F32 -> "FloatArray"
+            DynamoType.I8, DynamoType.U8 -> "ByteArray"
+            DynamoType.Void -> "Array<Any?>"
+            else -> "Array<${mapType(type.elementType)}>"
         }
         is DynamoType.MapOf -> {
             val k = if (type.keyType == DynamoType.Void) "Any?" else mapType(type.keyType)
@@ -123,7 +128,14 @@ object KotlinTypeMapper {
         DynamoType.F64 -> "0.0"
         DynamoType.Str -> "\"\""
         DynamoType.Dynamic, is DynamoType.Nullable -> "null"
-        is DynamoType.ArrayOf -> "emptyArray()"
+        is DynamoType.ArrayOf -> when (type.elementType) {
+            DynamoType.F64 -> "DoubleArray(0)"
+            DynamoType.I32 -> "IntArray(0)"
+            DynamoType.I64 -> "LongArray(0)"
+            DynamoType.F32 -> "FloatArray(0)"
+            DynamoType.I8, DynamoType.U8 -> "ByteArray(0)"
+            else -> "emptyArray()"
+        }
         is DynamoType.MapOf -> "emptyMap()"
         is DynamoType.Tuple -> "emptyList()"
         else -> "null"
@@ -248,6 +260,14 @@ object KotlinTypeMapper {
                     DynamoType.F64 -> if (fromType == DynamoType.F64) expr else "(($expr)?.let { ${coerceExpr("it", DynamoType.Dynamic, DynamoType.F64)} })"
                     DynamoType.Str -> "(($expr)?.toString())"
                     else -> "(($expr) as $targetName)"
+                }
+            }
+            is DynamoType.ArrayOf -> {
+                val targetName = mapType(toType)
+                if (fromType is DynamoType.Ref && mapRefType(fromType.fqn) == targetName) {
+                    expr
+                } else {
+                    "(($expr) as $targetName)"
                 }
             }
             else -> "(($expr) as ${mapType(toType)})"

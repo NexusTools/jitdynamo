@@ -6,6 +6,7 @@ import com.nexustools.jitdynamo.ir.DynamoFormatTemplateDescriptor
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
 import com.nexustools.jitdynamo.ir.DynamoLivenessAnalyzer
+import com.nexustools.jitdynamo.ir.DynamoMemoryFlags
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoOpcode
 import com.nexustools.jitdynamo.ir.DynamoPrecompiledArtifactDescriptor
@@ -329,6 +330,11 @@ class DynamoModuleDcePass(
             DynamoOpcode.NEW_OBJECT,
             DynamoOpcode.NEW_ARRAY,
             DynamoOpcode.ALLOC_CELL -> instr.dst >= 0
+            DynamoOpcode.MEM_LOAD_F64,
+            DynamoOpcode.MEM_LOAD_I32,
+            DynamoOpcode.MEM_LOAD_I64,
+            DynamoOpcode.MEM_LOAD_U8,
+            DynamoOpcode.MEM_LEN -> instr.dst >= 0 && DynamoMemoryFlags.isReadOnly(instr.immLong)
             DynamoOpcode.CALL_DIRECT -> {
                 val sym = fn.constantPool.symbols.getOrNull(instr.symbolIndex) ?: return false
                 val callee = resolveCallee(sym)

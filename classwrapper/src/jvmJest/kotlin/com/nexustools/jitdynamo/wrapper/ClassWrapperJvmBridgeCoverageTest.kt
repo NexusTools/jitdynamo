@@ -236,7 +236,7 @@ val classWrapperJvmBridgeCoverageSuite = jestSuite("ClassWrapperJvmBridgeCoverag
                         DynamoMethodDecl(
                             "sumInts",
                             function = DynamoIrBuilder("AT_sumInts", "sumInts", listOf(DynamoParamDecl("parts", DynamoType.ArrayOf(DynamoType.Str))), DynamoType.ArrayOf(DynamoType.I32)).apply {
-                                createBlock("e"); val r = allocReg(DynamoType.ArrayOf(DynamoType.I32)); newArray(r, intArrayOf()); ret(r)
+                                createBlock("e"); val r = allocReg(DynamoType.Dynamic); newArray(r, intArrayOf()); ret(r)
                             }.build()
                         ),
                         DynamoMethodDecl(

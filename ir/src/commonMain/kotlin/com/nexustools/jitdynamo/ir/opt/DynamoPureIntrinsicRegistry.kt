@@ -2,23 +2,34 @@
 
 package com.nexustools.jitdynamo.ir.opt
 
+import com.nexustools.jitdynamo.ir.DynamoFma
 import com.nexustools.jitdynamo.ir.DynamoPlatformNumbers
+import com.nexustools.jitdynamo.ir.ErfApproximation
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cbrt
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.cosh
 import kotlin.math.exp
+import kotlin.math.expm1
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.ln
+import kotlin.math.ln1p
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.round
 import kotlin.math.sin
+import kotlin.math.sinh
 import kotlin.math.sqrt
 import kotlin.math.tan
+import kotlin.math.tanh
 import kotlin.math.truncate
+import kotlin.math.withSign
 
 private data class IntrinsicRegistration(
     val isPure: Boolean,
@@ -172,6 +183,38 @@ class DynamoPureIntrinsicRegistry private constructor(
                 val a = asDoubleOrNull(args[0]) ?: return@pure DynamoConstantEvalResult.Leave
                 val b = asDoubleOrNull(args[1]) ?: return@pure DynamoConstantEvalResult.Leave
                 DynamoConstantEvalResult.Value(a.pow(b))
+            }
+            pure("math.expm1") { args -> evalDouble1(args) { expm1(it) } }
+            pure("math.log1p") { args -> evalDouble1(args) { ln1p(it) } }
+            pure("math.tanh") { args -> evalDouble1(args) { tanh(it) } }
+            pure("math.sinh") { args -> evalDouble1(args) { sinh(it) } }
+            pure("math.cosh") { args -> evalDouble1(args) { cosh(it) } }
+            pure("math.atan2") { args ->
+                if (args.size != 2) return@pure DynamoConstantEvalResult.Leave
+                val y = asDoubleOrNull(args[0]) ?: return@pure DynamoConstantEvalResult.Leave
+                val x = asDoubleOrNull(args[1]) ?: return@pure DynamoConstantEvalResult.Leave
+                DynamoConstantEvalResult.Value(atan2(y, x))
+            }
+            pure("math.hypot") { args ->
+                if (args.size != 2) return@pure DynamoConstantEvalResult.Leave
+                val x = asDoubleOrNull(args[0]) ?: return@pure DynamoConstantEvalResult.Leave
+                val y = asDoubleOrNull(args[1]) ?: return@pure DynamoConstantEvalResult.Leave
+                DynamoConstantEvalResult.Value(hypot(x, y))
+            }
+            pure("math.erf") { args -> evalDouble1(args) { ErfApproximation.erf(it) } }
+            pure("math.cbrt") { args -> evalDouble1(args) { cbrt(it) } }
+            pure("math.fma") { args ->
+                if (args.size != 3) return@pure DynamoConstantEvalResult.Leave
+                val a = asDoubleOrNull(args[0]) ?: return@pure DynamoConstantEvalResult.Leave
+                val b = asDoubleOrNull(args[1]) ?: return@pure DynamoConstantEvalResult.Leave
+                val c = asDoubleOrNull(args[2]) ?: return@pure DynamoConstantEvalResult.Leave
+                DynamoConstantEvalResult.Value(DynamoFma.fma(a, b, c))
+            }
+            pure("math.copysign") { args ->
+                if (args.size != 2) return@pure DynamoConstantEvalResult.Leave
+                val mag = asDoubleOrNull(args[0]) ?: return@pure DynamoConstantEvalResult.Leave
+                val sign = asDoubleOrNull(args[1]) ?: return@pure DynamoConstantEvalResult.Leave
+                DynamoConstantEvalResult.Value(mag.withSign(sign))
             }
 
             pure("str.length") { args ->

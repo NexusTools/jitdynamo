@@ -75,10 +75,11 @@ class JvmClassFileWriter {
     fun emitModule(
         module: DynamoModule,
         parentClassLoader: ClassLoader? = null,
-        dexCompatible: Boolean = false
+        dexCompatible: Boolean = false,
+        requiresLoopHooks: Boolean = true
     ): EmittedModuleClasses {
         val collected = collectModuleDecls(module)
-        val baseContext = buildModuleCompileContext(collected, parentClassLoader)
+        val baseContext = buildModuleCompileContext(collected, parentClassLoader, requiresLoopHooks)
         val existingNames = HashSet<String>().apply {
             collected.interfaces.forEach { add(it.qualifiedName) }
             collected.classes.forEach { add(it.qualifiedName) }
@@ -1129,7 +1130,8 @@ class JvmClassFileWriter {
         constantPool = cp,
         dexCompatible = dexCompatible,
         parentClassLoader = moduleContext.parentClassLoader,
-        moduleSuperResolver = moduleContext::resolveSuperInternalName
+        moduleSuperResolver = moduleContext::resolveSuperInternalName,
+        requiresLoopHooks = moduleContext.requiresLoopHooks
     )
 
     private fun emitFunctionMethods(
@@ -1315,7 +1317,8 @@ class JvmClassFileWriter {
 
     private fun buildModuleCompileContext(
         collected: CollectedModuleDecls,
-        parentClassLoader: ClassLoader?
+        parentClassLoader: ClassLoader?,
+        requiresLoopHooks: Boolean
     ): JvmMethodCodeEmitter.ModuleCompileContext {
         val classesByName = HashMap<String, DynamoClassDecl>()
         val interfacesByName = HashMap<String, DynamoInterfaceDecl>()
@@ -1350,7 +1353,8 @@ class JvmClassFileWriter {
             enumsByName = enumsByName,
             functionsByIdOrName = emptyMap(),
             knownInternalNames = knownInternalNames,
-            parentClassLoader = parentClassLoader
+            parentClassLoader = parentClassLoader,
+            requiresLoopHooks = requiresLoopHooks
         )
     }
 

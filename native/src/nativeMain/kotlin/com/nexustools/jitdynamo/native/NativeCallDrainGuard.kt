@@ -5,11 +5,10 @@ package com.nexustools.jitdynamo.native
 import com.nexustools.jitdynamo.spi.DynamoException
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
-import kotlin.native.concurrent.ThreadLocal
 
-@ThreadLocal
-private object NativeActiveFrameStack {
+private class ThreadFrameStack {
     private var ids = LongArray(16)
     private var size = 0
 
@@ -31,6 +30,29 @@ private object NativeActiveFrameStack {
     fun pop() {
         if (size > 0) size--
     }
+}
+
+private object NativeActiveFrameStack {
+    private val stacks = AtomicReference<Map<Long, ThreadFrameStack>>(emptyMap())
+
+    private fun current(): ThreadFrameStack {
+        val threadId = osCurrentThreadId()
+        stacks.load()[threadId]?.let { return it }
+        val fresh = ThreadFrameStack()
+        while (true) {
+            val existing = stacks.load()
+            existing[threadId]?.let { return it }
+            val next = HashMap(existing)
+            next[threadId] = fresh
+            if (stacks.compareAndSet(existing, next)) return fresh
+        }
+    }
+
+    fun depthOf(id: Long): Int = current().depthOf(id)
+
+    fun push(id: Long) = current().push(id)
+
+    fun pop() = current().pop()
 }
 
 /**

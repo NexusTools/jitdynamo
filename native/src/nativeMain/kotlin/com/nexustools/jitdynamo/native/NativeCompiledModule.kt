@@ -1,10 +1,13 @@
 package com.nexustools.jitdynamo.native
 
 import com.nexustools.jitdynamo.ir.DynamoModule
+import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
 import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
+import com.nexustools.jitdynamo.spi.DynamoLinearArena
+import com.nexustools.jitdynamo.spi.DynamoNumericKernel
 import kotlinx.cinterop.Arena
 import kotlinx.cinterop.CArrayPointer
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -72,6 +75,18 @@ class NativeCompiledModule internal constructor(
             topLevelInitFn?.invoke(emptyArray(), null) ?: Unit
         } finally {
             exitCallFrame()
+        }
+    }
+
+    override fun resolveNumericKernel(idOrName: String): DynamoNumericKernel? {
+        val fn = compiledFunctionsById[idOrName] ?: compiledFunctionsByName[idOrName] ?: return null
+        val firstType = fn.declaration.params.firstOrNull()?.type
+        val passArenaParam = firstType != null && !firstType.isPrimitiveNumeric() && firstType != DynamoType.Str
+        return object : DynamoNumericKernel {
+            override val name: String = fn.declaration.name
+
+            override fun invokeArena(arena: DynamoLinearArena, iArg0: Int, iArg1: Int, fArg0: Double): Int =
+                fn.executeNumericKernel(arena, iArg0, iArg1, fArg0, passArenaParam)
         }
     }
 

@@ -16,6 +16,7 @@ import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPassContext
 import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.jitdynamo.ir.opt.DynamoPureIntrinsicRegistry
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
+import com.nexustools.jitdynamo.spi.DynamoDefaultRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
@@ -71,13 +72,19 @@ class JvmDynamoEngine @JvmOverloads constructor(
             .sortedWith(compareBy<DynamoIrOptimizationPass>({ it.priority }, { it.id }))
             .map { "${it.phase.ordinal}:${it.priority}:${it.id}" }
         val intrinsicFingerprint = computeIntrinsicRegistryFingerprint(module)
+        val requiresLoopHooks = if (targetTier == DynamoExecutionTier.JVM_JAVAC) {
+            false
+        } else {
+            hooksRequireLoopCallback(hooks)
+        }
         val sha256Key = bytecodeCache.computeModuleKey(
             module = module,
             optimizationLevel = optimizationLevel,
             customPassIds = customPassIds,
             dexCompatible = dexCompatible,
             intrinsicRegistryFingerprint = intrinsicFingerprint,
-            tier = targetTier
+            tier = targetTier,
+            requiresLoopHooks = requiresLoopHooks
         )
         val cached = bytecodeCache.get(sha256Key)
         val cacheHit: Boolean
@@ -137,7 +144,8 @@ class JvmDynamoEngine @JvmOverloads constructor(
                 val emitted = classFileWriter.emitModule(
                     module = effectiveModule,
                     parentClassLoader = parentClassLoader,
-                    dexCompatible = dexCompatible
+                    dexCompatible = dexCompatible,
+                    requiresLoopHooks = requiresLoopHooks
                 )
                 classBytes = emitted.classBytes
                 templateBindings = emitted.bindings
@@ -541,6 +549,19 @@ class JvmDynamoEngine @JvmOverloads constructor(
     }
 
     private fun normalizePath(path: String): String = path.replace('\\', '/')
+
+    private fun hooksRequireLoopCallback(hooks: DynamoRuntimeHooks): Boolean {
+        if (hooks.javaClass == DynamoDefaultRuntimeHooks::class.java) {
+            return false
+        }
+        return try {
+            val method = hooks.javaClass.getMethod("onLoopBackEdge")
+            method.declaringClass != DynamoRuntimeHooks::class.java &&
+                method.declaringClass != DynamoDefaultRuntimeHooks::class.java
+        } catch (_: NoSuchMethodException) {
+            true
+        }
+    }
 
     private companion object {
         val JAVAC_HOOK_SETTER_NAMES = arrayOf("setStaticDynamoHooks", "setDynamoHooks")

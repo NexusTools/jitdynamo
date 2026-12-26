@@ -20,7 +20,7 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
-            api(project(":ir"))
+            api(project(":native-codegen"))
             api(project(":runtime-spi"))
             api(project(":interpreter"))
         }

@@ -7,5 +7,7 @@ enum class DynamoExecutionTier {
     INTERPRETER,
     JVM_BYTECODE,
     JVM_JAVAC,
-    NATIVE_JIT
+    NATIVE_JIT,
+    WASM_JIT,
+    JS_JIT
 }

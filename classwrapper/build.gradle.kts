@@ -60,6 +60,10 @@ kotlin {
                     withMacos()
                 }
             }
+            group("jsAndWasm") {
+                withJs()
+                withWasmJs()
+            }
         }
     }
 
@@ -77,13 +81,14 @@ kotlin {
         named("desktopNativeMain").dependencies {
             api(project(":native"))
         }
+        named("jsAndWasmMain").dependencies {
+            api(project(":wasm"))
+        }
         val portableInterpreterMain = maybeCreate("portableInterpreterMain").apply {
             dependsOn(commonMain.get())
         }
         androidMain.get().dependsOn(portableInterpreterMain)
         iosMain.get().dependsOn(portableInterpreterMain)
-        jsMain.get().dependsOn(portableInterpreterMain)
-        wasmJsMain.get().dependsOn(portableInterpreterMain)
         val commonJest = maybeCreate("commonJest").apply {
             dependencies {
                 implementation("com.nexustools.knode.jest:core:0.1.0-SNAPSHOT")

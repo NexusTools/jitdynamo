@@ -219,6 +219,9 @@ class DynamoInterpretedFunction internal constructor(
     override val backEdgeCount: Long
         get() = backEdgeCountRef.load()
 
+    internal val isPromotionNotified: Boolean
+        get() = promotionNotifiedRef.load()
+
     override val icSlots: List<DynamoPolymorphicIC> =
         declaration.icSlotNames.map { DynamoPolymorphicIC(it) }
 
@@ -390,6 +393,16 @@ class DynamoInterpretedFunction internal constructor(
     internal fun recordBackEdge() {
         val nextCount = backEdgeCountRef.fetchAndAdd(1L) + 1L
         interpreter.stats.recordLoopBackEdge()
+        val threshold = interpreter.tieringPolicy.loopBackEdgeThreshold
+        if (threshold >= 0 && nextCount >= threshold && promotionNotifiedRef.compareAndSet(false, true)) {
+            interpreter.notifyPromotion(declaration)
+        }
+    }
+
+    internal fun recordBackEdges(delta: Long) {
+        if (delta <= 0L) return
+        val nextCount = backEdgeCountRef.fetchAndAdd(delta) + delta
+        interpreter.stats.recordLoopBackEdges(delta)
         val threshold = interpreter.tieringPolicy.loopBackEdgeThreshold
         if (threshold >= 0 && nextCount >= threshold && promotionNotifiedRef.compareAndSet(false, true)) {
             interpreter.notifyPromotion(declaration)

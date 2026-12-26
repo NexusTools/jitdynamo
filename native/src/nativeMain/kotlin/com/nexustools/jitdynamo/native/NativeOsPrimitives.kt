@@ -22,3 +22,5 @@ internal expect fun osSealExecutablePages(
 internal expect fun osFreeExecutablePages(basePtr: COpaquePointer, sizeBytes: Int)
 
 internal expect val osSupportsConcurrentSliceAppend: Boolean
+
+internal expect fun osCurrentThreadId(): Long

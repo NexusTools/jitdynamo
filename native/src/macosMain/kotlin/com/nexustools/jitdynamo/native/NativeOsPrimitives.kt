@@ -17,6 +17,7 @@ import kotlinx.cinterop.nativeHeap
 import kotlinx.cinterop.plus
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
+import kotlinx.cinterop.toLong
 import kotlinx.cinterop.usePinned
 import platform.posix.MAP_ANON
 import platform.posix.MAP_FAILED
@@ -43,6 +44,7 @@ import platform.posix.pthread_mutex_init
 import platform.posix.pthread_mutex_lock
 import platform.posix.pthread_mutex_t
 import platform.posix.pthread_mutex_unlock
+import platform.posix.pthread_self
 import platform.posix.size_t
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -203,3 +205,5 @@ internal actual fun osSealExecutablePages(
 internal actual fun osFreeExecutablePages(basePtr: COpaquePointer, sizeBytes: Int) {
     munmap(basePtr, sizeBytes.convert())
 }
+
+internal actual fun osCurrentThreadId(): Long = pthread_self()?.rawValue?.toLong() ?: 0L

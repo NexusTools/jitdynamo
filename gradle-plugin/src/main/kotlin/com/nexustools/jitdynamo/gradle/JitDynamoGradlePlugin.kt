@@ -44,6 +44,24 @@ open class JitDynamoGradlePlugin : Plugin<Project> {
             jarOutputFile.set(extension.jarOutputFile)
         }
 
+        val packagePluginTask: TaskProvider<JitDynamoPackagePluginTask> = project.tasks.register(
+            TASK_PACKAGE_PLUGIN,
+            JitDynamoPackagePluginTask::class.java
+        ) {
+            group = TASK_GROUP
+            description = "Verifies, optimizes, and packages Dynamo IR/bytecode modules and assets into a `.jdp` plugin archive."
+            pluginId.convention(project.name)
+            displayName.convention(project.name)
+            pluginVersion.convention(project.version.toString().ifBlank { "1.0.0" })
+            basePackage.convention(extension.basePackage)
+            entryModule.convention("main")
+            optimizationLevel.convention(extension.optimizationLevel)
+            frontendProviders.set(extension.frontendProviders)
+            libraryFrontendProviders.set(extension.libraryFrontendProviders)
+            outputFile.convention(project.layout.buildDirectory.file("libs/${project.name}.jdp"))
+            onlyIf { !sourceDirs.isEmpty || !bytecodeFiles.isEmpty }
+        }
+
         project.afterEvaluate {
             if (extension.enableNativeSharedLibraries.getOrElse(true)) {
                 JitDynamoNativeSharedLinkHook().configureProject(project, extension)
@@ -53,6 +71,9 @@ open class JitDynamoGradlePlugin : Plugin<Project> {
             }
             transpileTask.configure {
                 onlyIf { !sourceDirs.isEmpty }
+            }
+            packagePluginTask.configure {
+                onlyIf { !sourceDirs.isEmpty || !bytecodeFiles.isEmpty }
             }
             project.tasks.configureEach {
                 if (name.startsWith("compileKotlin") || name.startsWith("compileJava")) {
@@ -113,5 +134,6 @@ open class JitDynamoGradlePlugin : Plugin<Project> {
     companion object {
         const val TASK_GROUP = "jitdynamo"
         const val TASK_TRANSPILE = "jitdynamoTranspile"
+        const val TASK_PACKAGE_PLUGIN = "packagePlugin"
     }
 }

@@ -25,7 +25,8 @@ data class DynamoModule(
     val compiledRegexPool: List<DynamoRegexDescriptor> = emptyList(),
     val formatTemplatePool: List<DynamoFormatTemplateDescriptor> = emptyList(),
     val byteBlobs: List<ByteArray> = emptyList(),
-    val precompiledArtifactPool: List<DynamoPrecompiledArtifactDescriptor> = emptyList()
+    val precompiledArtifactPool: List<DynamoPrecompiledArtifactDescriptor> = emptyList(),
+    val functionTables: List<DynamoFunctionTableDecl> = emptyList()
 ) {
     fun allFunctions(): List<DynamoFunctionDecl> = buildList {
         topLevelInit?.collectWithNested(this)
@@ -59,7 +60,8 @@ data class DynamoModule(
             compiledRegexPool != other.compiledRegexPool ||
             formatTemplatePool != other.formatTemplatePool ||
             byteBlobs.size != other.byteBlobs.size ||
-            precompiledArtifactPool != other.precompiledArtifactPool
+            precompiledArtifactPool != other.precompiledArtifactPool ||
+            functionTables != other.functionTables
         ) {
             return false
         }
@@ -96,6 +98,7 @@ data class DynamoModule(
         }
         result = 31 * result + blobHash
         result = 31 * result + precompiledArtifactPool.hashCode()
+        result = 31 * result + functionTables.hashCode()
         return result
     }
 }

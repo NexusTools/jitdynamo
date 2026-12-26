@@ -3,13 +3,17 @@ package com.nexustools.jitdynamo.native
 import com.nexustools.jitdynamo.interpreter.DynamoInterpretedFunction
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoOpcode
+import com.nexustools.jitdynamo.ir.DynamoRegisterClass
+import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
 import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
+import com.nexustools.jitdynamo.spi.DynamoLinearArena
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoTieringPolicy
+import com.nexustools.jitdynamo.spi.DynamoValueCodec
 import kotlinx.cinterop.CArrayPointer
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.ExperimentalForeignApi
@@ -47,7 +51,8 @@ class NativeCompiledFunction internal constructor(
     private val directCallTable: CArrayPointer<LongVar>? = null,
     private val moduleCalleeSlot: Int = -1,
     private val ownerSlab: NativeCodeSlab? = null,
-    private val moduleAlreadyOptimized: Boolean = true
+    private val moduleAlreadyOptimized: Boolean = true,
+    private val defaultLoopFuel: Long = Long.MAX_VALUE
 ) : DynamoCompiledFunction, AutoCloseable {
 
     private class NativeState(
@@ -291,7 +296,24 @@ class NativeCompiledFunction internal constructor(
                     i in args.indices -> args[i]
                     else -> null
                 }
-                argsBuffer[i] = ctx.encodeToRaw64(argVal, paramSlots[i])
+                val encoded = ctx.encodeToRaw64(argVal, paramSlots[i])
+                argsBuffer[i] = encoded
+                if (argVal is DynamoLinearArena && ctx.activeArena == null) {
+                    val handle = if (DynamoRegisterClass.fromType(paramSlots[i]) == DynamoRegisterClass.OBJ_REF) {
+                        encoded.toInt()
+                    } else {
+                        -1
+                    }
+                    ctx.setActiveArena(argVal, handle)
+                }
+            }
+            if (ctx.activeArena == null) {
+                for (arg in args) {
+                    if (arg is DynamoLinearArena) {
+                        ctx.setActiveArena(arg, -1)
+                        break
+                    }
+                }
             }
 
             val rawRet = argsBuffer.usePinned { argsPin ->
@@ -299,23 +321,7 @@ class NativeCompiledFunction internal constructor(
             }
             lastCallPeakObjectHandles = ctx.peakObjectHandleCount
 
-            if (ctx.hasPendingException != 0 || ctx.frameSlots[NativeFrameLayout.SLOT_EXC_FLAG] != 0L) {
-                val traceLines = ctx.materializeStackTrace()
-                val pending = ctx.pendingException
-                when {
-                    pending is DynamoException -> throw pending.withStackTrace(traceLines)
-                    pending != null -> throw DynamoException(
-                        payload = ctx.pendingExceptionPayload ?: pending,
-                        message = pending.message ?: "Dynamo runtime exception",
-                        cause = pending,
-                        stackTraceLines = traceLines
-                    )
-                    else -> throw DynamoException(
-                        payload = ctx.pendingExceptionPayload,
-                        stackTraceLines = traceLines
-                    )
-                }
-            }
+            rethrowIfPendingException(ctx)
 
             when (ctx.frameSlots[NativeFrameLayout.SLOT_RETURN_KIND]) {
                 NativeFrameLayout.RETURN_VOID -> Unit
@@ -333,6 +339,158 @@ class NativeCompiledFunction internal constructor(
         } finally {
             ctx.releaseCallState()
             releaseContext(ctx)
+        }
+    }
+
+    internal fun executeNumericKernel(
+        arena: DynamoLinearArena,
+        iArg0: Int,
+        iArg1: Int,
+        fArg0: Double,
+        passArenaParam: Boolean
+    ): Int {
+        val mod = ownerModule
+        if (mod != null) {
+            mod.enterCallFrame()
+        } else {
+            standaloneDrainGuard?.enterFrame("NativeCompiledFunction '${declaration.name}' has been closed")
+        }
+        return try {
+            if (closedFlag.load() != 0) {
+                val reentrantModuleDrain = reclaimedFlag.load() == 0 && (
+                    (mod != null && mod.isClosed && mod.isActiveOnCurrentThread()) ||
+                        (mod == null && standaloneDrainGuard?.isActiveOnCurrentThread == true)
+                    )
+                if (!reentrantModuleDrain) {
+                    throw DynamoException(null, "NativeCompiledFunction '${declaration.name}' has been closed")
+                }
+            }
+            var state = nativeState.load()
+            if (state == null) {
+                if (policy.forceTier == DynamoExecutionTier.INTERPRETER) {
+                    val tier0 = interpretedFn
+                        ?: throw DynamoException(null, "Interpreter unavailable for '${declaration.name}'")
+                    val callArgs: Array<Any?> = if (passArenaParam) {
+                        arrayOf(arena, iArg0, iArg1, fArg0)
+                    } else {
+                        arrayOf(iArg0, iArg1, fArg0)
+                    }
+                    val raw = tier0.invoke(callArgs, null)
+                    return when (raw) {
+                        null, Unit -> 0
+                        is Int -> raw
+                        is Number -> raw.toInt()
+                        is Boolean -> if (raw) 1 else 0
+                        else -> DynamoValueCodec.toInt(raw)
+                    }
+                }
+                compileNativeNow(deferSlabSeal = false)
+                state = nativeState.load()
+                    ?: throw DynamoException(null, "Native compilation produced null state for '${declaration.name}'")
+            }
+            if (state.unit.architecture != HOST_ARCH || targetArchitecture != HOST_ARCH) {
+                throw DynamoException(
+                    null,
+                    "Cannot execute ${state.unit.architecture} machine code on host architecture $HOST_ARCH"
+                )
+            }
+            nativeInvocationCounter.fetchAndAdd(1)
+            stats.recordInvocation(DynamoExecutionTier.NATIVE_JIT)
+
+            val ctx = acquireContext(state)
+            try {
+                val hasObjRefs = state.unit.compiledFunction.registerTypes.any {
+                    DynamoRegisterClass.fromType(it) == DynamoRegisterClass.OBJ_REF
+                }
+                ctx.prepareForNumericKernel(arena, zeroRegSlots = hasObjRefs)
+                val paramSlots = state.unit.paramSlotTypes
+                val argsBuffer = ctx.ensureScratchArgsBuffer(maxOf(paramSlots.size, 4))
+                if (passArenaParam) {
+                    if (paramSlots.isNotEmpty()) {
+                        argsBuffer[0] = arena.nativeAddressOrZero()
+                    }
+                    if (paramSlots.size > 1) {
+                        argsBuffer[1] = encodeNumericArg(iArg0.toLong(), iArg0.toDouble(), paramSlots[1])
+                    }
+                    if (paramSlots.size > 2) {
+                        argsBuffer[2] = encodeNumericArg(iArg1.toLong(), iArg1.toDouble(), paramSlots[2])
+                    }
+                    if (paramSlots.size > 3) {
+                        argsBuffer[3] = encodeNumericArg(fArg0.toLong(), fArg0, paramSlots[3])
+                    }
+                } else {
+                    if (paramSlots.isNotEmpty()) {
+                        argsBuffer[0] = encodeNumericArg(iArg0.toLong(), iArg0.toDouble(), paramSlots[0])
+                    }
+                    if (paramSlots.size > 1) {
+                        argsBuffer[1] = encodeNumericArg(iArg1.toLong(), iArg1.toDouble(), paramSlots[1])
+                    }
+                    if (paramSlots.size > 2) {
+                        argsBuffer[2] = encodeNumericArg(fArg0.toLong(), fArg0, paramSlots[2])
+                    }
+                }
+
+                val rawRet = argsBuffer.usePinned { argsPin ->
+                    state.invoke2(ctx.framePtr, argsPin.addressOf(0))
+                }
+                lastCallPeakObjectHandles = ctx.peakObjectHandleCount
+                rethrowIfPendingException(ctx)
+
+                when (ctx.frameSlots[NativeFrameLayout.SLOT_RETURN_KIND]) {
+                    NativeFrameLayout.RETURN_VOID -> 0
+                    NativeFrameLayout.RETURN_BOOL -> if (rawRet != 0L) 1 else 0
+                    NativeFrameLayout.RETURN_I8,
+                    NativeFrameLayout.RETURN_U8,
+                    NativeFrameLayout.RETURN_I16,
+                    NativeFrameLayout.RETURN_I32,
+                    NativeFrameLayout.RETURN_I64 -> rawRet.toInt()
+                    NativeFrameLayout.RETURN_F32 -> Double.fromBits(rawRet).toFloat().toInt()
+                    NativeFrameLayout.RETURN_F64 -> Double.fromBits(rawRet).toInt()
+                    NativeFrameLayout.RETURN_OBJ_HANDLE -> DynamoValueCodec.toInt(ctx.resolveObjectHandle(rawRet.toInt()))
+                    else -> rawRet.toInt()
+                }
+            } finally {
+                ctx.releaseNumericKernelState()
+                releaseContext(ctx)
+            }
+        } finally {
+            if (mod != null) {
+                mod.exitCallFrame()
+            } else {
+                standaloneDrainGuard?.exitFrame(::reclaimResources)
+            }
+        }
+    }
+
+    private fun encodeNumericArg(intVal: Long, doubleVal: Double, targetType: DynamoType): Long = when (targetType) {
+        DynamoType.Bool -> if (intVal != 0L) 1L else 0L
+        DynamoType.I8 -> intVal.toByte().toLong()
+        DynamoType.U8 -> intVal and 0xFFL
+        DynamoType.I16 -> intVal.toShort().toLong()
+        DynamoType.I32 -> intVal.toInt().toLong()
+        DynamoType.I64 -> intVal
+        DynamoType.F32 -> doubleVal.toFloat().toDouble().toRawBits()
+        DynamoType.F64 -> doubleVal.toRawBits()
+        else -> intVal
+    }
+
+    private fun rethrowIfPendingException(ctx: NativeExecutionContext) {
+        if (ctx.hasPendingException != 0 || ctx.frameSlots[NativeFrameLayout.SLOT_EXC_FLAG] != 0L) {
+            val traceLines = ctx.materializeStackTrace()
+            val pending = ctx.pendingException
+            when {
+                pending is DynamoException -> throw pending.withStackTrace(traceLines)
+                pending != null -> throw DynamoException(
+                    payload = ctx.pendingExceptionPayload ?: pending,
+                    message = pending.message ?: "Dynamo runtime exception",
+                    cause = pending,
+                    stackTraceLines = traceLines
+                )
+                else -> throw DynamoException(
+                    payload = ctx.pendingExceptionPayload,
+                    stackTraceLines = traceLines
+                )
+            }
         }
     }
 
@@ -356,7 +514,8 @@ class NativeCompiledFunction internal constructor(
                     compiledClosure.invokeWithCaptures(callArgs, null, captures)
                 }
                 executor
-            }
+            },
+            initialLoopFuel = defaultLoopFuel
         )
         val closedDuringAlloc = getOrCreateCompileAndPoolLock().withLock {
             if (reclaimedFlag.load() != 0) {

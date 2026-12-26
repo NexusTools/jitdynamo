@@ -1,6 +1,7 @@
 import org.gradle.api.tasks.testing.AbstractTestTask
 import org.gradle.testing.jacoco.plugins.JacocoPluginExtension
 import org.gradle.testing.jacoco.tasks.JacocoReport
+import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import java.io.File
 
 plugins {
@@ -41,6 +42,75 @@ gradle.projectsEvaluated {
                     group = "verification"
                     description = "Runs $taskName across all JitDynamo subprojects."
                     dependsOn(subTasks)
+                }
+            }
+        }
+    }
+    val delegatesKnodeToParent = gradle.parent != null && try {
+        gradle.includedBuilds.none { it.name == "knode" }
+    } catch (_: IllegalStateException) {
+        false
+    } catch (_: UnsupportedOperationException) {
+        false
+    }
+    if (delegatesKnodeToParent) {
+        val kgpClassLoader = KotlinMultiplatformExtension::class.java.classLoader
+        fun clearNestedNpmProjectResolvers() {
+            val extContainer = rootProject.extensions
+            val candidateClassNames = listOf(
+                "org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsRootExtension",
+                "org.jetbrains.kotlin.gradle.targets.wasm.nodejs.WasmNodeJsRootExtension",
+                "org.jetbrains.kotlin.gradle.targets.js.nodejs.NodeJsEnvSpec",
+                "org.jetbrains.kotlin.gradle.targets.wasm.nodejs.WasmNodeJsEnvSpec",
+                "org.jetbrains.kotlin.gradle.targets.web.nodejs.BaseNodeJsRootExtension"
+            )
+            val typedExts = candidateClassNames.mapNotNull { className ->
+                try {
+                    val cls = Class.forName(className, false, kgpClassLoader)
+                    extContainer.findByType(cls)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            val rootExts = typedExts + extContainer.extensionsSchema.mapNotNull {
+                try { extContainer.findByName(it.name) } catch (_: Throwable) { null }
+            }
+            for (ext in rootExts.distinct()) {
+                val resolver = try {
+                    ext.javaClass.methods.firstOrNull { it.name == "getResolver" && it.parameterCount == 0 }?.invoke(ext)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val map = try {
+                    resolver.javaClass.methods.firstOrNull { it.name == "getProjectResolvers" && it.parameterCount == 0 }?.invoke(resolver)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (map is MutableMap<*, *>) {
+                    map.clear()
+                }
+            }
+        }
+        clearNestedNpmProjectResolvers()
+        val rootPackageJsonTaskClass = listOf(
+            "org.jetbrains.kotlin.gradle.targets.js.npm.tasks.RootPackageJsonTask",
+            "org.jetbrains.kotlin.gradle.targets.web.npm.tasks.RootPackageJsonTask"
+        ).firstNotNullOfOrNull { className ->
+            try { Class.forName(className, false, kgpClassLoader) } catch (_: Throwable) { null }
+        }
+        if (rootPackageJsonTaskClass != null) {
+            @Suppress("UNCHECKED_CAST")
+            rootProject.tasks.withType(rootPackageJsonTaskClass as Class<org.gradle.api.Task>).configureEach {
+                clearNestedNpmProjectResolvers()
+                setDependsOn(emptyList<Any>())
+                enabled = false
+            }
+        } else {
+            rootProject.tasks.configureEach {
+                if (this.javaClass.name.endsWith(".RootPackageJsonTask")) {
+                    clearNestedNpmProjectResolvers()
+                    setDependsOn(emptyList<Any>())
+                    enabled = false
                 }
             }
         }

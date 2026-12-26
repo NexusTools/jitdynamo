@@ -24,6 +24,8 @@ dependencies {
     compileOnly(gradleApi())
     implementation(libs.kotlin.gradle.plugin)
     implementation(project(":ir"))
+    implementation(project(":bytecode"))
+    implementation(project(":plugin"))
     implementation(project(":aot-java"))
     implementation(project(":aot-kotlin"))
     implementation(project(":classwrapper"))

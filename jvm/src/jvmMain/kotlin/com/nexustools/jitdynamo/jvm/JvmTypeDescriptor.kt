@@ -39,9 +39,10 @@ object JvmTypeDescriptor {
         DynamoType.Dynamic -> OBJECT_DESC
         is DynamoType.Ref -> refDescriptor(type.fqn)
         is DynamoType.GenericRef -> refDescriptor(type.fqn)
-        is DynamoType.ArrayOf -> {
-            val elem = if (type.elementType == DynamoType.Void) OBJECT_DESC else descriptorOf(type.elementType)
-            "[$elem"
+        is DynamoType.ArrayOf -> when (type.elementType) {
+            DynamoType.Void -> "[$OBJECT_DESC"
+            DynamoType.U8 -> "[B"
+            else -> "[${descriptorOf(type.elementType)}"
         }
         is DynamoType.MapOf -> MAP_DESC
         is DynamoType.Union -> OBJECT_DESC
@@ -128,13 +129,10 @@ object JvmTypeDescriptor {
                 }
             }
         }
-        is DynamoType.ArrayOf -> {
-            val elem = if (type.elementType == DynamoType.Void) {
-                OBJECT_DESC
-            } else {
-                genericFieldSignature(type.elementType, isTypeArgument = false)
-            }
-            "[$elem"
+        is DynamoType.ArrayOf -> when (type.elementType) {
+            DynamoType.Void -> "[$OBJECT_DESC"
+            DynamoType.U8 -> "[B"
+            else -> "[${genericFieldSignature(type.elementType, isTypeArgument = false)}"
         }
         is DynamoType.MapOf -> buildString {
             append("Ljava/util/Map<")

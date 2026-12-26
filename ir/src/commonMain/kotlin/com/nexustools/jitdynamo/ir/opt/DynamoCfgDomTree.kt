@@ -4,6 +4,7 @@ import com.nexustools.jitdynamo.ir.DynamoClassDecl
 import com.nexustools.jitdynamo.ir.DynamoEnumDecl
 import com.nexustools.jitdynamo.ir.DynamoFunctionDecl
 import com.nexustools.jitdynamo.ir.DynamoInstruction
+import com.nexustools.jitdynamo.ir.DynamoMemoryFlags
 import com.nexustools.jitdynamo.ir.DynamoModule
 import com.nexustools.jitdynamo.ir.DynamoNamespaceDecl
 import com.nexustools.jitdynamo.ir.DynamoOpcode
@@ -273,6 +274,46 @@ internal fun DynamoInstruction.canThrowException(): Boolean = when (opcode) {
     DynamoOpcode.CONV_F64_I64,
     DynamoOpcode.CONV_I32_I64,
     DynamoOpcode.CONV_I64_I32,
+    DynamoOpcode.ADD_I32,
+    DynamoOpcode.SUB_I32,
+    DynamoOpcode.MUL_I32,
+    DynamoOpcode.NEG_I32,
+    DynamoOpcode.AND_I32,
+    DynamoOpcode.OR_I32,
+    DynamoOpcode.XOR_I32,
+    DynamoOpcode.SHL_I32,
+    DynamoOpcode.SHR_I32,
+    DynamoOpcode.USHR_I32,
+    DynamoOpcode.CMP_I32,
+    DynamoOpcode.CONV_I32_F64,
+    DynamoOpcode.CONV_F64_I32,
+    DynamoOpcode.F64_TO_BITS_I64,
+    DynamoOpcode.I64_BITS_TO_F64,
+    DynamoOpcode.SELECT_I32,
+    DynamoOpcode.SELECT_I64,
+    DynamoOpcode.SELECT_F64,
+    DynamoOpcode.SQRT_F64,
+    DynamoOpcode.ABS_F64,
+    DynamoOpcode.MIN_F64,
+    DynamoOpcode.MAX_F64,
+    DynamoOpcode.FLOOR_F64,
+    DynamoOpcode.CEIL_F64,
+    DynamoOpcode.TRUNC_F64,
+    DynamoOpcode.COPYSIGN_F64,
+    DynamoOpcode.FMA_F64,
+    DynamoOpcode.EXP_F64,
+    DynamoOpcode.EXPM1_F64,
+    DynamoOpcode.LOG_F64,
+    DynamoOpcode.LOG1P_F64,
+    DynamoOpcode.POW_F64,
+    DynamoOpcode.SIN_F64,
+    DynamoOpcode.COS_F64,
+    DynamoOpcode.TANH_F64,
+    DynamoOpcode.SINH_F64,
+    DynamoOpcode.COSH_F64,
+    DynamoOpcode.ATAN2_F64,
+    DynamoOpcode.ERF_F64,
+    DynamoOpcode.HYPOT_F64,
     DynamoOpcode.JUMP,
     DynamoOpcode.BRANCH_IF_TRUE,
     DynamoOpcode.BRANCH_IF_FALSE,
@@ -280,6 +321,11 @@ internal fun DynamoInstruction.canThrowException(): Boolean = when (opcode) {
     DynamoOpcode.RETURN,
     DynamoOpcode.RETURN_VOID,
     DynamoOpcode.CATCH_EXCEPTION -> false
+    DynamoOpcode.MEM_LOAD_F64,
+    DynamoOpcode.MEM_LOAD_I32,
+    DynamoOpcode.MEM_LOAD_I64,
+    DynamoOpcode.MEM_LOAD_U8,
+    DynamoOpcode.MEM_LEN -> !DynamoMemoryFlags.isReadOnly(immLong)
     else -> true
 }
 

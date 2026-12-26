@@ -10,6 +10,7 @@ import com.nexustools.jitdynamo.ir.opt.DynamoOptimizationPipeline
 import com.nexustools.jitdynamo.ir.opt.DynamoPureIntrinsicRegistry
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
+import com.nexustools.jitdynamo.spi.DynamoLinearArena
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoStackTraceLine
@@ -31,7 +32,9 @@ class DynamoInterpreter(
     private val globalFunctionRegistry = InterpreterConcurrentMap<String, DynamoInterpretedFunction>()
     private val compiledModules = InterpreterConcurrentMap<String, DynamoInterpretedModule>()
     private val compiledClassesByName = InterpreterConcurrentMap<String, CompiledClassEntry>()
+    private val functionTables = InterpreterConcurrentMap<String, List<String>>()
     private val threadLocalStackTrace = InterpreterThreadLocal { DynamoStackTraceSupport() }
+    private val threadLocalArenaStack = InterpreterThreadLocal { ArrayList<DynamoLinearArena>(2) }
 
     internal class CompiledClassEntry(
         val decl: DynamoClassDecl,
@@ -91,6 +94,9 @@ class DynamoInterpreter(
         for (cls in effectiveModule.classes) {
             registerClass(cls)
         }
+        for (table in effectiveModule.functionTables) {
+            functionTables[table.name] = table.functionIds
+        }
 
         val topInit = effectiveModule.topLevelInit?.let { byId[it.id] }
         val compiledModule = DynamoInterpretedModule(
@@ -149,6 +155,15 @@ class DynamoInterpreter(
         }
     }
 
+    internal fun resolveTableTarget(tableName: String, index: Int): String {
+        val entries = functionTables[tableName]
+            ?: throw com.nexustools.jitdynamo.spi.DynamoException(tableName, "Indirect-call table '$tableName' not found")
+        if (index < 0 || index >= entries.size) {
+            throw IndexOutOfBoundsException("Indirect-call table '$tableName' index out of bounds: $index (size=${entries.size})")
+        }
+        return entries[index]
+    }
+
     internal fun findCompiledClass(className: String): CompiledClassEntry? =
         compiledClassesByName[className] ?: compiledClassesByName[className.substringAfterLast('.')]
 
@@ -190,6 +205,20 @@ class DynamoInterpreter(
         compiledClassesByName.clear()
         globalFunctionRegistry.clear()
         threadLocalStackTrace.removeCurrent()
+        threadLocalArenaStack.removeCurrent()
+    }
+
+    internal fun currentArena(): DynamoLinearArena? =
+        threadLocalArenaStack.get().lastOrNull()
+
+    fun <R> withArena(arena: DynamoLinearArena, block: () -> R): R {
+        val stack = threadLocalArenaStack.get()
+        stack.add(arena)
+        return try {
+            block()
+        } finally {
+            stack.removeAt(stack.lastIndex)
+        }
     }
 
     internal fun executeCompiled(

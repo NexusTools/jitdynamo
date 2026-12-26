@@ -154,7 +154,7 @@ class DynamoOptimizationPipeline(
             blocksSimplified += cfgBlocks
 
             // 3. IPSCCP
-            val ipsccpRes = ipsccpPass.runModuleTracked(current)
+            val ipsccpRes = ipsccpPass.runModuleTracked(current, analysisCache)
             if (ipsccpRes.module !== current) {
                 current = ipsccpRes.module
                 roundChanged = true

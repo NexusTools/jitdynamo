@@ -486,7 +486,7 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
         konanProps: Properties = loadKonanProperties(konanHomeDir)
     ): File {
         val isWinHost = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
-        val exeName = if (isWinHost) "clang++.exe" else "clang++"
+        val exeNames = if (isWinHost) listOf("clang++.exe", "clang++.bat") else listOf("clang++")
 
         val hostKey = currentHostKonanTarget()
         val llvmPropRaw = konanProps.getProperty("llvmHome.$hostKey")?.trim()
@@ -498,11 +498,13 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
                 llvmPropRaw
             }
             if (!resolvedName.isNullOrEmpty()) {
-                val propCandidates = listOf(
-                    File(resolvedName, "bin/$exeName"),
-                    File(konanDataDir, "dependencies/$resolvedName/bin/$exeName"),
-                    File(konanHomeDir, "dependencies/$resolvedName/bin/$exeName")
-                )
+                val propCandidates = exeNames.flatMap { exeName ->
+                    listOf(
+                        File(resolvedName, "bin/$exeName"),
+                        File(konanDataDir, "dependencies/$resolvedName/bin/$exeName"),
+                        File(konanHomeDir, "dependencies/$resolvedName/bin/$exeName")
+                    )
+                }
                 propCandidates.firstOrNull { it.isFile }?.let { return it }
             }
         }
@@ -513,13 +515,17 @@ abstract class JitDynamoBuildNativeSharedLibsTask : DefaultTask() {
                 ?.filter { it.isDirectory && it.name.contains("llvm", ignoreCase = true) }
                 .orEmpty()
             for (llvmDir in sortLlvmDirectoriesNumerically(llvmDirs)) {
-                val candidate = File(llvmDir, "bin/$exeName")
-                if (candidate.isFile) return candidate
+                for (exeName in exeNames) {
+                    val candidate = File(llvmDir, "bin/$exeName")
+                    if (candidate.isFile) return candidate
+                }
             }
         }
-        val konanFallback = File(konanHomeDir, "dependencies/llvm/bin/$exeName")
-        if (konanFallback.isFile) return konanFallback
-        return File(exeName)
+        for (exeName in exeNames) {
+            val konanFallback = File(konanHomeDir, "dependencies/llvm/bin/$exeName")
+            if (konanFallback.isFile) return konanFallback
+        }
+        return File(exeNames.first())
     }
 
     internal fun sortLlvmDirectoriesNumerically(dirs: List<File>): List<File> =

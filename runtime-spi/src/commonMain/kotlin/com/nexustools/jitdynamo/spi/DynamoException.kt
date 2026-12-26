@@ -5,13 +5,13 @@ import kotlin.jvm.JvmOverloads
 /**
  * Host exception wrapper carrying a guest runtime exception payload across JVM/Native/Interpreter boundaries.
  */
-class DynamoException @JvmOverloads constructor(
+open class DynamoException @JvmOverloads constructor(
     val payload: Any?,
     message: String = payload?.toString() ?: "Dynamo runtime exception",
     cause: Throwable? = payload as? Throwable,
     val stackTraceLines: List<DynamoStackTraceLine> = emptyList()
 ) : RuntimeException(message, cause) {
-    fun withStackTrace(lines: List<DynamoStackTraceLine>): DynamoException =
+    open fun withStackTrace(lines: List<DynamoStackTraceLine>): DynamoException =
         if (stackTraceLines.isNotEmpty() || lines.isEmpty()) {
             this
         } else {

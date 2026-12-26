@@ -145,7 +145,6 @@ internal class NativeCodeSlab(
             }
             chunks.clear()
         }
-        lock.close()
     }
 
     private fun allocateChunk(capacityBytes: Int): Chunk {

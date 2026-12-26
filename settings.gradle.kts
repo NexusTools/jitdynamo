@@ -41,6 +41,11 @@ pluginManagement {
             name = "jitdynamo-knode-jest-gradle-plugin"
         }
     }
+    if (file("lib/knode/npm-gradle-plugin/build.gradle.kts").isFile) {
+        includeBuild(realBuildDir("lib/knode/npm-gradle-plugin")) {
+            name = "jitdynamo-knode-npm-gradle-plugin"
+        }
+    }
     repositories {
         google {
             mavenContent {
@@ -111,17 +116,31 @@ if (!parentHasIncludedBuild("knode")) {
             name = "jitdynamo-knode-jest-gradle-plugin"
         }
     }
+    if (file("lib/knode/npm-gradle-plugin/build.gradle.kts").isFile) {
+        includeBuild(realBuildDir("lib/knode/npm-gradle-plugin")) {
+            name = "jitdynamo-knode-npm-gradle-plugin"
+        }
+    }
     if (file("lib/knode/settings.gradle.kts").isFile) {
         includeBuild(realBuildDir("lib/knode"))
     }
 }
 
 include(":ir")
+include(":bytecode")
+include(":plugin")
+include(":plugin-backends")
+include(":plugin-compiler")
 include(":runtime-spi")
 include(":interpreter")
 include(":jvm")
+include(":native-codegen")
 include(":native")
+include(":android-jit")
+include(":wasm")
+include(":aot-js")
 include(":aot-java")
 include(":aot-kotlin")
 include(":classwrapper")
 include(":gradle-plugin")
+include(":npm")

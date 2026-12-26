@@ -42,7 +42,8 @@ import com.nexustools.jitdynamo.ir.DynamoVisibility
  */
 object DynamoModuleCodec {
     private const val MAGIC = 0x44594E43 // "DYNC"
-    private const val FORMAT_VERSION = 2
+    private const val MIN_SUPPORTED_VERSION = 2
+    private const val FORMAT_VERSION = 3
 
     private val base64Alphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -92,7 +93,9 @@ object DynamoModuleCodec {
         val magic = r.readInt()
         require(magic == MAGIC) { "Invalid DynamoModule binary magic: 0x${magic.toString(16)}" }
         val version = r.readInt()
-        require(version == FORMAT_VERSION) { "Unsupported DynamoModule codec version: $version" }
+        require(version == MIN_SUPPORTED_VERSION || version == FORMAT_VERSION) {
+            "Unsupported DynamoModule codec version: $version"
+        }
         return r.readModule()
     }
 
@@ -910,27 +913,45 @@ object DynamoModuleCodec {
             )
         }
 
-        fun readInstruction() = DynamoInstruction(
-            opcode = DynamoOpcode.entries[readInt()],
-            dst = readInt(),
-            srcA = readInt(),
-            srcB = readInt(),
-            srcC = readInt(),
-            constIndex = readInt(),
-            symbolIndex = readInt(),
-            immLong = readLong(),
-            immDouble = readDouble(),
-            immBool = readBoolean(),
-            icSlot = readInt(),
-            targetBlock = readInt(),
-            falseBlock = readInt(),
-            predicate = DynamoCmpPredicate.entries[readInt()],
-            switchKeys = LongArray(readInt()) { readLong() },
-            switchTargets = IntArray(readInt()) { readInt() },
-            argRegs = IntArray(readInt()) { readInt() },
-            typeArg = readNullable { readType() },
-            line = readInt()
-        )
+        fun readInstruction(): DynamoInstruction {
+            val opcodeOrd = readInt()
+            require(opcodeOrd in DynamoOpcode.entries.indices) { "Unknown DynamoOpcode ordinal: $opcodeOrd" }
+            val dst = readInt()
+            val srcA = readInt()
+            val srcB = readInt()
+            val srcC = readInt()
+            val constIndex = readInt()
+            val symbolIndex = readInt()
+            val immLong = readLong()
+            val immDouble = readDouble()
+            val immBool = readBoolean()
+            val icSlot = readInt()
+            val targetBlock = readInt()
+            val falseBlock = readInt()
+            val predOrd = readInt()
+            require(predOrd in DynamoCmpPredicate.entries.indices) { "Unknown DynamoCmpPredicate ordinal: $predOrd" }
+            return DynamoInstruction(
+                opcode = DynamoOpcode.entries[opcodeOrd],
+                dst = dst,
+                srcA = srcA,
+                srcB = srcB,
+                srcC = srcC,
+                constIndex = constIndex,
+                symbolIndex = symbolIndex,
+                immLong = immLong,
+                immDouble = immDouble,
+                immBool = immBool,
+                icSlot = icSlot,
+                targetBlock = targetBlock,
+                falseBlock = falseBlock,
+                predicate = DynamoCmpPredicate.entries[predOrd],
+                switchKeys = LongArray(readInt()) { readLong() },
+                switchTargets = IntArray(readInt()) { readInt() },
+                argRegs = IntArray(readInt()) { readInt() },
+                typeArg = readNullable { readType() },
+                line = readInt()
+            )
+        }
 
         fun readBasicBlock() = DynamoBasicBlock(
             id = readInt(),

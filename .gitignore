@@ -5,3 +5,6 @@ build/
 **/build/
 local.properties
 *.iml
+**/kotlin-js-store/
+node_modules/
+**/node_modules/

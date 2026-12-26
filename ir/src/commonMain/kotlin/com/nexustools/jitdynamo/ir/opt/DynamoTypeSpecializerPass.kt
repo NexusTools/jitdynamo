@@ -120,6 +120,60 @@ class DynamoTypeSpecializerPass {
     ): Pair<DynamoFunctionDecl, Int> {
         if (fn.blocks.isEmpty()) return fn to 0
 
+        var needsWork = false
+        for (t in fn.registerTypes) {
+            if (t == DynamoType.Dynamic) {
+                needsWork = true
+                break
+            }
+        }
+        if (!needsWork) {
+            outer@ for (block in fn.blocks) {
+                for (instr in block.instructions) {
+                    when (instr.opcode) {
+                        DynamoOpcode.BOX,
+                        DynamoOpcode.UNBOX,
+                        DynamoOpcode.GUARD_TYPE,
+                        DynamoOpcode.DYN_ADD,
+                        DynamoOpcode.DYN_SUB,
+                        DynamoOpcode.DYN_MUL,
+                        DynamoOpcode.DYN_DIV,
+                        DynamoOpcode.DYN_MOD,
+                        DynamoOpcode.DYN_POW,
+                        DynamoOpcode.DYN_BIT_AND,
+                        DynamoOpcode.DYN_BIT_OR,
+                        DynamoOpcode.DYN_BIT_XOR,
+                        DynamoOpcode.DYN_SHL,
+                        DynamoOpcode.DYN_SHR,
+                        DynamoOpcode.DYN_USHR,
+                        DynamoOpcode.DYN_CONCAT,
+                        DynamoOpcode.DYN_EQ,
+                        DynamoOpcode.DYN_NE,
+                        DynamoOpcode.DYN_STRICT_EQ,
+                        DynamoOpcode.DYN_STRICT_NE,
+                        DynamoOpcode.DYN_LT,
+                        DynamoOpcode.DYN_LE,
+                        DynamoOpcode.DYN_GT,
+                        DynamoOpcode.DYN_GE,
+                        DynamoOpcode.DYN_SPACESHIP,
+                        DynamoOpcode.DYN_NEG,
+                        DynamoOpcode.DYN_POS,
+                        DynamoOpcode.DYN_BIT_NOT,
+                        DynamoOpcode.DYN_NOT,
+                        DynamoOpcode.DYN_TO_BOOL,
+                        DynamoOpcode.DYN_TYPEOF,
+                        DynamoOpcode.DYN_INSTANCEOF,
+                        DynamoOpcode.DYN_CAST -> {
+                            needsWork = true
+                            break@outer
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+        if (!needsWork) return fn to 0
+
         val poolSession = DynamoConstantPoolSession(fn.constantPool)
         val regTypes = fn.registerTypes.toMutableList()
         val dom = analysisCache?.domTree(fn) ?: DynamoCfgDomTree(fn)
@@ -583,14 +637,35 @@ class DynamoTypeSpecializerPass {
         if (instr.dst < 0) return null
         return when (instr.opcode) {
             DynamoOpcode.MOVE -> knownTypeOf(instr.srcA)
-            DynamoOpcode.CONST_I32, DynamoOpcode.CONV_I64_I32 -> DynamoType.I32
+            DynamoOpcode.CONST_I32, DynamoOpcode.CONV_I64_I32,
+            DynamoOpcode.ADD_I32, DynamoOpcode.SUB_I32, DynamoOpcode.MUL_I32,
+            DynamoOpcode.DIV_I32, DynamoOpcode.REM_I32, DynamoOpcode.NEG_I32,
+            DynamoOpcode.AND_I32, DynamoOpcode.OR_I32, DynamoOpcode.XOR_I32,
+            DynamoOpcode.SHL_I32, DynamoOpcode.SHR_I32, DynamoOpcode.USHR_I32,
+            DynamoOpcode.CONV_F64_I32, DynamoOpcode.SELECT_I32,
+            DynamoOpcode.MEM_LOAD_I32 -> DynamoType.I32
+            DynamoOpcode.MEM_LOAD_U8 ->
+                if (fn.registerTypes[instr.dst] == DynamoType.U8) DynamoType.U8 else DynamoType.I32
             DynamoOpcode.CONST_I64, DynamoOpcode.ADD_I64, DynamoOpcode.SUB_I64, DynamoOpcode.MUL_I64,
             DynamoOpcode.DIV_I64, DynamoOpcode.REM_I64, DynamoOpcode.NEG_I64, DynamoOpcode.AND_I64,
             DynamoOpcode.OR_I64, DynamoOpcode.XOR_I64, DynamoOpcode.SHL_I64, DynamoOpcode.SHR_I64,
-            DynamoOpcode.USHR_I64, DynamoOpcode.CONV_F64_I64, DynamoOpcode.CONV_I32_I64 -> DynamoType.I64
+            DynamoOpcode.USHR_I64, DynamoOpcode.CONV_F64_I64, DynamoOpcode.CONV_I32_I64,
+            DynamoOpcode.F64_TO_BITS_I64, DynamoOpcode.SELECT_I64,
+            DynamoOpcode.MEM_LOAD_I64 -> DynamoType.I64
+            DynamoOpcode.MEM_LEN ->
+                if (fn.registerTypes[instr.dst] == DynamoType.I32) DynamoType.I32 else DynamoType.I64
             DynamoOpcode.CONST_F64, DynamoOpcode.ADD_F64, DynamoOpcode.SUB_F64, DynamoOpcode.MUL_F64,
-            DynamoOpcode.DIV_F64, DynamoOpcode.REM_F64, DynamoOpcode.NEG_F64, DynamoOpcode.CONV_I64_F64 -> DynamoType.F64
-            DynamoOpcode.CONST_BOOL, DynamoOpcode.CMP_I64, DynamoOpcode.CMP_F64,
+            DynamoOpcode.DIV_F64, DynamoOpcode.REM_F64, DynamoOpcode.NEG_F64, DynamoOpcode.CONV_I64_F64,
+            DynamoOpcode.CONV_I32_F64, DynamoOpcode.I64_BITS_TO_F64, DynamoOpcode.SELECT_F64,
+            DynamoOpcode.SQRT_F64, DynamoOpcode.ABS_F64, DynamoOpcode.MIN_F64, DynamoOpcode.MAX_F64,
+            DynamoOpcode.FLOOR_F64, DynamoOpcode.CEIL_F64, DynamoOpcode.TRUNC_F64,
+            DynamoOpcode.COPYSIGN_F64, DynamoOpcode.FMA_F64,
+            DynamoOpcode.EXP_F64, DynamoOpcode.EXPM1_F64, DynamoOpcode.LOG_F64, DynamoOpcode.LOG1P_F64,
+            DynamoOpcode.POW_F64, DynamoOpcode.SIN_F64, DynamoOpcode.COS_F64, DynamoOpcode.TANH_F64,
+            DynamoOpcode.SINH_F64, DynamoOpcode.COSH_F64, DynamoOpcode.ATAN2_F64,
+            DynamoOpcode.ERF_F64, DynamoOpcode.HYPOT_F64,
+            DynamoOpcode.MEM_LOAD_F64 -> DynamoType.F64
+            DynamoOpcode.CONST_BOOL, DynamoOpcode.CMP_I64, DynamoOpcode.CMP_I32, DynamoOpcode.CMP_F64,
             DynamoOpcode.DYN_NOT, DynamoOpcode.DYN_TO_BOOL, DynamoOpcode.DYN_INSTANCEOF,
             DynamoOpcode.DYN_EQ, DynamoOpcode.DYN_NE, DynamoOpcode.DYN_STRICT_EQ, DynamoOpcode.DYN_STRICT_NE,
             DynamoOpcode.DYN_LT, DynamoOpcode.DYN_LE, DynamoOpcode.DYN_GT, DynamoOpcode.DYN_GE,

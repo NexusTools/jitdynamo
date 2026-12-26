@@ -6,6 +6,7 @@ import com.nexustools.jitdynamo.ir.DynamoType
 import com.nexustools.jitdynamo.spi.DynamoCompiledFunction
 import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionStats
+import com.nexustools.jitdynamo.spi.DynamoLinearArena
 import com.nexustools.jitdynamo.spi.DynamoPolymorphicIC
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoStackTraceLine
@@ -60,7 +61,9 @@ internal class NativeExecutionContext(
     val directCallTablePtr: COpaquePointer?,
     private val primaryMetaRefPtr: Long,
     private val functionLookup: Map<String, DynamoCompiledFunction>,
-    private val closureExecutorFactory: (DynamoFunctionDecl, Array<Any?>) -> (Array<Any?>) -> Any?
+    private val closureExecutorFactory: (DynamoFunctionDecl, Array<Any?>) -> (Array<Any?>) -> Any?,
+    val initialLoopFuel: Long = Long.MAX_VALUE,
+    val maxCallDepth: Int = NativeFrameLayout.MAX_NATIVE_CALL_DEPTH
 ) : AutoCloseable {
     val function: DynamoFunctionDecl
         get() = primaryMeta.function
@@ -74,6 +77,7 @@ internal class NativeExecutionContext(
 
     internal var pendingExceptionPayload: Any? = null
     internal var captures: Array<Any?> = emptyArray()
+    internal var activeArena: DynamoLinearArena? = null
 
     private val objectHandles = ArrayList<Any?>(32).apply { add(null) }
     var peakObjectHandleCount: Int = 1
@@ -121,6 +125,11 @@ internal class NativeExecutionContext(
         frameSlots[NativeFrameLayout.SLOT_HANDLE_LIMIT] = 17L
         frameSlots[NativeFrameLayout.SLOT_HANDLE_COUNT_PTR] = handleCountCell.toLong()
         frameSlots[NativeFrameLayout.SLOT_CALL_DEPTH] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BASE_PTR] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BYTE_LEN] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_HANDLE] = -1L
+        frameSlots[NativeFrameLayout.SLOT_TEMP_0] = 0L
+        frameSlots[NativeFrameLayout.SLOT_LOOP_FUEL] = initialLoopFuel
     }
 
     fun ensureScratchArgsBuffer(minSlots: Int): LongArray {
@@ -130,9 +139,59 @@ internal class NativeExecutionContext(
         return scratchArgsBuffer
     }
 
+    fun setActiveArena(arena: DynamoLinearArena, handle: Int = -1) {
+        activeArena = arena
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BASE_PTR] = arena.nativeAddressOrZero()
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BYTE_LEN] = arena.byteLength.toLong()
+        frameSlots[NativeFrameLayout.SLOT_ARENA_HANDLE] = handle.toLong()
+    }
+
+    fun prepareForNumericKernel(arena: DynamoLinearArena, zeroRegSlots: Boolean) {
+        if (closed) throw DynamoException(null, "NativeExecutionContext has been closed")
+        this.captures = emptyArray()
+        activeArena = arena
+        nativeStatsCounter[0] = 0L
+        handleCountCell[0] = 1L
+        pendingException = null
+        pendingExceptionPayload = null
+        hasPendingException = 0
+        frameSlots[NativeFrameLayout.SLOT_EXC_FLAG] = 0L
+        frameSlots[NativeFrameLayout.SLOT_CATCH_BLOCK] = -1L
+        frameSlots[NativeFrameLayout.SLOT_CUR_BLOCK] = 0L
+        frameSlots[NativeFrameLayout.SLOT_RECEIVER_HANDLE] = 0L
+        frameSlots[NativeFrameLayout.SLOT_RETURN_KIND] = NativeFrameLayout.RETURN_VOID
+        frameSlots[NativeFrameLayout.SLOT_CUR_PC] = 0L
+        frameSlots[NativeFrameLayout.SLOT_HANDLE_WATERMARK] = 1L
+        frameSlots[NativeFrameLayout.SLOT_HANDLE_LIMIT] = 17L
+        frameSlots[NativeFrameLayout.SLOT_CALL_DEPTH] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BASE_PTR] = arena.nativeAddressOrZero()
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BYTE_LEN] = arena.byteLength.toLong()
+        frameSlots[NativeFrameLayout.SLOT_ARENA_HANDLE] = -1L
+        frameSlots[NativeFrameLayout.SLOT_LOOP_FUEL] = initialLoopFuel
+        if (zeroRegSlots) {
+            for (i in 0 until primaryMeta.unit.frameRegSlotCount) {
+                frameSlots[NativeFrameLayout.HEADER_SLOT_COUNT + i] = 0L
+            }
+        }
+    }
+
+    fun releaseNumericKernelState() {
+        syncNativeStats()
+        activeArena = null
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BASE_PTR] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BYTE_LEN] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_HANDLE] = -1L
+        if (objectHandles.size > 1) {
+            objectHandles.clear()
+            objectHandles.add(null)
+            handleCountCell[0] = 1L
+        }
+    }
+
     fun prepareForCall(receiver: Any?, captures: Array<Any?>) {
         if (closed) throw DynamoException(null, "NativeExecutionContext has been closed")
         this.captures = captures
+        activeArena = null
         objectHandles.clear()
         objectHandles.add(null) // Handle 0 always represents null.
         peakObjectHandleCount = 1
@@ -153,6 +212,10 @@ internal class NativeExecutionContext(
         frameSlots[NativeFrameLayout.SLOT_HANDLE_WATERMARK] = 1L
         frameSlots[NativeFrameLayout.SLOT_HANDLE_LIMIT] = 17L
         frameSlots[NativeFrameLayout.SLOT_CALL_DEPTH] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BASE_PTR] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BYTE_LEN] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_HANDLE] = -1L
+        frameSlots[NativeFrameLayout.SLOT_LOOP_FUEL] = initialLoopFuel
         for (i in 0 until primaryMeta.unit.frameRegSlotCount) {
             frameSlots[NativeFrameLayout.HEADER_SLOT_COUNT + i] = 0L
         }
@@ -164,6 +227,10 @@ internal class NativeExecutionContext(
     fun releaseCallState() {
         syncNativeStats()
         captures = emptyArray()
+        activeArena = null
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BASE_PTR] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_BYTE_LEN] = 0L
+        frameSlots[NativeFrameLayout.SLOT_ARENA_HANDLE] = -1L
         objectHandles.clear()
         objectHandles.add(null)
         handleCountCell[0] = 1L
@@ -669,13 +736,20 @@ internal class NativeExecutionContext(
 
             if (!isPureFinally && hooks.matchesExceptionType(payload, region.catchTypeFqn)) {
                 state?.completed?.clear()
-                pendingExceptionPayload = payload
-                pendingException = originalThrowable ?: hooks.toThrowable(payload)
+                val hasCatchInstr = meta.blockHasCatchInstruction(region.catchBlock)
+                if (hasCatchInstr) {
+                    pendingExceptionPayload = payload
+                    pendingException = originalThrowable ?: hooks.toThrowable(payload)
+                    hasPendingException = 1
+                } else {
+                    pendingExceptionPayload = null
+                    pendingException = null
+                    hasPendingException = 0
+                }
                 if (region.catchReg >= 0) {
                     writeBoxed(activeFrameSlots, meta, region.catchReg, payload)
                 }
                 activeFrameSlots[NativeFrameLayout.SLOT_CATCH_BLOCK] = region.catchBlock.toLong()
-                hasPendingException = 1
                 activeFrameSlots[NativeFrameLayout.SLOT_EXC_FLAG] = 1L
                 return true
             }

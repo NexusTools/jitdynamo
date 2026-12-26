@@ -47,6 +47,12 @@ internal actual object DynamoBackendBridge {
         DynamoExecutionTier.NATIVE_JIT -> {
             throw UnsupportedOperationException("Execution tier NATIVE_JIT is not supported on JVM")
         }
+        DynamoExecutionTier.WASM_JIT -> {
+            throw DynamoException(null, "WASM_JIT is only supported on JS/Wasm targets")
+        }
+        DynamoExecutionTier.JS_JIT -> {
+            throw DynamoException(null, "JS_JIT is only supported on JS/Wasm targets")
+        }
     }
 
     actual fun closeBackendSession(session: Any?) {
@@ -94,6 +100,12 @@ internal actual object DynamoBackendBridge {
         }
         DynamoExecutionTier.NATIVE_JIT -> {
             throw UnsupportedOperationException("Execution tier NATIVE_JIT is not supported on JVM")
+        }
+        DynamoExecutionTier.WASM_JIT -> {
+            throw DynamoException(null, "WASM_JIT is only supported on JS/Wasm targets")
+        }
+        DynamoExecutionTier.JS_JIT -> {
+            throw DynamoException(null, "JS_JIT is only supported on JS/Wasm targets")
         }
     }
 

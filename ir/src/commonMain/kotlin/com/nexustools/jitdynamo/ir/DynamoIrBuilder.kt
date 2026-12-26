@@ -343,6 +343,562 @@ class DynamoIrBuilder(
     fun convI64ToI32(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
         emit(DynamoInstruction(DynamoOpcode.CONV_I64_I32, dst = dst, srcA = src, line = line))
 
+    fun addI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.ADD_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun subI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SUB_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun mulI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.MUL_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun divI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.DIV_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun remI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.REM_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun negI32(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.NEG_I32, dst = dst, srcA = src, line = line))
+
+    fun andI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.AND_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun orI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.OR_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun xorI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.XOR_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun shlI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SHL_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun shrI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SHR_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun ushrI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.USHR_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun cmpI32(dst: Int, lhs: Int, rhs: Int, predicate: DynamoCmpPredicate, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.CMP_I32, dst = dst, srcA = lhs, srcB = rhs, predicate = predicate, line = line))
+
+    fun convI32ToF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.CONV_I32_F64, dst = dst, srcA = src, line = line))
+
+    fun convF64ToI32(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.CONV_F64_I32, dst = dst, srcA = src, line = line))
+
+    fun f64ToBitsI64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.F64_TO_BITS_I64, dst = dst, srcA = src, line = line))
+
+    fun i64BitsToF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.I64_BITS_TO_F64, dst = dst, srcA = src, line = line))
+
+    fun selectI32(dst: Int, trueVal: Int, falseVal: Int, cond: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SELECT_I32, dst = dst, srcA = trueVal, srcB = falseVal, srcC = cond, line = line))
+
+    fun selectI64(dst: Int, trueVal: Int, falseVal: Int, cond: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SELECT_I64, dst = dst, srcA = trueVal, srcB = falseVal, srcC = cond, line = line))
+
+    fun selectF64(dst: Int, trueVal: Int, falseVal: Int, cond: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SELECT_F64, dst = dst, srcA = trueVal, srcB = falseVal, srcC = cond, line = line))
+
+    fun sqrtF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SQRT_F64, dst = dst, srcA = src, line = line))
+
+    fun absF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.ABS_F64, dst = dst, srcA = src, line = line))
+
+    fun minF64(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.MIN_F64, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun maxF64(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.MAX_F64, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun floorF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.FLOOR_F64, dst = dst, srcA = src, line = line))
+
+    fun ceilF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.CEIL_F64, dst = dst, srcA = src, line = line))
+
+    fun truncF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.TRUNC_F64, dst = dst, srcA = src, line = line))
+
+    fun copysignF64(dst: Int, magnitude: Int, sign: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.COPYSIGN_F64, dst = dst, srcA = magnitude, srcB = sign, line = line))
+
+    fun fmaF64(dst: Int, a: Int, b: Int, c: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.FMA_F64, dst = dst, srcA = a, srcB = b, srcC = c, line = line))
+
+    fun expF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.EXP_F64, dst = dst, srcA = src, line = line))
+
+    fun expm1F64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.EXPM1_F64, dst = dst, srcA = src, line = line))
+
+    fun logF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.LOG_F64, dst = dst, srcA = src, line = line))
+
+    fun log1pF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.LOG1P_F64, dst = dst, srcA = src, line = line))
+
+    fun powF64(dst: Int, base: Int, exponent: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.POW_F64, dst = dst, srcA = base, srcB = exponent, line = line))
+
+    fun sinF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SIN_F64, dst = dst, srcA = src, line = line))
+
+    fun cosF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.COS_F64, dst = dst, srcA = src, line = line))
+
+    fun tanhF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.TANH_F64, dst = dst, srcA = src, line = line))
+
+    fun sinhF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.SINH_F64, dst = dst, srcA = src, line = line))
+
+    fun coshF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.COSH_F64, dst = dst, srcA = src, line = line))
+
+    fun atan2F64(dst: Int, y: Int, x: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.ATAN2_F64, dst = dst, srcA = y, srcB = x, line = line))
+
+    fun erfF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.ERF_F64, dst = dst, srcA = src, line = line))
+
+    fun hypotF64(dst: Int, x: Int, y: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.HYPOT_F64, dst = dst, srcA = x, srcB = y, line = line))
+
+    fun memLoadF64(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_F64,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memStoreF64(
+        offsetReg: Int,
+        valueReg: Int,
+        baseReg: Int = -1,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_STORE_F64,
+            srcA = baseReg,
+            srcB = offsetReg,
+            srcC = valueReg,
+            immLong = DynamoMemoryFlags.encode(false, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memLoadI32(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_I32,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memStoreI32(
+        offsetReg: Int,
+        valueReg: Int,
+        baseReg: Int = -1,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_STORE_I32,
+            srcA = baseReg,
+            srcB = offsetReg,
+            srcC = valueReg,
+            immLong = DynamoMemoryFlags.encode(false, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memLoadI64(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_I64,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memStoreI64(
+        offsetReg: Int,
+        valueReg: Int,
+        baseReg: Int = -1,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_STORE_I64,
+            srcA = baseReg,
+            srcB = offsetReg,
+            srcC = valueReg,
+            immLong = DynamoMemoryFlags.encode(false, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memLoadU8(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_U8,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memStoreU8(
+        offsetReg: Int,
+        valueReg: Int,
+        baseReg: Int = -1,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_STORE_U8,
+            srcA = baseReg,
+            srcB = offsetReg,
+            srcC = valueReg,
+            immLong = DynamoMemoryFlags.encode(false, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memCopy(
+        dstOffsetReg: Int,
+        srcOffsetReg: Int,
+        byteLenReg: Int,
+        dstBaseReg: Int = -1,
+        srcBaseReg: Int = -1,
+        flags: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        if (dstBaseReg < 0 && srcBaseReg < 0) {
+            DynamoInstruction(
+                DynamoOpcode.MEM_COPY,
+                srcA = dstOffsetReg,
+                srcB = srcOffsetReg,
+                srcC = byteLenReg,
+                immLong = flags,
+                line = line
+            )
+        } else {
+            DynamoInstruction(
+                DynamoOpcode.MEM_COPY,
+                srcA = dstBaseReg,
+                srcB = srcBaseReg,
+                srcC = byteLenReg,
+                argRegs = intArrayOf(dstOffsetReg, srcOffsetReg),
+                immLong = flags,
+                line = line
+            )
+        }
+    )
+
+    fun memFill(
+        offsetReg: Int,
+        byteLenReg: Int,
+        valueReg: Int = -1,
+        baseReg: Int = -1,
+        immFillByte: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_FILL,
+            srcA = baseReg,
+            srcB = offsetReg,
+            srcC = byteLenReg,
+            argRegs = if (valueReg >= 0) intArrayOf(valueReg) else DynamoInstruction.EMPTY_INT_ARRAY,
+            immLong = ((immFillByte.toLong() and 0xFFL) shl 8) or (regionId shl 16),
+            line = line
+        )
+    )
+
+    fun memLen(
+        dst: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LEN,
+            dst = dst,
+            srcA = baseReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memLoadI8(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_I8,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memLoadI16(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_I16,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memLoadU16(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_U16,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memLoadF32(
+        dst: Int,
+        offsetReg: Int,
+        baseReg: Int = -1,
+        readOnly: Boolean = false,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_LOAD_F32,
+            dst = dst,
+            srcA = baseReg,
+            srcB = offsetReg,
+            immLong = DynamoMemoryFlags.encode(readOnly, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memStoreI16(
+        offsetReg: Int,
+        valueReg: Int,
+        baseReg: Int = -1,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_STORE_I16,
+            srcA = baseReg,
+            srcB = offsetReg,
+            srcC = valueReg,
+            immLong = DynamoMemoryFlags.encode(false, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memStoreF32(
+        offsetReg: Int,
+        valueReg: Int,
+        baseReg: Int = -1,
+        byteScale: Int = 0,
+        regionId: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_STORE_F32,
+            srcA = baseReg,
+            srcB = offsetReg,
+            srcC = valueReg,
+            immLong = DynamoMemoryFlags.encode(false, byteScale, regionId),
+            line = line
+        )
+    )
+
+    fun memGrow(
+        dst: Int,
+        deltaBytesReg: Int,
+        baseReg: Int = -1,
+        maxBytes: Long = 0L,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.MEM_GROW,
+            dst = dst,
+            srcA = baseReg,
+            srcB = deltaBytesReg,
+            immLong = maxBytes,
+            line = line
+        )
+    )
+
+    fun udivI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.UDIV_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun uremI32(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.UREM_I32, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun udivI64(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.UDIV_I64, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun uremI64(dst: Int, lhs: Int, rhs: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.UREM_I64, dst = dst, srcA = lhs, srcB = rhs, line = line))
+
+    fun cmpU32(dst: Int, lhs: Int, rhs: Int, predicate: DynamoCmpPredicate, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.CMP_U32, dst = dst, srcA = lhs, srcB = rhs, predicate = predicate, line = line))
+
+    fun cmpU64(dst: Int, lhs: Int, rhs: Int, predicate: DynamoCmpPredicate, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.CMP_U64, dst = dst, srcA = lhs, srcB = rhs, predicate = predicate, line = line))
+
+    fun f64ToF32(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.F64_TO_F32, dst = dst, srcA = src, line = line))
+
+    fun f32ToF64(dst: Int, src: Int, line: Int = -1): DynamoInstruction =
+        emit(DynamoInstruction(DynamoOpcode.F32_TO_F64, dst = dst, srcA = src, line = line))
+
+    fun callIndirectTable(
+        dst: Int,
+        tableName: String,
+        indexReg: Int,
+        argRegs: IntArray = IntArray(0),
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.CALL_INDIRECT_TABLE,
+            dst = dst,
+            srcA = indexReg,
+            symbolIndex = addSymbol(tableName),
+            argRegs = argRegs.copyOf(),
+            line = line
+        )
+    )
+
+    fun hostSyscall(
+        dst: Int,
+        target: String,
+        argRegs: IntArray = IntArray(0),
+        capId: Int = 0,
+        opId: Int = 0,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.HOST_SYSCALL,
+            dst = dst,
+            symbolIndex = addSymbol(target),
+            immLong = (capId.toLong() shl 32) or (opId.toLong() and 0xFFFFFFFFL),
+            immBool = false,
+            argRegs = argRegs.copyOf(),
+            line = line
+        )
+    )
+
+    fun hostSyscallArena(
+        dst: Int,
+        target: String,
+        capId: Int,
+        opId: Int,
+        reqOffReg: Int,
+        reqLenReg: Int,
+        respOffReg: Int,
+        respCapReg: Int,
+        line: Int = -1
+    ): DynamoInstruction = emit(
+        DynamoInstruction(
+            DynamoOpcode.HOST_SYSCALL,
+            dst = dst,
+            srcA = reqOffReg,
+            srcB = reqLenReg,
+            srcC = respOffReg,
+            symbolIndex = addSymbol(target),
+            immLong = (capId.toLong() shl 32) or (opId.toLong() and 0xFFFFFFFFL),
+            immBool = true,
+            argRegs = intArrayOf(respCapReg),
+            line = line
+        )
+    )
+
     fun box(dst: Int, src: Int, typeArg: DynamoType? = null, line: Int = -1): DynamoInstruction =
         emit(DynamoInstruction(DynamoOpcode.BOX, dst = dst, srcA = src, typeArg = typeArg, line = line))
 

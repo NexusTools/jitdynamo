@@ -8,6 +8,7 @@ import com.nexustools.jitdynamo.native.NativeCompiledFunction
 import com.nexustools.jitdynamo.native.NativeCompiledModule
 import com.nexustools.jitdynamo.native.NativeJitEngine
 import com.nexustools.jitdynamo.spi.DynamoCompiledModule
+import com.nexustools.jitdynamo.spi.DynamoException
 import com.nexustools.jitdynamo.spi.DynamoExecutionTier
 import com.nexustools.jitdynamo.spi.DynamoRuntimeHooks
 import com.nexustools.jitdynamo.spi.DynamoTieringPolicy
@@ -33,6 +34,10 @@ internal actual object DynamoBackendBridge {
         DynamoExecutionTier.JVM_BYTECODE,
         DynamoExecutionTier.JVM_JAVAC -> {
             throw UnsupportedOperationException("Execution tier $tier is not available on Desktop Native")
+        }
+        DynamoExecutionTier.WASM_JIT,
+        DynamoExecutionTier.JS_JIT -> {
+            throw DynamoException(null, "Execution tier $tier is not available on Desktop Native")
         }
     }
 
@@ -67,6 +72,10 @@ internal actual object DynamoBackendBridge {
         DynamoExecutionTier.JVM_BYTECODE,
         DynamoExecutionTier.JVM_JAVAC -> {
             throw UnsupportedOperationException("Execution tier $tier is not available on Desktop Native")
+        }
+        DynamoExecutionTier.WASM_JIT,
+        DynamoExecutionTier.JS_JIT -> {
+            throw DynamoException(null, "Execution tier $tier is not available on Desktop Native")
         }
     }
 

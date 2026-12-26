@@ -257,11 +257,11 @@ val jitDynamoLinkHookAndToolchainCoverageTestSuite = jestSuite("JitDynamoLinkHoo
 
             // Fake clang++ placed under konanHome/dependencies/llvm/bin/ AND referenced via llvmHome.host
             val fallbackLlvmBin = File(konanHome, "dependencies/llvm/bin").apply { mkdirs() }
-            val exeName = if (isWin) "clang++.exe" else "clang++"
+            val exeName = if (isWin) "clang++.bat" else "clang++"
             val fakeClang = File(fallbackLlvmBin, exeName)
             if (isWin) {
                 fakeClang.writeText(
-                    "@echo off\r\nsetlocal enabledelayedexpansion\r\nset PREV=\r\nfor %%A in (%*) do (\r\n  if \"!PREV!\"==\"-o\" (\r\n    echo shared>\"%%~A\"\r\n  )\r\n  set PREV=%%~A\r\n)\r\nexit /b 0\r\n",
+                    "@echo off\r\nsetlocal enabledelayedexpansion\r\nset PREV=\r\nfor %%A in (%*) do (\r\n  set \"ARG=%%~A\"\r\n  if \"!PREV!\"==\"-o\" (\r\n    for %%F in (\"!ARG!\") do if not exist \"%%~dpF\" mkdir \"%%~dpF\"\r\n    echo shared>\"!ARG!\"\r\n  )\r\n  if \"!PREV!\"==\"--out-implib\" (\r\n    for %%F in (\"!ARG!\") do if not exist \"%%~dpF\" mkdir \"%%~dpF\"\r\n    echo imp>\"!ARG!\"\r\n  )\r\n  set \"PREV=%%~A\"\r\n)\r\nexit /b 0\r\n",
                     Charsets.UTF_8
                 )
             } else {
@@ -286,7 +286,7 @@ val jitDynamoLinkHookAndToolchainCoverageTestSuite = jestSuite("JitDynamoLinkHoo
             val konancBin = File(konanHome, if (isWin) "bin/konanc.bat" else "bin/konanc")
             if (isWin) {
                 konancBin.writeText(
-                    "@echo off\r\nfor %%A in (%*) do (\r\n  echo %%A | findstr /B \"-Xcache-directory=\" >nul && (\r\n    for /f \"tokens=1,* delims==\" %%K in (\"%%~A\") do (\r\n      if not exist \"%%~L\" mkdir \"%%~L\"\r\n      echo obj>\"%%~L\\unit.o\"\r\n    )\r\n  )\r\n)\r\nexit /b 0\r\n",
+                    "@echo off\r\nsetlocal enabledelayedexpansion\r\nset PREV=\r\nfor %%A in (%*) do (\r\n  set \"ARG=%%~A\"\r\n  if \"!PREV!\"==\"-Xcache-directory\" (\r\n    if not exist \"!ARG!\" mkdir \"!ARG!\"\r\n    echo obj>\"!ARG!\\unit.o\"\r\n  )\r\n  if \"!ARG:~0,18!\"==\"-Xcache-directory=\" (\r\n    set \"DIR=!ARG:~18!\"\r\n    if not exist \"!DIR!\" mkdir \"!DIR!\"\r\n    echo obj>\"!DIR!\\unit.o\"\r\n  )\r\n  set \"PREV=%%~A\"\r\n)\r\nexit /b 0\r\n",
                     Charsets.UTF_8
                 )
             } else {
@@ -324,6 +324,11 @@ val jitDynamoLinkHookAndToolchainCoverageTestSuite = jestSuite("JitDynamoLinkHoo
             expect(utilTask.resolveClangPlusPlus(konanData, konanHome, hostProps).absolutePath).toBe(fakeClang.absolutePath)
             expect(utilTask.resolveClangPlusPlus(konanData, konanHome, Properties()).absolutePath).toBe(fakeClang.absolutePath)
 
+            val linuxClang = if (isWin) {
+                File(fallbackLlvmBin, "clang++").apply { writeText("stub\n", Charsets.UTF_8) }
+            } else {
+                fakeClang
+            }
             val origOsName = System.getProperty("os.name")
             val origOsArch = System.getProperty("os.arch")
             try {
@@ -333,14 +338,14 @@ val jitDynamoLinkHookAndToolchainCoverageTestSuite = jestSuite("JitDynamoLinkHoo
                     setProperty("llvmHome.linux_x64", fallbackLlvmBin.parentFile.absolutePath)
                 }
                 expect(utilTask.resolveClangPlusPlus(konanData, konanHome, linuxX64Props).absolutePath)
-                    .toBe(fakeClang.absolutePath)
+                    .toBe(linuxClang.absolutePath)
 
                 System.setProperty("os.arch", "aarch64")
                 val linuxArm64Props = Properties().apply {
                     setProperty("llvmHome.linux_arm64", fallbackLlvmBin.parentFile.absolutePath)
                 }
                 expect(utilTask.resolveClangPlusPlus(konanData, konanHome, linuxArm64Props).absolutePath)
-                    .toBe(fakeClang.absolutePath)
+                    .toBe(linuxClang.absolutePath)
             } finally {
                 if (origOsName != null) System.setProperty("os.name", origOsName)
                 if (origOsArch != null) System.setProperty("os.arch", origOsArch)

@@ -32,6 +32,11 @@ class JvmCompiledFunction(
     override val icSlots: List<DynamoPolymorphicIC>
         get() = binding.icSlots
 
+    internal fun recordDirectInvocation() {
+        invocations.incrementAndGet()
+        moduleContext.stats.recordInvocation(tier)
+    }
+
     override fun invoke(args: Array<Any?>, receiver: Any?): Any? {
         if (moduleContext.classLoaderOrNull() == null) {
             throw DynamoException(this, "Compiled function '${declaration.name}' belongs to a closed JvmCompiledModule")
